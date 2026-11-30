@@ -8,11 +8,15 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from .schemas import CAFE_TOOLS
+
+if TYPE_CHECKING:
+    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import ToolCallContext
 
 MENU = [
     ("esp", "Espresso", "coffee", 3.0, True, "Double shot, pulled to order."),
@@ -28,6 +32,7 @@ MENU = [
 # The schemas are the one list of tools; each name is a method of CafeTools.
 TOOL_NAMES = frozenset(tool["name"] for tool in CAFE_TOOLS)
 SIZES = {"small": 0, "medium": 0.5, "large": 1}
+SNACK_CATEGORIES = frozenset({"pastry", "food"})
 MODIFIERS = {
     "oat_milk": {"label": "Oat milk", "price": 0.75},
     "extra_shot": {"label": "Extra shot", "price": 1},
@@ -49,6 +54,19 @@ def money(value):
     return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
+def _size_price(item, size):
+    """Return the unit price before modifiers and tax."""
+    return item[3] + (SIZES[size] if item[4] else 0)
+
+
+@dataclass(frozen=True)
+class CartReadback:
+    """The caller turn and pre-existing publications when a task obtained this cart."""
+
+    caller_sequence: int
+    prior_publications: frozenset[str]
+
+
 class CafeTools:
     """One IM session's cart and orders, in memory: a server tool source made fresh for each session."""
 
@@ -61,6 +79,8 @@ class CafeTools:
         self.line_seq, self.order_seq = 0, 41
         self.last_order = None
         self.by_call = {}
+        self._readbacks: dict[str, CartReadback] = {}
+        self._preview_sequence: int | None = None
 
     @classmethod
     def from_settings(cls, block: Mapping[str, Any]) -> CafeTools:
@@ -78,7 +98,7 @@ class CafeTools:
         lines = []
         for line in self.lines:
             item = next(x for x in MENU if x[0] == line["item_id"])
-            price = item[3] + (SIZES[line["size"]] if item[4] else 0)
+            price = _size_price(item, line["size"])
             price += sum(MODIFIERS[m]["price"] for m in line["modifiers"])
             lines.append({**line, "name": item[1], "line_total": money(price * line["quantity"])})
         subtotal = money(sum(x["line_total"] for x in lines))
@@ -93,7 +113,13 @@ class CafeTools:
         }
 
     async def execute(self, call_id: str, name: str, arguments: str) -> str:
-        """Run one tool call and return its result as JSON; a repeated ``call_id`` returns the first result."""
+        """Run a tool without playback or caller-turn evidence."""
+        return await self.execute_with_context(call_id, name, arguments, None)
+
+    async def execute_with_context(
+        self, call_id: str, name: str, arguments: str, context: ToolCallContext | None
+    ) -> str:
+        """Run a call with host-published evidence and keep one receipt for its call ID."""
         # A repeated call_id must not add a second item or place a second order.
         if call_id in self.by_call:
             return self.by_call[call_id]
@@ -101,7 +127,10 @@ class CafeTools:
             result = {"status": "error", "error": f"Unknown tool: {name}"}
         else:
             try:
-                result = getattr(self, name)(json.loads(arguments))
+                parsed = json.loads(arguments)
+                result = self.place_order(parsed, context) if name == "place_order" else getattr(self, name)(parsed)
+                if name == "manage_cart" and result["action"] == "view" and self._preview_sequence is None:
+                    self._remember_cart(context)
             except (ValueError, TypeError, KeyError, StopIteration, AttributeError) as exc:
                 result = {"status": "error", "error": str(exc)}
         self.by_call[call_id] = json.dumps(result)
@@ -111,6 +140,7 @@ class CafeTools:
         """Return menu items matching ``category`` and ``query``, with modifiers and the tax rate."""
         query = str(args.get("query") or "").lower().strip()
         category = args.get("category") or "all"
+        categories = SNACK_CATEGORIES if category == "snack" else (category,)
         items = [
             {
                 "id": x[0],
@@ -118,12 +148,14 @@ class CafeTools:
                 "category": x[2],
                 "price": x[3],
                 "sizes": SIZES if x[4] else None,
+                "prices_by_size": {size: f"${money(_size_price(x, size)):.2f}" for size in SIZES} if x[4] else None,
                 "notes": x[5],
             }
             for x in MENU
-            if (category == "all" or category == x[2]) and (not query or query in x[1].lower() or query in x[5].lower())
+            if (category == "all" or x[2] in categories)
+            and (not query or query in x[1].lower() or query in x[5].lower())
         ]
-        return {"items": items, "modifiers": MODIFIERS, "tax_rate": 0.085}
+        return {"items": items, "item_count": len(items), "currency": "USD", "modifiers": MODIFIERS, "tax_rate": 0.085}
 
     def manage_cart(self, args):
         """View or change the cart; returns the full cart afterwards."""
@@ -174,22 +206,54 @@ class CafeTools:
                     status = "updated"
         elif action != "view":
             raise ValueError("Unsupported cart action")
-        result = {"action": action, "cart": self.snapshot()}
+        cart = self.snapshot()
+        result = {"action": action}
         if status:
+            self._readbacks.clear()
+            self._preview_sequence = None
             result["status"] = status
+        if status == "added":
+            result["added_line"] = cart["lines"][-1]
+        result["cart"] = cart
         return result
 
-    def place_order(self, args):
-        """Return a read-back summary, or place the order when ``confirmed`` is true."""
+    def _remember_cart(self, context: ToolCallContext | None, *, explicit_preview: bool = False) -> None:
+        if context is None or (sequence := context.caller_sequence) is None:
+            if explicit_preview and self._preview_sequence is None:
+                self._readbacks.clear()
+            return
+        if self._preview_sequence is not None and sequence < self._preview_sequence:
+            return
+        if explicit_preview and sequence != self._preview_sequence:
+            self._readbacks.clear()
+            self._preview_sequence = sequence
+        self._readbacks.setdefault(context.task_id, CartReadback(sequence, context.prior_publications))
+
+    def _delivered_before_caller(self, context: ToolCallContext | None) -> bool:
+        """Require a complete playback record for a publication made with the unchanged cart."""
+        if context is None or context.caller_sequence is None:
+            return False
+        return any(
+            (readback := self._readbacks.get(result.task_id)) is not None
+            and result.item_id not in readback.prior_publications
+            and readback.caller_sequence < result.sequence < context.caller_sequence
+            for result in context.played_results
+        )
+
+    def place_order(self, args, context: ToolCallContext | None = None):
+        """Preview the cart or submit following playback and subsequent caller input."""
         cart = self.snapshot()
         if not cart["lines"]:
             return {"status": "error", "error": "The cart is empty.", "cart": cart}
-        if args.get("confirmed") is not True:
+        explicit_preview = args.get("confirmed") is not True
+        if explicit_preview or not self._delivered_before_caller(context):
+            self._remember_cart(context, explicit_preview=explicit_preview)
             return {
                 "status": "needs_confirmation",
                 "cart": cart,
                 "total": cart["total"],
                 "confirmation_summary": ", ".join(f"{x['quantity']} {x['name']}" for x in cart["lines"]),
+                "next_step": "Present the full current cart and wait for the caller's approval.",
             }
         self.order_seq += 1
         self.last_order = {
@@ -201,4 +265,6 @@ class CafeTools:
             "placed_at": datetime.now(UTC).isoformat(),
         }
         self.lines = []
+        self._readbacks.clear()
+        self._preview_sequence = None
         return {"status": "confirmed", "order": self.last_order, "cart": self.snapshot()}

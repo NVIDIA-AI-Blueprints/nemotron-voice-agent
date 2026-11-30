@@ -19,7 +19,7 @@ Use the route that matches your transport or app operation.
 | `WS /v1/live/sessions` | Start a call and exchange audio and events on the primary WebSocket. |
 | `POST /v1/live/sessions` | Start a WebRTC call by sending a Session Description Protocol (SDP) offer. |
 | `WS /v1/live/sessions/{id}/attach` | Send commands and observe new events from an active call on a sideband connection. |
-| `GET /v1/live/sessions/{id}/history` | Inspect the active call's frontend and backend context. |
+| `GET /v1/live/sessions/{id}/history` | Inspect the active call's frontend context and shared backend history. |
 | `GET /v1/live/info` | Discover settings, limits, prompt names, and supported backend model IDs in `backend_models`. |
 | `POST /v1/live/delegate` | Run a stateless backend round with the caller history and tools your app supplies. |
 
@@ -94,7 +94,11 @@ Set `type: responses` and provide `delegation.responses.model`. Put your backend
 
 The backend can provide more than one caller-facing message, including questions and status updates, while a response is still open. Use `response.completed`, `response.failed`, or `response.incomplete` to tell when that response ends. If it ends with app calls to process, follow the continuation procedure below. To choose the adapter or worker limit, refer to [Choose a Backend Adapter](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#choose-a-backend-adapter).
 
-With `core.delegation.result_format: speak_display`, screen-only detail arrives before the spoken answer as an `mcp_call` item named `show`, with the default `server_label` of `delegation_core`. Read the display from its `output`.
+During stateful work, the worker sends questions and status updates through `caller_message`. Worker drafts and harness plans stay private. Stateless Responses requests can still return model `commentary` items.
+
+With `core.delegation.result_format: speak_display`, the worker can include an optional `display` field in `caller_message` or use `show` for a screen-only update. In a final result, `speak` is a brief spoken answer with the requested facts and any question the caller needs to answer. Core sends this text as a `final_answer` message. Supporting detail in `display` arrives as the `output` of a completed `mcp_call` named `show`, with the default `server_label` of `delegation_core`.
+
+Use `null` for `display` when the answer has no useful screen detail. Core can make one tool-free formatting attempt for plain text or invalid JSON and can fall back to a plain-text answer. For harness workers, formatting uses the backend endpoint configured for Live. A client-supplied response format takes precedence.
 
 ### Client Delegation
 
@@ -143,7 +147,7 @@ A custom client can resume the same Responses-mode WebSocket call in server memo
 
 Use valid UTF-8 text of 1 through 128 characters for `operation_id` and `request_id`. An exact retry of a successful claim returns `session.resume.receipt` until that claim's original grace deadline. Only the first successful claim opens an attachment. An unavailable claim returns `resume_unavailable`.
 
-Use `pending.results` and `pending.unclear_calls` in `session.resumed` to check the state of earlier work. Return known tool results with their original call IDs and stable operation IDs. Verify an uncertain action's outcome before issuing it again. A clean close, grace expiry, or server restart ends the reconnect lease. The gateway ends the call if the retained event journal exceeds 512 records or 2 MiB.
+Use `pending.results` and `pending.unclear_calls` in `session.resumed` to check the state of earlier work. Return known tool results with their original call IDs and stable operation IDs. Verify an uncertain action's outcome before issuing it again. A clean close, grace expiry, or server restart ends the reconnect lease. The gateway ends the call if it cannot retain required events within the journal limits of 512 records and 2 MiB. An optional work status update can replace its earlier snapshot only if the update fits.
 
 ### Work That Outlives the Call
 

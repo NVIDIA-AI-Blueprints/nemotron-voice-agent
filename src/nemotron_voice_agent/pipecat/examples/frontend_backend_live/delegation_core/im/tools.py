@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import Texts
 
 
+WORK_LIFECYCLE_TOOLS = ("cancel_work", "set_work_state")
+
+
 @dataclass(frozen=True)
 class Invocation:
     """One canonical work-tool invocation; never a mutable task-wide last-call variable."""
@@ -33,6 +36,7 @@ class CallerMessage(StrictSettings):
 
     kind: Literal["question", "status"]
     message: Text
+    display: Text | None = None
     question_id: Text | None = None
 
     @model_validator(mode="after")
@@ -94,12 +98,22 @@ class WorkTools:
         *,
         resolve: Callable[[Invocation], str],
         set_state: Callable[[Invocation], str],
+        display_enabled: bool,
     ):
         """Bind this session's existing records, tools, and execution callbacks."""
         self.names, self.texts = names, texts
         self.cancel, self.publish, self.carry_on, self.resolve = cancel, publish, carry_on, resolve
         self.set_state = set_state
         self.label, self.schemas = label, texts.work_tools
+        if not display_enabled and "caller_message" in names:
+            schema = self.schemas["caller_message"]
+            parameters = schema["parameters"]
+            properties = dict(parameters.get("properties", {}))
+            properties.pop("display", None)
+            self.schemas = {
+                **self.schemas,
+                "caller_message": {**schema, "parameters": {**parameters, "properties": properties}},
+            }
         self._bindings: dict[str, str] = {}
         self._receipts: dict[str, str] = {}
         self._failures: dict[str, BaseException] = {}

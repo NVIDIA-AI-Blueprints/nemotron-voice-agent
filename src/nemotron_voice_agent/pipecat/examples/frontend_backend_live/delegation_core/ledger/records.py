@@ -157,7 +157,6 @@ class Question:
     item_id: str | None = None
     publication_revision: int = 0
     publication_call_id: str = ""
-    created_input_revision: int = 0
     previous_owners: tuple[str, ...] = ()
     input_caller_order: int = 0
 
@@ -196,6 +195,8 @@ class Task(Record):
     publications: dict[str, dict] = field(default_factory=dict)
     continues: str | None = None
     verifies: str | None = None
+    retired_execution_ids: set[tuple[str, str]] = field(default_factory=set)
+    retained_execution_predecessors: set[str] = field(default_factory=set)
     # Canonical lineage survives pruning the successor's own records/history.
     successor_task_id: str | None = None
     successor_work_id: str | None = None
@@ -204,6 +205,7 @@ class Task(Record):
     history_mode: str = "shared"
     answer: str | None = None
     answer_item_id: str | None = None
+    published_answer_item_id: str | None = None
     answer_publication: str = "none"
     started_at: float | None = None
     ended_at: float | None = None
@@ -219,6 +221,13 @@ class Task(Record):
     def retained_answer(self) -> str | None:
         """Return the answer eligible for conversation context."""
         return None if self.answer_publication == "superseded" else self.answer
+
+    @property
+    def execution_predecessors(self) -> set[str]:
+        """Return the task IDs that can contribute exact execution evidence."""
+        return {identity for identity in (self.continues, self.verifies) if identity is not None} | (
+            self.retained_execution_predecessors
+        )
 
     def record_unresolved_input(self, order: int) -> bool:
         """Keep the refusal until input at least as recent has reached this task."""
@@ -308,8 +317,18 @@ class Action(Record):
     app_delivered: bool | None = None
     app_response_id: str | None = None
     output: str | list[dict] | None = None
+    worker_output: str | list[dict] | None = None
     late_output: str | list[dict] | None = None
     late_outcome: str | None = None
+
+    @property
+    def output_for_worker(self) -> str | list[dict] | None:
+        """Return actual late evidence or the accepted worker-facing projection of a settled result."""
+        if self.late_outcome is not None:
+            return self.late_output
+        if self.worker_output is not None:
+            return self.worker_output
+        return self.output if self.state in ("done", "failed") else None
 
     def execution_fact(self, *, outcome_key: Literal["outcome", "state"] = "outcome") -> dict:
         """Describe the latest known outcome from the canonical action record."""
@@ -350,6 +369,7 @@ class WorkLedger:
         self.tasks: dict[str, Task] = {}
         self.steerings: dict[str, Steering] = {}
         self.actions: dict[str, Action] = {}
+        self._retired_executions: dict[tuple[str, str], Action] = {}
         self.controls: dict[str, ControlAction] = {}
         self._works_made = 0
         self._steerings_made = 0
@@ -367,16 +387,23 @@ class WorkLedger:
         response = self.responses[response_id] = Response(response_id, delegation=delegation_id)
         return response
 
-    def new_work(self, requests: Sequence[str], settings: dict, briefs: Sequence[str] = ()) -> Work:
-        """Record a new queued Work for ``requests``, oldest first, with one queued task per brief (one with none)."""
-        self._works_made += 1
-        work_id = f"W{self._works_made}"
+    def draft_work(
+        self, requests: Sequence[str], settings: dict, briefs: Sequence[str] = (), *, offset: int = 0
+    ) -> Work:
+        """Prepare a queued Work and its tasks without changing the ledger."""
+        work_id = f"W{self._works_made + offset + 1}"
         work = Work(work_id, carrier=requests[-1], requests=list(requests), settings=dict(settings))
         for number, brief in enumerate(briefs or (None,), start=1):
-            task = self.tasks[f"{work_id}.{number}"] = Task(f"{work_id}.{number}", work=work_id, brief=brief)
-            work.tasks.append(task)
-        self.works[work_id] = work
+            work.tasks.append(Task(f"{work_id}.{number}", work=work_id, brief=brief))
         return work
+
+    def register_work(self, work: Work) -> None:
+        """Record a Work prepared for the next allocation."""
+        if work.id != f"W{self._works_made + 1}":
+            raise ValueError(f"Unexpected new Work identity: {work.id}")
+        self._works_made += 1
+        self.tasks.update((task.id, task) for task in work.tasks)
+        self.works[work.id] = work
 
     def new_steering(self, task_id: str) -> Steering:
         """Record new waiting steering of the task ``task_id``."""
@@ -392,10 +419,50 @@ class WorkLedger:
         self.actions[call_id] = action
         return action
 
+    def retired_executions(self, task_ids: Collection[str]) -> tuple[Action, ...]:
+        """Return completed receipts inherited through the specified task ancestry."""
+        retained = {
+            key for task_id in task_ids if (task := self.tasks.get(task_id)) for key in task.retired_execution_ids
+        }
+        return tuple(action for key, action in self._retired_executions.items() if key in retained)
+
+    def _retire_executions(self, gone: set[str]) -> None:
+        """Pass verified receipts through a pruned link, retaining one bounded copy of each."""
+        if not gone:
+            return
+        for action in self.actions.values():
+            if action.task not in gone or action.runner == "im":
+                continue
+            if (action.late_outcome or action.state) not in ("done", "failed"):
+                continue
+            key = (action.task, action.id)
+            self._retired_executions[key] = action
+            self.tasks[action.task].retired_execution_ids.add(key)
+
+        survivors = [task for task in self.tasks.values() if task.id not in gone]
+        for task in survivors:
+            predecessors = task.execution_predecessors & gone
+            task.retained_execution_predecessors.difference_update(gone)
+            seen: set[str] = set()
+            while predecessors:
+                predecessor = self.tasks[predecessors.pop()]
+                seen.add(predecessor.id)
+                task.retired_execution_ids.update(predecessor.retired_execution_ids)
+                linked = predecessor.execution_predecessors & self.tasks.keys()
+                predecessors.update((linked & gone) - seen)
+                task.retained_execution_predecessors.update(linked - gone)
+
+        referenced = {key for task in survivors for key in task.retired_execution_ids}
+        keep = [key for key in self._retired_executions if key in referenced][-MAX_KEPT_CLOSED:]
+        self._retired_executions = {key: self._retired_executions[key] for key in keep}
+        for task in survivors:
+            task.retired_execution_ids.intersection_update(self._retired_executions)
+
     def prune(self, needed: Collection[str] = (), sources: Collection[str] = ()) -> list[Work]:
         """Forget what no open or recent Work needs, and return the Works forgotten."""
         forgotten = [self.works.pop(key) for key in _closed(self.works, needed)[:-MAX_KEPT_CLOSED]]
         gone = {task.id for work in forgotten for task in work.tasks}
+        self._retire_executions(gone)
         for task_id in gone:
             del self.tasks[task_id]
         for records in (self.actions, self.steerings):

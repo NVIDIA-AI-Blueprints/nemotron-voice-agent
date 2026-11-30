@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
     input_item,
     is_output_content,
+    model_items,
 )
 from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
 from nemotron_voice_agent.pipecat.shared.ids import uid
@@ -89,7 +90,7 @@ class OpenAIResponsesBackend(Backend):
             request["tool_choice"] = "auto" if _named(choice) in gone else choice
         request.update(
             model=payload.get("model") or self.endpoint.model,
-            input=[_responses_input(item) for item in payload["input"]],
+            input=[_responses_input(item) for item in model_items(payload["input"])],
             store=False,
             prompt_cache_key=self.cache_key,
             stream=True,

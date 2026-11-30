@@ -37,6 +37,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
     CallerMessage,
+    CompleteDecision,
     ConductorInput,
     DecisionRejected,
     Pause,
@@ -47,7 +48,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskSpec,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData, WorkerDraft
 from tests.unit.pipecat.delegation_core.harness.doubles import (
     FakeHost,
     FakeTaskContext,
@@ -220,6 +221,7 @@ class TurnTests(Harness):
         instructions = {**item, "role": "developer", "id": "scoped_input_app"}
         caller = {**item, "id": "scoped_input_caller"}
         scope = WorkerData(item, id="scoped_input_worker")
+        draft = WorkerDraft({"role": "assistant", "content": "I found several teas."})
         harness = settings()
         prompts = harness.prompts.model_copy(update={"user": "Caller input: {text}"})
         harness = harness.model_copy(update={"prompts": prompts})
@@ -235,14 +237,16 @@ class TurnTests(Harness):
         for output, text in cases:
             with self.subTest(output=output):
                 result = {"type": "function_call_output", "call_id": "call_1", "output": output}
-                task = FakeTaskContext(history=[instructions, caller, scope, call, result])
+                task = FakeTaskContext(history=[instructions, caller, scope, draft, call, result])
                 session = await self.open(task=task, harness=harness)
                 prompt = session.texts("prompt")[0]
                 self.assertIn(prompts.output.format(name="get_menu", output=text), prompt)
                 lines = prompt.splitlines()
-                self.assertIn(json.dumps({"role": "developer", "id": "scoped_input_app", "content": data}), lines)
+                self.assertIn(f"Application context:\n{data}", prompt)
+                self.assertNotIn("scoped_input_app", prompt)
                 self.assertIn(f"Caller input: {data}", lines)
                 self.assertIn(data, lines)
+                self.assertIn("Earlier worker draft (not spoken):\nI found several teas.", prompt)
 
     async def test_a_streamed_answer_ends_the_turn_and_sends_no_cancel(self):
         session = await self.open()
@@ -296,6 +300,8 @@ class TurnTests(Harness):
 
     async def test_a_plain_agents_cards_are_activity_only(self):
         session = await self.open(harness=plain())
+        self.task.progress = mock.Mock()
+        session.put(PlanUpdate(("search (in_progress)",)))
         session.say("m1", "Looking.", thought=False)
         session.put(ToolCard("tc1", "Looking up the menu", {}))
         session.put(ToolCardEnd("tc1", False, "ok"))
@@ -303,6 +309,7 @@ class TurnTests(Harness):
         session.end(1)
         events = await self.rest()
         self.assertEqual(self.task.started, [])
+        self.task.progress.assert_not_called()
         self.assertEqual(answers(events, "commentary"), ["Looking."])
         self.assertEqual(answers(events), ["Found it."])
         self.assertIsNone(events[-1]["response"].get("usage"))
@@ -385,6 +392,28 @@ class SteeringTests(Harness):
         self.assertEqual(texts(await collector), ["Updated result."])
         self.assertEqual(self.task.settled, [("steer_1", "applied")])
         self.assertEqual(session.cancels, 1)
+
+    async def test_steering_a_borrowed_control_wakes_its_reader(self):
+        run = self.make()
+        task = FakeTaskContext()
+        task.original_context, task.business_access = self.task, "core_only"
+        control = BorrowedControl(run, task)
+        collector = asyncio.create_task(read_all(control.events()))
+        await until(lambda: self.host.runtime.client.sessions and self.host.runtime.client.sessions[0].sent)
+        session = self.host.runtime.client.sessions[0]
+
+        task.steer_with(STEERING)
+        control.steer()
+        await until(lambda: session.cancels == 1)
+        session.end(1, "cancelled")
+        await until(lambda: len(session.texts("prompt")) == 2)
+        self.assertIn("Make it two.", session.texts("prompt")[1])
+        session.answer(2, "corrected", "I updated the request.")
+
+        self.assertEqual(answers(await collector), ["I updated the request."])
+        self.assertEqual((task.settled, self.task.settled), ([("steer_1", "applied")], []))
+        self.assertEqual(await control.stop(), "stopped")
+        self.assertEqual(await run.stop(), "stopped")
 
     async def test_bridge_does_not_adopt_a_tool_request_received_before_follow_up_dispatch(self):
         tools = RecordingTools()
@@ -479,6 +508,23 @@ class StopTests(Harness):
         native.end(1, "cancelled", USAGE)
         await until(lambda: self.host.runtime.places == 0)
 
+    async def test_stop_keeps_the_runtime_place_until_an_opening_session_settles(self):
+        run = self.make(stop_timeout_seconds=0.05)
+        self.host.bridge.lists = False
+        reader = asyncio.create_task(read_all(run.events()))
+        await until(lambda: self.host.runtime.client.sessions)
+        [session] = self.host.runtime.client.sessions
+        [door] = self.host.bridge.doors.values()
+
+        self.assertEqual(await run.stop(), "unconfirmed")
+        self.assertEqual(self.host.runtime.places, 1)
+        door.listed.set()
+
+        self.assertEqual(await reader, [])
+        self.assertTrue(session.retired and door.retired)
+        self.assertEqual((self.host.runtime.places, session.sent), (0, []))
+        self.assertEqual(self.task.traced("harness.session_opened"), [])
+
     async def test_a_stop_cancels_the_prompt_and_retires_the_door(self):
         session = await self.open()
         held = asyncio.ensure_future(self.run.door.call("get_menu", {}))
@@ -520,9 +566,9 @@ class StopTests(Harness):
 
     async def test_a_turn_whose_task_call_raises_is_cancelled(self):
         task = FakeTaskContext(declared=())
-        task.progress = mock.Mock(side_effect=RuntimeError("the IM failed"))
+        task.tool_observed = mock.Mock(side_effect=RuntimeError("the IM failed"))
         session = await self.open(task=task)
-        session.put(PlanUpdate(("search (in_progress)",)))
+        session.put(ToolCard("tc1", "lookup", {}, bridged=False))
         with self.assertRaisesRegex(RuntimeError, "the IM failed"):
             await self.rest()
         self.assertEqual((session.outstanding, session.cancels, session.retired), (frozenset({1}), 1, True))
@@ -634,9 +680,10 @@ class UnderTheImTests(IMCase):
                 late = await submit_start(old_door, "D1", "Late decision.")
                 self.assertEqual(late, old_door.vocabulary.idle)
                 self.assertFalse(im.works)
-                self.assertIn(json.dumps({"placement_attempt": 2}), fresh.texts("prompt")[0])
-                reason = "connection closed before a decision" if disconnected else "one complete decision call"
-                self.assertIn(reason, fresh.texts("prompt")[0])
+                retry_prompt = fresh.texts("prompt")[0]
+                self.assertIn("The previous turn ended without a complete decision.", retry_prompt)
+                self.assertIn("Find a dinner table.", retry_prompt)
+                self.assertNotIn("decision_rejection", retry_prompt)
                 if repaired:
                     await submit_start(self.runs.harness.door, "D1", "Find a dinner table.")
                     fresh.end(1, usage=DECIDED)
@@ -836,8 +883,8 @@ class UnderTheImTests(IMCase):
         [pending] = run.foreground.next_prompts
         self.assertEqual(len(native.sent), 1)
         envelope = pending.items[-1]
-        [source] = json.loads(envelope["content"][0]["text"])["private_backend_data"]["source_message_ids"]
-        self.assertIn(source, self.host.renderer.steering(pending))
+        source = "D2"
+        self.assertIn(f"Caller reply references\n{source}", self.host.renderer.steering(pending))
         self.assertEqual(run.task.input_revision, 1)
         resolution = {"resolutions": [{"question_id": "W1.1.Q1", "disposition": "answered", "input_ref": source}]}
         with self.assertRaisesRegex(ValueError, "newer applied"):
@@ -848,7 +895,7 @@ class UnderTheImTests(IMCase):
         self.assertEqual((len(self.runs.runs), len(self.client.sessions), native.cancels), (1, 1, 1))
         self.assertEqual(run.task.work.carrier, "D2")
         self.assertIn(source, native.texts("prompt")[1])
-        self.assertIn(json.dumps(envelope["content"][0]["text"]), native.texts("prompt")[1])
+        self.assertIn(envelope["content"][0]["text"], native.texts("prompt")[1])
         await until(lambda: run.task.input_revision == 2)
         self.assertEqual(run.task.input_revision, 2)
         resolved = json.loads(await run.door.call("resolve_questions", resolution))
@@ -856,6 +903,151 @@ class UnderTheImTests(IMCase):
         self.assertEqual(run.task.record.questions[0].input_ref, "W1.1.I2")
         native.answer(2, "m2", "A large coffee.", usage=LATER_USAGE)
         self.assertEqual(answers(await read_all(reply.stream)), ["A large coffee."])
+
+    async def test_native_reprompt_checks_retained_context_before_cancellation(self):
+        for budget, size, fits in ((500, 250, True), (500, 1000, False), (750, 1000, True)):
+            with self.subTest(budget=budget, size=size):
+                self.host = FakeHost(settings())
+                self.client, self.runs = self.host.runtime.client, Runs(self.host)
+                im = self.session(self.runs, context_tokens=budget)
+                initial = im.admit(ask("Initial request " + "x" * size), delegation_id="D1")
+                native = await self.prompted(1)
+                correction = "Correction " + "y" * size
+                reply = im.admit(ask(correction), delegation_id="D2")
+                if fits:
+                    await until(lambda native=native: native.cancels == 1)
+                    native.end(1, "cancelled")
+                    await self.prompted(2)
+                    self.assertIn(correction, native.texts("prompt")[1])
+                    native.answer(2, "corrected", "Corrected answer.")
+                    self.assertEqual(answers(await read_all(reply.stream)), ["Corrected answer."])
+                else:
+                    self.assertEqual(answers(await read_all(reply.stream)), [im.texts.routing_rejected_output])
+                    self.assertEqual(native.cancels, 0)
+                    native.answer(1, "initial", "Initial answer.")
+                    self.assertEqual(answers(await read_all(initial.stream)), ["Initial answer."])
+                self.assertEqual(len(self.client.sessions), 1)
+                await im.close()
+
+    async def test_native_reprompt_omits_unrelated_work_when_a_mixed_decision_fills_the_budget(self):
+        plan = planned(
+            Start(("D1",)),
+            CompleteDecision((Start(("D2",)), Steer(("D3",), (WorkTarget("W1", ("W1.1",)),)))),
+        )
+        plan.model_placement = False
+        im = self.session(Runs(self.host, plan, max_running=3), context_tokens=500)
+        first = im.admit(ask("Original request " + "x" * 250), delegation_id="D1")
+        original = await self.prompted(1)
+        independent = "Independent request " + "b" * 250
+        second = im.admit(ask(independent), delegation_id="D2")
+        correction = "Correction " + "y" * 250
+        third = im.admit(ask(correction), delegation_id="D3")
+        other = await self.prompted(1, index=1)
+
+        await until(lambda: original.cancels == 1)
+        original.end(1, "cancelled")
+        await self.prompted(2)
+        self.assertIn(correction, original.texts("prompt")[1])
+        self.assertNotIn(independent, original.texts("prompt")[1])
+        original.answer(2, "updated", "Corrected answer.")
+        other.answer(1, "independent", "Independent answer.")
+        await read_all(first.stream)
+        self.assertEqual(answers(await read_all(second.stream)), ["Independent answer."])
+        self.assertEqual(answers(await read_all(third.stream)), ["Corrected answer."])
+        self.assertEqual(len(self.client.sessions), 2)
+
+    async def test_native_reprompt_accounts_for_the_completed_tools_before_interrupting(self):
+        cases = (
+            (True, 0, True, True),
+            (True, 800, False, True),
+            (True, 800, False, False),
+            (False, 800, False, False),
+            (True, 2400, None, True),
+        )
+        for tool_before_cancel, output_size, same_session, has_answer in cases:
+            with self.subTest(tool_before_cancel=tool_before_cancel, output_size=output_size, has_answer=has_answer):
+                self.host = FakeHost(settings())
+                self.client, self.runs = self.host.runtime.client, Runs(self.host)
+                im = self.session(self.runs, context_tokens=500)
+                original = im.admit(ask("Original lookup " + "x" * 250), delegation_id="D1")
+                native = await self.prompted(1)
+                worker = self.runs.runs[0]
+                tool = ToolCard("tc1", "native_search", {"query": "coffee"}, bridged=False)
+                if tool_before_cancel:
+                    native.put(tool)
+                    await until(lambda worker=worker: worker.foreground.cards_open)
+                correction = "Correct lookup " + "y" * 160
+                update = im.admit(ask(correction), delegation_id="D2")
+                await until(lambda worker=worker: worker.foreground.next_prompts)
+                result = "Known completion, no rerun: " + "z" * output_size
+                if tool_before_cancel:
+                    self.assertEqual(native.cancels, 0)
+                    native.put(ToolCardEnd("tc1", False, result))
+                    if has_answer:
+                        native.answer(1, "old", "Obsolete answer.")
+                    else:
+                        native.end(1, "end_turn")
+                else:
+                    await until(lambda native=native: native.cancels == 1)
+                    native.put(tool)
+                    native.put(ToolCardEnd("tc1", False, result))
+                    native.end(1, "cancelled")
+                if same_session is not None:
+                    prompt = 2 if same_session else 1
+                    target = await self.prompted(prompt, index=0 if same_session else 1)
+                    self.assertIn(correction, target.texts("prompt")[-1])
+                    if not same_session:
+                        self.assertIn(result, target.texts("prompt")[-1])
+                    target.answer(prompt, "fresh", "Updated answer.")
+
+                old_events = await read_all(original.stream)
+                self.assertEqual(old_events[-1]["type"], "response.completed")
+                self.assertNotIn("Obsolete answer.", texts(old_events))
+                updated_events = await read_all(update.stream)
+                if same_session is None:
+                    self.assertEqual(len(self.client.sessions), 1)
+                    self.assertEqual(updated_events[-1]["type"], "response.failed")
+                    self.assertIn("Backend context budget exceeded", str(updated_events[-1]))
+                else:
+                    self.assertEqual(answers(updated_events), ["Updated answer."])
+                action = im.ledger.actions["tc1"]
+                self.assertEqual((action.state, action.output), ("done", result))
+                await im.close()
+
+    async def test_native_reprompt_can_discard_an_unrelated_summary_already_in_history(self):
+        plan = planned(Start(("D1",)), Start(("D2",)), Steer(("D3",), (WorkTarget("W2"),)))
+        backend = Runs(self.host, plan)
+        im = self.session(backend, context_tokens=420)
+        earlier_text = "Previous lookup: " + "a" * 150
+        earlier = im.admit(ask(earlier_text), delegation_id="D1")
+        prior = await self.prompted(1)
+        prior.answer(1, "previous", "Previous work is done.")
+        await read_all(earlier.stream)
+        await until(lambda: not im.works)
+        initial = im.admit(ask("Active lookup: " + "b" * 100), delegation_id="D2")
+        native = await self.prompted(1, index=1)
+        worker = backend.runs[1]
+        (summary,) = [
+            item
+            for item in worker.task.history()
+            if any(
+                part.get("text", "").startswith(worker.task.texts.records_block.split("{records}")[0])
+                for part in item.get("content", ())
+                if isinstance(part, dict)
+            )
+        ]
+
+        correction = "Correct the active lookup: " + "c" * 250
+        updated = im.admit(ask(correction), delegation_id="D3")
+        await until(lambda: native.cancels == 1)
+        (steering,) = worker.foreground.next_prompts
+        self.assertNotIn(summary["id"], {item.get("id") for item in worker.task.history(extra=steering.items)})
+        native.end(1, "cancelled")
+        await self.prompted(2, index=1)
+        self.assertIn(correction, native.texts("prompt")[1])
+        native.answer(2, "updated", "Corrected answer.")
+        self.assertEqual((await read_all(initial.stream))[-1]["type"], "response.completed")
+        self.assertEqual(answers(await read_all(updated.stream)), ["Corrected answer."])
 
     async def test_the_door_answers_a_repeat_from_the_record(self):
         im = self.session(self.runs)
@@ -1424,7 +1616,7 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         envelope = {"actions": [steer_action("d_new", {"work_id": work, "task_ids": [task]})]}
         return json.loads(await self.conductor.door.call("submit_decision", envelope))
 
-    async def test_a_rejected_envelope_ends_the_native_turn_without_more_placement_calls(self):
+    async def test_two_rejected_envelopes_end_the_native_turn_without_more_placement_calls(self):
         repeat = {"actions": [steer_action("d_new", {"work_id": "W1", "task_ids": ["W1.1"]})]}
         malformed = {
             "actions": [
@@ -1451,16 +1643,19 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
                 deciding, native = await self.deciding(given(a_request("d_new", "Use green tea.")), target)
                 call = self.conductor.door.capture_call()
                 refused = json.loads(await call("submit_decision", payload))
-                self.assertEqual(refused["status"], "rejected")
+                self.assertEqual((refused["status"], refused["executed"]), ("rejected", False))
                 self.assertIn(error, refused["error"])
-                self.assertEqual(json.loads(await call("submit_decision", repeat)), refused)
+                self.assertFalse(deciding.done())
+                refused_again = json.loads(await call("submit_decision", repeat))
+                self.assertEqual(refused_again, json.loads(rejection.tool_output()))
+                self.assertEqual(json.loads(await call("submit_decision", repeat)), refused_again)
                 with self.assertRaises(DecisionRejected) as ended:
                     await asyncio.wait_for(deciding, 1)
-                self.assertEqual(str(ended.exception), refused["error"])
-                self.assertEqual(target.place.await_count, expected_placements)
+                self.assertIs(ended.exception, rejection)
+                self.assertEqual(target.place.await_count, expected_placements + 1)
                 self.assertEqual((len(native.texts("prompt")), native.retired, native.cancels), (1, True, 1))
 
-    async def test_a_normal_native_terminal_preserves_the_typed_rejection_for_a_fresh_core_attempt(self):
+    async def test_a_refused_target_can_be_corrected_from_its_tool_output_in_the_same_native_turn(self):
         from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent.render import (
             round_input,
         )
@@ -1478,24 +1673,14 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
             tasks=(replace(active.tasks[0], continues="W0.1", steering="active"),),
         )
         initial = given(a_request("d_new", "Use green tea."), works=(old, active))
-        target = SimpleNamespace(place=mock.AsyncMock(side_effect=rejection))
+        receipt = json.dumps({"actions": [{"state": "applied"}]})
+        target = SimpleNamespace(place=mock.AsyncMock(side_effect=[rejection, receipt]))
         deciding, native = await self.deciding(initial, target)
         refused = await self.submit_steer("W0", "W0.1")
-        self.assertEqual(refused, {"status": "rejected", "error": str(rejection)})
-        native.end(1, usage=self.used())
-        with self.assertRaises(DecisionRejected) as ended:
-            await deciding
-        self.assertIs(ended.exception, rejection)
+        self.assertEqual(refused, {"status": "rejected", "executed": False, "error": str(rejection)})
         self.assertEqual(target.place.await_count, 1)
-        self.assertTrue(native.retired)
-        self.assertEqual(self.target.decisions, [])
-        retry = replace(initial, attempt=2, decision_rejection=str(ended.exception))
-        repairing, fresh = await self.deciding(retry)
-        self.assertIsNot(fresh, native)
-        [prompt] = fresh.texts("prompt")
+        [prompt] = native.texts("prompt")
         for fact in (
-            json.dumps({"placement_attempt": 2}),
-            json.dumps({"decision_rejection": str(rejection)}),
             '"successor_task_id": "W1.1"',
             '"successor_work_id": "W1"',
             '"steering": "continued"',
@@ -1504,8 +1689,7 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
             '"text": "Use black tea."',
         ):
             self.assertIn(fact, prompt)
-        rendered = json.loads(round_input(retry)["content"][0]["text"])
-        self.assertEqual((rendered["placement_attempt"], rendered["decision_rejection"]), (2, str(rejection)))
+        rendered = json.loads(round_input(initial)["content"][0]["text"])
         self.assertEqual(
             rendered["routing_targets"], {"steer": [{"work_id": "W1", "task_ids": ["W1.1"]}], "continues": []}
         )
@@ -1515,11 +1699,12 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
             {"successor_task_id": "W1.1", "successor_work_id": "W1", "steering": "continued"},
         )
         self.assertEqual((current["continues"], current["steering"]), ("W0.1", "active"))
-        await self.submit_steer("W1", "W1.1")
-        fresh.end(1, usage=self.used())
-        await repairing
-        self.assertEqual(self.conductor.round, 2)
-        self.assertEqual(self.target.decisions, [Steer(("d_new",), (WorkTarget("W1", ("W1.1",)),))])
+        self.assertEqual(await self.submit_steer("W1", "W1.1"), json.loads(receipt))
+        native.end(1, usage=self.used())
+        await deciding
+        self.assertEqual(self.conductor.round, 1)
+        self.assertFalse(native.retired)
+        self.assertEqual(target.place.await_args.args[0].actions, (Steer(("d_new",), (WorkTarget("W1", ("W1.1",)),)),))
 
     async def test_dropped_conductor_turn_reports_unknown_usage_once_with_its_own_correlation(self):
         for ending in ("timeout", "close", "detach", "catalog error"):
@@ -1748,22 +1933,24 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         self.make()
         works = (an_open_work(), an_ended_work())
         line = {"source_message_id": "d_new", "sequence": 2, "text": "Find teas."}
-        request = replace(a_request("d_new", "Find teas."), caller_lines=(line,))
+        request = a_request("d_new", "Find teas.")
+        request = replace(request, input=({**request.input[0], "id": "d_new"},), caller_lines=(line,))
         task, session = await self.deciding(given(request, works=works, conversation=EARLIER))
         [prompt] = session.texts("prompt")
         for part in (
             "Earlier: book a table.",
-            "Queued requests, oldest first:\nQueued delegation ID: d_new\n"
-            + json.dumps({"source_lines": [line]})
-            + "\nFind teas.",
-            '[W1] running, carried by d_old; requests: {"delegation_id": "d_old", '
-            '"delivery": "landed", "text": "Find teas."}',
-            'task W1.1: {"state": "running", "stop": "none", "answer_publication": "none", '
-            '"tool_results": [], "tool_results_omitted": 0} for 3 s; '
-            "steps: get_menu: done; newest note: Looking it up.",
-            "[W0] answered, carried by d_done",
+            '[W1] running\n{"delegation_id": "d_old", "delivery": "landed", "text": "Find teas."}',
+            'Task W1.1: {"state": "running", "progress": "Looking it up."}',
+            "[W0] answered",
         ):
             self.assertIn(part, prompt)
+        self.assertTrue(
+            prompt.endswith(
+                "Requests to route, oldest first\nQueued delegation ID: d_new\n"
+                "Caller [d_new, sequence 2]: Find teas.\n\n"
+                "Call submit_decision for these requests and wait for its receipt before ending the turn."
+            )
+        )
         folder = self.host.runtime.client.folders[0]
         self.assertEqual((folder / ".hermes.md").read_text().strip(), self.host.vocabulary.instructions(3))
         self.assertEqual(self.host.runtime.client.servers[0].name, "c1")
@@ -1854,23 +2041,32 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_restarted_decide_cancels_and_fences_its_native_turn(self):
-        self.make()
-        session = await self.placed(given(a_request("d_0", "Book."), conversation=EARLIER))
-        task, _ = await self.deciding(given(a_request("d_1", "Teas?"), conversation=EARLIER, new_from=1))
-        turn = self.conductor.turn
-        task.cancel(PlacementExpired)
-        await turns()
-        self.assertFalse(task.done())
-        refused = await submit_start(self.conductor.door, "d_1", "Caller request.")
-        self.assertEqual(json.loads(refused), {"status": "superseded", "executed": False})
-        self.assertFalse(turn.control_completed)
-        session.end(2, "cancelled", usage=self.used())
-        await asyncio.gather(task, return_exceptions=True)
-        self.assertEqual(self.target.decisions[-1].delegations, ("d_0",))
-        self.assertEqual(session.cancels, 1)
-        self.assertIs(await self.placed(given(a_request("d_2", "Green."), conversation=EARLIER, new_from=1)), session)
-        self.assertEqual(len(session.texts("prompt")), 3)
-        self.assertNotIn("Earlier: book a table.", session.texts("prompt")[2])
+        for dispatch in ("dispatched", "unknown", "not_dispatched"):
+            with self.subTest(dispatch=dispatch):
+                self.make()
+                session = await self.placed(given(a_request("d_0", "Book."), conversation=EARLIER))
+                session.hold_next_prompt = dispatch == "not_dispatched"
+                task, _ = await self.deciding(given(a_request("d_1", "Teas?"), conversation=EARLIER, new_from=1))
+                turn = self.conductor.turn
+                task.cancel(PlacementExpired)
+                await turns()
+                self.assertFalse(task.done())
+                refused = await submit_start(self.conductor.door, "d_1", "Caller request.")
+                self.assertEqual(json.loads(refused), {"status": "superseded", "executed": False})
+                self.assertFalse(turn.control_completed)
+                session.end(2, "cancelled", usage=self.used(), dispatch=dispatch)
+                await asyncio.gather(task, return_exceptions=True)
+                self.assertEqual(self.target.decisions[-1].delegations, ("d_0",))
+                self.assertEqual(session.cancels, 1)
+                replacement = given(a_request("d_2", "Green."), conversation=EARLIER, new_from=1)
+                next_session = await self.placed(replacement)
+                reused = dispatch == "not_dispatched"
+                self.assertEqual(next_session is session, reused)
+                self.assertEqual(session.retired, not reused)
+                prompt = next_session.texts("prompt")[-1]
+                self.assertIn("Green.", prompt)
+                self.assertNotIn("Teas?", prompt)
+                self.assertEqual("Earlier: book a table." in prompt, not reused)
 
     async def test_the_next_decide_waits_for_a_turn_a_cancelled_one_left(self):
         # A hang-up cancels a decide() once, and it reads its turn on; a hang-up after a restart cancels it twice, and

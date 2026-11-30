@@ -49,11 +49,19 @@ my_custom_prompt:
 
 The **Prompts** tab shows the configured prompt sections in request order for the Talker, Writer, backend worker, and conductor when enabled. It labels where the request includes runtime context such as conversation history, work status, and tool results.
 
+The Talker receives recent conversation, a work summary, and any caller input awaiting a routing decision, in that order. The work summary groups tasks by request and distinguishes active work from results awaiting speech.
+
+Built-in presets share speaking instructions between the Talker and Writer. Put the Talker's preset-specific delegation rules under `agent_prompts.Routing.<preset>`. Say which requests need a fresh check and which can use an earlier reply.
+
+For a result reply, the Writer receives ready answers and relevant conversation. Unfinished answers appear separately so the Writer can decide whether to resume them after an interruption.
+
 Before connecting, open an editable section and select **Edit**, then **Save**. Saved edits apply to new sessions for this example in the same browser. If a section appears in several calls, the edit applies to each call. Select **Reset** to restore the section’s built-in text. Edit the YAML to change the server defaults.
 
-A `PROMPT_FILE_PATH` override replaces the full catalog. When upgrading, copy the current [Live prompt catalog](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/prompts.yaml) and reapply your custom instructions. Keep its required `Cascade`, `Lines`, and `Core` entries and tool schemas. Restart the server after editing Core entries or the default backend prompt.
+A `PROMPT_FILE_PATH` override supplies the full catalog. Start with the [Live prompt catalog](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/prompts.yaml) and customize its instructions. Include the required `Cascade`, `Lines`, and `Core` entries and tool schemas. Restart the server after editing Core entries or the default backend prompt.
 
-Use `session.instructions` for speaking style and a short description of what to delegate, such as checking availability or changing a booking. In Responses mode, put business rules in `delegation.responses.instructions` and function schemas in `delegation.responses.tools`. Apply disclosure rules to both sides because the frontend can speak a current backend result as written if rewording fails. For session updates, refer to [Live Session Settings](use-live-gateway.md#session-settings).
+`Cascade.routing_json_rules` defines `speech` for direct replies and `lead_in` for handoff acknowledgments. `Cascade.call_hints.lead_in` describes the acknowledgment field. Use `{keys}` in `Cascade.writer_batch_rules` for the reply's field names and `{text}` in `Cascade.writer_notes.unfinished` for the unplayed text.
+
+Custom UI prompts and explicit `session.instructions` supply the application instructions for Talker and Writer calls. Include speaking style and a short description of what to delegate, such as checking availability or changing a booking. In Responses mode, put business rules in `delegation.responses.instructions` and function schemas in `delegation.responses.tools`. Apply disclosure rules to both sides because the frontend can speak a current backend result as written if rewording fails. For session updates, refer to [Live Session Settings](use-live-gateway.md#session-settings).
 
 For the experimental `tools` talker style, keep `Cascade.tool_frame_before`, `tool_routing`, `tool_rules`, and the `tools.delegate` and `tools.wait` schemas. Reconnectable calls also need the `Cascade.attachment_note` template with its plain `{text}` placeholder. Refer to [Talker Style](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#talker-style) and [Resume a Dropped WebSocket Call](use-live-gateway.md#resume-a-dropped-websocket-call).
 

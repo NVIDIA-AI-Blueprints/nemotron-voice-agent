@@ -8,16 +8,17 @@ CAFE_TOOLS = [
         "type": "function",
         "name": "get_menu",
         "description": (
-            "Look up Bluebird Cafe menu items with base prices, drink sizes and surcharges, and item notes. "
-            "Also returns the modifier catalog and tax rate."
+            "Look up Bluebird Cafe menu items with prices, drink sizes, and item notes. "
+            "Use prices_by_size for a drink's exact price before modifiers and tax. "
+            "Prices exclude tax. The tax rate is applied to the cart subtotal. Also returns the modifier catalog."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "category": {
                     "type": "string",
-                    "enum": ["all", "coffee", "tea", "pastry", "food"],
-                    "description": "Limit results to one category. Defaults to all.",
+                    "enum": ["all", "coffee", "tea", "pastry", "food", "snack"],
+                    "description": "Limit results to one category. Snacks include pastries and food. Defaults to all.",
                 },
                 "query": {
                     "type": "string",
@@ -33,8 +34,10 @@ CAFE_TOOLS = [
         "type": "function",
         "name": "manage_cart",
         "description": (
-            "Read or change the current cart. Returns the cart after the operation, including line items, "
-            "subtotal, tax, and total."
+            "Use view to check the current cart or find an existing line for an edit. Add uses a menu item ID "
+            "and the options requested for the new item. Changes return the updated cart and total. Each "
+            "line_total is the cost of the whole quantity on "
+            "that line. An add also returns added_line with the actual quantity, size, and line_total."
         ),
         "parameters": {
             "type": "object",
@@ -43,8 +46,10 @@ CAFE_TOOLS = [
                     "type": "string",
                     "enum": ["view", "add", "update_quantity", "update_options", "remove", "clear"],
                     "description": (
-                        "update_quantity changes only the line's quantity. Use update_options with a size, "
-                        "modifiers, or both to edit an existing line in one call, keeping its ID and quantity."
+                        "Use add for more units even if the item is already in the cart. It creates a new line "
+                        "and applies menu defaults to unspecified options. Use update_quantity when the caller "
+                        "changes the count of a specific line, keeping its options. Use update_options to edit a "
+                        "line's size, modifiers, or both, keeping its ID and quantity."
                     ),
                 },
                 "item_id": {
@@ -64,7 +69,8 @@ CAFE_TOOLS = [
                     "type": "string",
                     "enum": ["small", "medium", "large"],
                     "description": (
-                        "Drink size for add or update_options. Added drinks default to medium. "
+                        "For add, omit size unless the caller specifies a size or asks for the same size. "
+                        "Omitting size on add uses medium, regardless of what is already in the cart. "
                         "Omit for food and pastries or to keep the current size when editing."
                     ),
                 },
@@ -89,8 +95,9 @@ CAFE_TOOLS = [
         "type": "function",
         "name": "place_order",
         "description": (
-            "Preview the current cart or submit it as a pickup order. A preview returns the full current cart. "
-            "A successful submission returns the order receipt and clears the cart."
+            "Use only for a pickup checkout the caller requested or is continuing. If the result is "
+            "needs_confirmation, present its full cart and total, then wait for the caller's approval "
+            "before calling again. A successful submission returns the receipt and clears the cart."
         ),
         "parameters": {
             "type": "object",
@@ -101,7 +108,11 @@ CAFE_TOOLS = [
                 },
                 "confirmed": {
                     "type": "boolean",
-                    "description": "False previews the cart. Set true to order after the caller approves the readback.",
+                    "description": (
+                        "Set false to preview if any current cart detail was not heard or approval is missing. "
+                        "Set true only when the recorded conversation shows that the caller heard the full "
+                        "unchanged cart and then approved that checkout."
+                    ),
                 },
             },
             "required": ["customer_name", "confirmed"],

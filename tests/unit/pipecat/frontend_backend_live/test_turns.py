@@ -135,7 +135,8 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         three = said(interim("Okay wait"), interim("Okay wait now"), final("Okay, wait now."))
         for name, caller, speech, started in (
             ("a cough", said(), {}, (0, 0, [])),
-            ("a one-word backchannel", okay, {}, (0, 0, [])),
+            ("a one-word stop", said(final("Stop.")), {}, (1, 1, ["Stop."])),
+            ("a one-word backchannel with a higher threshold", okay, {"interrupt_min_words": 2}, (0, 0, [])),
             ("two words: the whole turn", two, {}, (1, 1, ["Okay, wait a second."])),
             ("two of three words", short, {"interrupt_min_words": 3}, (0, 0, [])),
             ("three of three words", three, {"interrupt_min_words": 3}, (1, 1, ["Okay, wait now."])),

@@ -59,6 +59,10 @@ class LlmAdapter:
             self.providers[model] = self.source.make_provider(self.source.endpoint(model))
         return self.providers[model]
 
+    async def format_result(self, model: str | None, payload: dict) -> dict | None:
+        """Format the completed result with the worker's provider."""
+        return await self.provider(model).format_result({**payload, "model": model})
+
     def start(self, task: TaskContext) -> LlmRun:
         """Return one task's run, an ``LlmRun``; no model call happens before its ``events()``."""
         return LlmRun(

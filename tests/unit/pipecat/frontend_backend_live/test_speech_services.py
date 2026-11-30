@@ -119,11 +119,15 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_text_to_speech_formats_the_synthesis_text_for_its_language(self):
         self.assertEqual(build_tts({"tts_language_code": "DE-de"}, MAGPIE).settings.language, "de-DE")
         self.assertEqual(build_tts({}, {**MAGPIE, "language_code": "fr-FR"}).settings.language, "fr-FR")
-        with patch(f"{SERVICES}.PlaybackTTSService") as service:
+        with (
+            patch(f"{SERVICES}.PlaybackTTSService") as service,
+            patch.dict("os.environ", TTS_STOP_FRAME_TIMEOUT_S="12"),
+        ):
             build_tts({}, MAGPIE)
         built = service.call_args.kwargs
         self.assertNotIn("max_consecutive_zero_audio_contexts", built)
         self.assertEqual(built["text_transforms"], [("*", nemotron_speech_markdown_text_transform)])
+        self.assertEqual(built["stop_frame_timeout_s"], 12.0)
 
         tts = build_tts({}, MAGPIE, expand_currency_amounts=True)
         spoken = []
