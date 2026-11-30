@@ -11,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pipecat.frames.frames import (
     InputAudioRawFrame,
@@ -40,6 +40,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.pipelin
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.serializer import LiveFrameSerializer
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.preroll import SpeechPreroll
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import PlaybackOutput
 from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import AudioFormat
 from nemotron_voice_agent.pipecat.shared import audio_recorder
 from tests.unit.pipecat.frontend_helpers import (
@@ -151,6 +152,9 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsInstance(params.serializer, LiveFrameSerializer)
                         # The gateway checked the origin; the session's own silence fills the time between lines.
                         self.assertEqual((params.allowed_origins, params.audio_out_end_silence_secs), ([], 0))
+            with self.subTest(transport=transport):
+                built = edges(transport, port=RecordingPort(socket=socket), connection=Mock())
+                self.assertIsInstance(built.outputs[0], PlaybackOutput)
 
     async def test_the_clock_counts_all_caller_audio_even_muted(self):
         # Samples, not rounded milliseconds per frame, so the clock never falls behind (6 ms each would give 960 ms).

@@ -55,8 +55,8 @@ def resolution(call_id, question_id, disposition="no_longer_needed", input_ref=N
 
 class QuestionLifecycleTests(IMCase):
     async def test_pending_reply_is_reported_and_only_resolves_after_application(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent.render import (
-            work as render_work,
+        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import (
+            conductor_context,
         )
         from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.render import (
             Renderer,
@@ -74,11 +74,11 @@ class QuestionLifecycleTests(IMCase):
                 [(row.delegation_id, row.delivery) for row in summary.requests], [("D1", "landed"), ("D2", delivery)]
             )
             self.assertEqual(summary.carrier, carrier)
-            rendered = render_work(summary)
-            self.assertEqual(rendered["requests"][1].get("delivery"), "pending" if delivery == "pending" else None)
+            rendered = conductor_context.work(summary)
+            self.assertEqual(rendered["requests"][1]["delivery"], delivery)
             self.assertIn(
                 json.dumps({"delegation_id": "D2", "delivery": delivery, "text": "Large."}),
-                native._work(summary),
+                native._work(summary, rendered),
             )
 
         check("pending", "D1")
@@ -87,10 +87,9 @@ class QuestionLifecycleTests(IMCase):
         self.assertTrue(task.taken)
         check("pending", "D1")
         envelope = steering.items[-1]
-        data = json.loads(envelope["content"][0]["text"])["private_backend_data"]
-        [source] = data["source_message_ids"]
+        source = "D2"
         self.assertEqual(envelope["role"], "developer")
-        self.assertFalse(data["proves_delivery"])
+        self.assertIn(f"Caller reply references\n{source}", envelope["content"][0]["text"])
         invocation = resolution("resolve", task.record.questions[0].id, "answered", source)
         with self.assertRaisesRegex(ValueError, "newer applied"):
             task.presentation.resolve_questions(invocation)
@@ -268,7 +267,7 @@ class QuestionLifecycleTests(IMCase):
         im.admit(ask("Find an option."), delegation_id="D1")
         await self.until(lambda: adapter.runs, "running task")
         task = adapter.runs[0].task
-        self.assertLess(sum(map(item_size, task.view.history())), im.settings.context_tokens)
+        self.assertLess(sum(map(item_size, task.conversation.provider_history())), im.settings.context_tokens)
         with self.assertRaisesRegex(ValueError, "context budget"):
             await task.tools().execute(
                 "too_large", "caller_message", json.dumps({"kind": "question", "message": question})
@@ -299,9 +298,10 @@ class QuestionLifecycleTests(IMCase):
         state = json.loads(history[-1]["content"][0]["text"])["private_backend_state"]
         questions = task.record.questions
         self.assertEqual([row["question_id"] for row in state["questions"]], [q.id for q in questions])
-        self.assertLess(len(state["publications"]), len(task.presentation.receipts))
+        self.assertNotIn("publications", state)
         input_ref = state["applied_inputs"][-1]["input_ref"]
         self.assertEqual(input_ref, f"{task.task_id}.I2")
+        self.assertEqual([row["reply_input_refs"] for row in state["questions"]], [[input_ref], [input_ref]])
         task.presentation.resolve_questions(resolution("size", questions[0].id, "answered", input_ref))
         self.assertEqual((questions[0].input_ref, questions[1].resolution), (input_ref, "open"))
         after = task.history()
@@ -315,7 +315,10 @@ class QuestionLifecycleTests(IMCase):
         )
         self.assertEqual(
             metadata["applied_inputs"][-1],
-            {"input_ref": input_ref, "revision": 2, "source_message_ids": ["D2"], "caller_order": [["D2", 2]]},
+            {
+                "input_ref": input_ref,
+                "caller_evidence": [{"caller_words": "A large one, please."}],
+            },
         )
         self.assertEqual(task.history()[-1], after[-1])
         finish.set()
@@ -399,7 +402,10 @@ class PlacementLifecycleTests(IMCase):
         self.assertEqual(source.state, "answered")
         self.assertFalse(source.work)
         self.assertEqual((len(im.ledger.works), len(adapter.runs), len(model.payloads)), (count, count, count + 2))
-        self.assertEqual([row["reason"] for row in self.traced("im.decide.retry")], ["decision_rejected"])
+        self.assertFalse(self.traced("im.decide.retry"))
+        call, output = model.payloads[-1]["input"][-2:]
+        self.assertEqual(call["call_id"], output["call_id"])
+        self.assertEqual(json.loads(output["output"])["executed"], False)
         self.assertFalse(self.traced("im.placed_by_rule"))
         if live:
             self.assertEqual((task.record.question, task.record.questions[0].resolution), ("Which day?", "open"))

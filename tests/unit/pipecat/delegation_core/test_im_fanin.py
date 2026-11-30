@@ -13,6 +13,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     CallerLine,
     CallerMessage,
     Cancel,
+    CompleteDecision,
     DecisionRejected,
     Start,
     Steer,
@@ -21,6 +22,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     WorkTarget,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import InputScope
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import AtBackstop
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData
@@ -78,7 +80,7 @@ class FanInTests(IMCase):
 
     async def test_model_assigns_only_scoped_details_from_a_mixed_turn_to_each_task(self):
         original = "Find a flight under  $500 and book dinner for four, both in Boston."
-        correction = "Make the flight Sat urday and dinner for six."
+        correction = "Make the flight Sat urday and dinner for six. Both destinations stay in Boston."
         both_running = asyncio.Event()
 
         class Conductor:
@@ -96,18 +98,25 @@ class FanInTests(IMCase):
                         },
                         {"brief": "Book dinner for four in Boston."},
                     ]
-                    if given.attempt == 1:
-                        tasks[0]["caller_lines"] = [line]
-                    else:
-                        self.assertIn("whole caller line or source", given.decision_rejection)
+                    action = {"action": "start", "delegations": ["D1"], "tasks": tasks}
+                    for whole_line in (
+                        line,
+                        {**line, "excerpt": original},
+                        {**line, "excerpt": " ".join(original.split())},
+                    ):
+                        invalid = {**action, "tasks": [{**tasks[0], "caller_lines": [whole_line]}, tasks[1]]}
+                        with self.assertRaisesRegex(DecisionRejected, "whole caller line or source"):
+                            await place(wire_decision(invalid))
                         self.assertFalse(im.ledger.works)
                         self.assertFalse(im.ledger.controls)
-                    action = {"action": "start", "delegations": ["D1"], "tasks": tasks}
                 else:
                     action = {
                         "action": "steer",
                         "delegations": ["D2"],
-                        "targets": [{"work_id": "W1"}],
+                        "targets": [
+                            {"work_id": "W1", "task_ids": ["W1.1"]},
+                            {"work_id": "W1", "task_ids": ["W1.2"]},
+                        ],
                         "updates": [
                             {
                                 "task_id": "W1.1",
@@ -124,12 +133,23 @@ class FanInTests(IMCase):
                             {"task_id": "W1.2", "text": "Change the dinner party size to six."},
                         ],
                     }
-                    if given.attempt == 2:
-                        self.assertIn("applicable caller lines", given.decision_rejection)
-                        self.assertFalse(im.ledger.steerings)
-                        action["updates"][2]["caller_lines"] = [
-                            {"source_message_id": source, "sequence": 5, "excerpt": "dinner for six"}
-                        ]
+                    with self.assertRaisesRegex(DecisionRejected, "applicable caller lines"):
+                        await place(wire_decision(action))
+                    self.assertFalse(im.ledger.steerings)
+                    whole_line = {"source_message_id": source, "sequence": 5}
+                    unscoped = {
+                        **action,
+                        "updates": [{**update, "caller_lines": [whole_line]} for update in action["updates"]],
+                    }
+                    with self.assertRaisesRegex(DecisionRejected, "whole caller line or source"):
+                        await place(wire_decision(unscoped))
+                    self.assertFalse(im.ledger.steerings)
+                    shared_fact = {**whole_line, "excerpt": "Both destinations stay in Boston."}
+                    action["updates"][0]["caller_lines"].append(shared_fact)
+                    action["updates"][2]["caller_lines"] = [
+                        {**whole_line, "excerpt": "dinner for six"},
+                        shared_fact,
+                    ]
                 await place(wire_decision(action))
 
         im, adapter = self.scripted_session(
@@ -144,6 +164,7 @@ class FanInTests(IMCase):
         dinner_item = {"task_ref": "W1.2", "item_id": "dinner_question", "branch_ref": "shared_branch"}
         context = {
             "caller_turns": [(3, "yes yes yes"), (4, "Yes."), (5, correction)],
+            "notes": [],
             "playback": [
                 {
                     "sequence": 0,
@@ -212,12 +233,18 @@ class FanInTests(IMCase):
                     "Friday was available.",
                     "replied to the flight question",
                     "Yes.",
+                    "Both destinations stay in Boston.",
                 ),
                 ("dinner for four", "size to six", "Your table for four is reserved."),
             ),
             (
                 dinner,
-                ("dinner for four in Boston", "size to six", "Your table for four is reserved."),
+                (
+                    "dinner for four in Boston",
+                    "size to six",
+                    "Your table for four is reserved.",
+                    "Both destinations stay in Boston.",
+                ),
                 ("under $500", "Saturday", "Friday was available.", "Yes."),
             ),
         ):
@@ -286,19 +313,17 @@ class FanInTests(IMCase):
         image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
         message["content"].append(image)
 
-        async def split(given, place):
-            await place(
-                wire_decision(
-                    {"action": "start", "delegations": ["D1"], "tasks": [{"brief": "Read"}, {"brief": "Check"}]}
-                )
-            )
-
         async def repair(given, place):
-            self.assertIn("Route the complete message to one eligible task", given.decision_rejection)
+            with self.assertRaisesRegex(DecisionRejected, "Route the complete message to one eligible task"):
+                await place(
+                    wire_decision(
+                        {"action": "start", "delegations": ["D1"], "tasks": [{"brief": "Read"}, {"brief": "Check"}]}
+                    )
+                )
             self.assertFalse(im.ledger.works or im.ledger.controls)
             await place(Start(("D1",), (TaskSpec("Read the label"),)))
 
-        im, adapter = self.scripted_session([answer("Read.")], conductor=planned(split, repair), max_running=3)
+        im, adapter = self.scripted_session([answer("Read.")], conductor=planned(repair), max_running=3)
         response = im.admit([message], delegation_id="D1")
         self.assertEqual(texts(await read_all(response.stream)), ["Read."])
         self.assertEqual(len(adapter.runs), 1)
@@ -311,10 +336,8 @@ class FanInTests(IMCase):
             async def decide(_, given, place):
                 sources = tuple(arrival.delegation_id for arrival in given.arrivals)
                 self.assertEqual(sources, ("D1", "D2"))
-                if given.attempt == 1:
+                with self.assertRaisesRegex(DecisionRejected, "one start action per task"):
                     await place(Start(sources, (TaskSpec("flight"), TaskSpec("dinner"))))
-                    self.fail("A bundled Start with independent sources was accepted")
-                self.assertIn("one start action per task", given.decision_rejection)
                 self.assertFalse(im.ledger.works)
                 self.assertFalse(im.ledger.controls)
                 self.assertFalse(adapter.runs)
@@ -342,7 +365,19 @@ class FanInTests(IMCase):
         gate = asyncio.Event()
         outcomes = []
 
+        def caller_input(task_a):
+            return [*ask(task_a), *ask("Keep task B as discussed.")]
+
+        def placements():
+            return (
+                sum(len(owner.edges) for owner in im.ownership.owners.values()),
+                len(im.ledger.steerings),
+                tuple(im.arrivals),
+            )
+
         class Conductor:
+            model_placement = True
+
             async def decide(_, given, place):
                 for arrival in given.arrivals:
                     source = arrival.delegation_id
@@ -354,28 +389,30 @@ class FanInTests(IMCase):
                         )
                     else:
                         clarification = next(iter(im.clarifications))
-                        before = len(im.ownership.edges), len(im.ledger.steerings), tuple(im.arrivals)
-                        decision = wire_decision(
-                            steer_action(
-                                source,
-                                {"work_id": "W1"},
-                                {"work_id": "W2"},
-                                updates={
-                                    "W1.1": "Apply the scoped update to A.",
-                                    "W2.1": "Apply the scoped update to B.",
-                                },
-                                clarifications=[clarification],
-                            )
+                        before = placements()
+                        action = steer_action(
+                            source,
+                            {"work_id": "W1"},
+                            {"work_id": "W2"},
+                            updates={
+                                "W1.1": "Apply the scoped update to A.",
+                                "W2.1": "Apply the scoped update to B.",
+                            },
+                            clarifications=[clarification],
                         )
+                        for index, update in enumerate(action["updates"]):
+                            suffix = ".2" if index else ""
+                            update["caller_lines"] = [
+                                {"source_message_id": selected + suffix, "sequence": 0} for selected in ("D3", source)
+                            ]
+                        decision = wire_decision(action)
                         try:
                             result = await place(decision)
                         except DecisionRejected as error:
-                            after = len(im.ownership.edges), len(im.ledger.steerings), tuple(im.arrivals)
-                            outcomes.append((str(error), before, after))
+                            outcomes.append((str(error), before, placements()))
                             raise
                         else:
-                            after = len(im.ownership.edges), len(im.ledger.steerings), tuple(im.arrivals)
-                            outcomes.append((result, before, after))
+                            outcomes.append((result, before, placements()))
 
         adapter = ScriptedAdapter(
             [wait(gate), answer("A.")], [wait(gate), answer("B.")], conductor=Conductor(), max_running=3
@@ -385,9 +422,11 @@ class FanInTests(IMCase):
         await self.until(lambda: len(adapter.runs) == 1, "A")
         im.admit(ask("B."), delegation_id="D2")
         await self.until(lambda: len(adapter.runs) == 2, "B")
-        await self.request(im, "Retain this original input: " + "x" * 12000, "D3")
+        clarification = im.admit(caller_input("Retain this original input: " + "x" * 12000), delegation_id="D3")
+        await read_all(clarification.stream)
         self.assertEqual(next(iter(im.clarifications.values()))["state"], "waiting")
-        rejected_events = await self.request(im, "Both tasks need this additional context: " + "y" * 12000, "D4")
+        rejected = im.admit(caller_input("Additional context for task A: " + "y" * 12000), delegation_id="D4")
+        rejected_events = await read_all(rejected.stream)
         self.assertEqual(rejected_events[-1]["type"], "response.completed")
         self.assertIn(im.texts.routing_rejected_output, texts(rejected_events))
         self.assertTrue(outcomes)
@@ -397,7 +436,7 @@ class FanInTests(IMCase):
         self.assertEqual(next(iter(im.clarifications.values()))["state"], "waiting")
         self.assertFalse(im.ledger.delegations["D4"].placements)
         self.assertFalse(im.ledger.delegations["D4"].work)
-        accepted = im.admit(ask("Apply it to both."), delegation_id="D5")
+        accepted = im.admit(caller_input("Apply it to task A."), delegation_id="D5")
         await self.until(lambda im=im: len(im.ledger.steerings) == 2, "smaller combined input fits unchanged budget")
         self.assertEqual(next(iter(im.clarifications.values()))["state"], "consumed")
         self.assertEqual(len(im.ledger.delegations["D5"].placements), 2)
@@ -407,13 +446,93 @@ class FanInTests(IMCase):
 
     def assert_owner_revisions_consistent(self, events):
         snapshots = {}
+        task_snapshots = {}
         for event in events:
             proof = decode_provenance(event)
             if proof is None:
                 continue
             key = (proof.owner_ref, proof.owner_revision)
-            facts = proof.bindings, proof.obligations, proof.owner_settlements, proof.request_sources
+            facts = proof.bindings, proof.state, proof.owner_settlements, proof.request_sources
             self.assertEqual(snapshots.setdefault(key, facts), facts, key)
+            if proof.tasks is not None:
+                self.assertEqual(task_snapshots.setdefault(key, proof.tasks), proof.tasks, key)
+
+    async def test_settled_task_links_its_continuation_and_refuses_a_later_stale_steer(self):
+        third = wire_decision(
+            {
+                "action": "start",
+                "delegations": ["D3"],
+                "tasks": [
+                    {
+                        "brief": "Find a train.",
+                        "caller_lines": [{"source_message_id": "D3", "sequence": 0}],
+                    }
+                ],
+            },
+            {
+                "action": "steer",
+                "delegations": ["D3"],
+                "targets": [{"work_id": "W1", "task_ids": ["W1.1"]}],
+                "updates": [
+                    {
+                        "task_id": "W1.1",
+                        "text": "Check Saturday.",
+                        "caller_lines": [{"source_message_id": "D3", "sequence": 0, "excerpt": "check Saturday"}],
+                    }
+                ],
+            },
+        )
+        im, adapter = self.scripted_session(
+            [answer("Flight found.")],
+            [answer("Update applied.")],
+            [answer("Train found.")],
+            conductor=planned(
+                Start(("D1",), (TaskSpec("Find a flight."),)),
+                Start(("D2",), (TaskSpec("Find a different time.", continues="W1.1"),)),
+                third,
+            ),
+            max_running=2,
+        )
+        first = await self.request(im, "Find a flight.", "D1")
+        original = decode_provenance(first[-1]).bindings[0]
+        second = await self.request(im, "Find a different time.", "D2")
+        self.assertEqual(decode_provenance(second[-1]).bindings[0].predecessors, (original.branch_ref,))
+        last = await self.request(im, "Find a train and check Saturday.", "D3")
+        self.assertIn("Train found.", texts(last))
+        self.assertEqual(decode_provenance(last[-1]).bindings[0].predecessors, ())
+        self.assertEqual([run.task.task_id for run in adapter.runs], ["W1.1", "W2.1", "W3.1"])
+
+    async def test_partial_continuation_links_only_the_selected_answer_from_a_settled_work(self):
+        im, _ = self.scripted_session(
+            [answer("Flight found.")],
+            [answer("Table found.")],
+            [answer("Different flight found.")],
+            conductor=planned(
+                Start(("D1",), (TaskSpec("Find a flight."), TaskSpec("Find a table."))),
+                Start(("D2",), (TaskSpec("Find a different time.", continues="W1.1"),)),
+            ),
+            max_running=2,
+        )
+        first = await self.request(im, "Find a flight and a table.", "D1")
+        self.assertCountEqual(texts(first), ("Flight found.", "Table found."))
+        selected = im.ledger.tasks["W1.1"].published_answer_item_id
+        self.assertIsNotNone(selected)
+        second = await self.request(im, "Find a different flight time.", "D2")
+        [binding] = decode_provenance(second[-1]).bindings
+        self.assertEqual((binding.predecessors, binding.predecessor_items), ((), (selected,)))
+
+    async def test_worker_parses_its_answer_using_the_request_that_produced_it(self):
+        paired = json.dumps({"speak": "Tea is ready.", "display": None})
+        explicit = {**MENU_APP, "text": {"format": {"type": "json_object"}}}
+        for initial, returned, spoken in ((explicit, MENU_APP, paired), (MENU_APP, explicit, "Tea is ready.")):
+            with self.subTest(initial=initial):
+                adapter = ScriptedAdapter([app_call(), answer(paired)])
+                im = self.session(adapter, result_format=SpeakDisplay())
+                first = await self.request(im, "Check the tea.", "D1", settings=initial)
+                resume = im.admit_client_request(app_outputs(first), delegation_id="D1", settings=returned)
+                self.assertEqual(texts(await read_all(resume.stream)), [spoken])
+                formats = [request.get("text") for request in adapter.runs[0].requests]
+                self.assertEqual(formats, [initial.get("text")] * 2)
 
     @staticmethod
     def overlapping_conductor():
@@ -461,7 +580,7 @@ class FanInTests(IMCase):
         a_events, b_events = await asyncio.wait_for(asyncio.gather(read_all(newer.stream), read_all(shared.stream)), 3)
         self.assertEqual(len(adapter.runs), 3, "an uncertain old worker must not acquire an executing successor")
         self.assertEqual(a_events[-1]["type"], "response.failed")
-        self.assertIn("unconfirmed", {row.stop_outcome for row in decode_provenance(a_events[-1]).obligations})
+        self.assertEqual(im.ledger.tasks["W1.1"].stop.state, "unconfirmed")
         self.assertEqual(texts(b_events), ["B done."])
         self.assertFalse(any(action.name == "actual_followup_effect" for action in im.ledger.actions.values()))
         self.assertEqual(im.admitted, 4, "refusing unsafe execution must not fabricate another caller source")
@@ -670,8 +789,8 @@ class FanInTests(IMCase):
                 else:
                     await self.request(im, "Stop the second.", "D4")
                 events = await read_all(updated.stream, timeout=2)
-                [obligation] = decode_provenance(events[-1]).obligations
-                self.assertEqual(obligation.stop_outcome, None if applied else "unconfirmed")
+                self.assertEqual(im.ledger.tasks["W1.2"].stop.state, "none" if applied else "unconfirmed")
+                self.assertEqual(im.ledger.delegations["D2"].state, "answered" if applied else "cancelled")
                 self.assertEqual(texts(events), ["Second."] if applied else [])
                 await read_all(initial.stream, timeout=2)
 
@@ -724,7 +843,7 @@ class FanInTests(IMCase):
                     [wait(a), answer("A.")],
                     [wait(b), answer("B.")],
                     [answer("MUST NOT FALL BACK")],
-                    conductor=planned(Start(("D1",)), Start(("D2",)), refused, refused),
+                    conductor=planned(Start(("D1",)), Start(("D2",)), refused),
                     max_running=3,
                 )
                 im.admit(ask("Do A."), delegation_id="D1")
@@ -739,7 +858,7 @@ class FanInTests(IMCase):
                     im.texts.routing_failed_output if invalid == "unknown" else im.texts.routing_rejected_output,
                     texts(events),
                 )
-                self.assertEqual(attempts, [1, 2])
+                self.assertEqual(attempts, [1])
                 controls = [control for control in im.ledger.controls.values() if control.sources == ("D3",)]
                 self.assertEqual(controls, [], "rejected plans must admit no action")
                 self.assertEqual(im.ledger.delegations["D3"].state, "answered")
@@ -747,10 +866,145 @@ class FanInTests(IMCase):
                 self.assertEqual((im.works["W1"].carrier, im.works["W2"].carrier), ("D1", "D2"))
                 self.assertFalse(im.waits_for_decision)
 
+    async def test_two_starts_fit_required_input_before_including_other_work(self):
+        first_request = "First caller request. " + "x" * 450
+        second_request = "Second caller request. " + "y" * 450
+        decision = wire_decision(
+            {"action": "start", "delegations": ["D1"], "tasks": [{"brief": "First job"}]},
+            {"action": "start", "delegations": ["D2"], "tasks": [{"brief": "Second job"}]},
+        )
+        adapter = ScriptedAdapter([answer("First.")], [answer("Second.")], max_running=1, conductor=planned(decision))
+        im = self.session(adapter, context_tokens=500)
+        first = im.admit(ask(first_request), delegation_id="D1")
+        second = im.admit(ask(second_request), delegation_id="D2")
+
+        for admission, expected in ((first, "First."), (second, "Second.")):
+            events = await read_all(admission.stream, timeout=3)
+            self.assertEqual(events[-1]["type"], "response.completed")
+            self.assertEqual(texts(events), [expected])
+        first_run, second_run = adapter.runs
+        self.assertIn(first_request, str(first_run.histories[0]))
+        self.assertNotIn(second_request, str(first_run.histories[0]))
+        self.assertIn(second_request, str(second_run.histories[0]))
+
+    async def test_a_queued_worker_checks_start_and_correction_together_before_handover(self):
+        release = asyncio.Event()
+        plans = planned(
+            Start(("D1",), (TaskSpec("Blocker"),)),
+            Start(("D2",), (TaskSpec("Target", caller_lines=(CallerLine("D2", 0),)),)),
+            Steer(
+                ("D3",),
+                (WorkTarget("W2", ("W2.1",)),),
+                updates=(TaskUpdate("W2.1", "Correction brief", caller_lines=(CallerLine("D3", 0),)),),
+            ),
+        )
+        adapter = ScriptedAdapter([wait(release), answer("Blocker done.")], [answer("Worker done.")], conductor=plans)
+        im = self.session(adapter, context_tokens=450)
+        first = im.admit(ask("Hold the sole worker slot."), delegation_id="D1")
+        await self.until(lambda: len(adapter.runs) == 1, "blocker has the slot")
+        original = "Target request " + "x" * 720
+        second = im.admit(ask(original), delegation_id="D2")
+        await im.decided()
+        correction = "Correction request " + "y" * 720
+        events = await self.request(im, correction, "D3", timeout=3)
+        self.assertEqual(texts(events), [im.texts.routing_rejected_output])
+        self.assertEqual(len(adapter.runs), 1)
+        release.set()
+        await read_all(first.stream, timeout=3)
+        self.assertEqual(texts(await read_all(second.stream, timeout=3)), ["Worker done."])
+        history = str(adapter.runs[1].histories[0])
+        self.assertIn(original, history)
+        self.assertNotIn(correction, history)
+
+    async def test_queued_siblings_fit_the_shared_startup_context_before_admission(self):
+        cases = ((False, 850, False), (True, 400, True), (True, 1600, False))
+        for stop_sibling, update_size, accepted in cases:
+            with self.subTest(stop_sibling=stop_sibling, update_size=update_size):
+                release, blocked = asyncio.Event(), asyncio.Event()
+
+                class HeldStop(ScriptedRun):
+                    async def stop(self, release=release):
+                        self.stopping.set()
+                        await release.wait()
+                        return "stopped"
+
+                sibling = (WorkTarget("W2", ("W2.2",)),)
+                plans = planned(
+                    Start(("D1",), (TaskSpec("Initial A"), TaskSpec("Initial B"))),
+                    CompleteDecision(
+                        (
+                            Cancel(("D2",), (WorkTarget("W1"),)),
+                            Start(("D3",), (TaskSpec("Replacement A"), TaskSpec("Replacement B " + "x" * 240))),
+                        )
+                    ),
+                    CompleteDecision(
+                        (
+                            Cancel(("D4",), sibling) if stop_sibling else Steer(("D4",), sibling),
+                            Steer(("D5",), (WorkTarget("W2", ("W2.1",)),)),
+                        )
+                    ),
+                )
+                plans.model_placement = False
+                adapter = ScriptedAdapter(
+                    [wait(blocked), answer()],
+                    [wait(blocked), answer()],
+                    [answer("Replacement A answered.")],
+                    [answer("Replacement B answered.")],
+                    max_running=2,
+                    conductor=plans,
+                    run=HeldStop,
+                )
+                im = self.session(adapter, context_tokens=500)
+                im.admit(ask("Start original jobs."), delegation_id="D1")
+                try:
+                    await self.until(
+                        lambda adapter=adapter: len(adapter.runs) == 2, "both original workers are running"
+                    )
+                    im.admit(ask("Stop original jobs."), delegation_id="D2")
+                    replacement = im.admit(ask("Start replacement jobs " + "a" * 150), delegation_id="D3")
+                    await im.decided()
+                    sibling_input = "Cancel replacement B." if stop_sibling else "Update B " + "b" * 500
+                    left = im.admit(ask(sibling_input), delegation_id="D4")
+                    right = im.admit(ask("Update A " + "c" * update_size), delegation_id="D5")
+                    await im.decided()
+                finally:
+                    release.set()
+                original, sibling_reply, steer_reply = await asyncio.gather(
+                    *(read_all(admission.stream, timeout=3) for admission in (replacement, left, right))
+                )
+                self.assertEqual(
+                    [reply[-1]["type"] for reply in (original, sibling_reply, steer_reply)],
+                    [
+                        "response.completed",
+                        "response.completed",
+                        "response.completed",
+                    ],
+                )
+                if accepted:
+                    self.assertEqual([run.task.task_id for run in adapter.runs[2:]], ["W2.1"])
+                    self.assertEqual(texts(sibling_reply), [im.texts.stop_confirmed_line])
+                    self.assertEqual(texts(steer_reply), ["Replacement A answered."])
+                    settlement = decode_provenance(steer_reply[-1]).owner_settlements
+                    self.assertIn(("D3", "handed_over"), [(row.owner_ref, row.disposition) for row in settlement])
+                else:
+                    for reply in (sibling_reply, steer_reply):
+                        self.assertEqual(texts(reply), [im.texts.routing_rejected_output])
+                    self.assertCountEqual(texts(original), ["Replacement A answered.", "Replacement B answered."])
+                await im.close()
+
     async def test_mixed_start_and_steer_checks_budget_and_settles_exact_delivery(self):
-        for budget, delivery in ((900, "applied"), (6000, "applied"), (6000, "failed"), (6000, "unknown")):
+        tight_budget = 750
+        for budget, delivery in (
+            (tight_budget, "oversized_update"),
+            (tight_budget, "oversized_assignment"),
+            (tight_budget, "overlapping_input"),
+            (tight_budget, "applied"),
+            (6000, "failed"),
+            (6000, "unknown"),
+        ):
             with self.subTest(budget=budget, delivery=delivery):
                 gate = asyncio.Event()
+                steer_source = "D2" if delivery == "overlapping_input" else "D2.2"
                 decision = wire_decision(
                     {
                         "action": "start",
@@ -758,9 +1012,7 @@ class FanInTests(IMCase):
                         "tasks": [
                             {
                                 "brief": "Look up the shipment",
-                                "caller_lines": [
-                                    {"source_message_id": "D2", "sequence": 0, "excerpt": "Track shipping."}
-                                ],
+                                "caller_lines": [{"source_message_id": "D2", "sequence": 0}],
                             }
                         ],
                     },
@@ -772,29 +1024,39 @@ class FanInTests(IMCase):
                             {
                                 "task_id": "W1.1",
                                 "text": "Change the booking",
-                                "caller_lines": [
-                                    {"source_message_id": "D2", "sequence": 0, "excerpt": "Change the booking."}
-                                ],
+                                "caller_lines": [{"source_message_id": steer_source, "sequence": 0}],
                             }
                         ],
                     },
                 )
+
+                async def route_update(_, place, decision=decision):
+                    await place(decision)
+
                 adapter = ScriptedAdapter(
                     [wait(gate), checkpoint(), answer("Dinner result.")],
                     [answer("Shipping result.")],
-                    conductor=planned(Start(("D1",), (TaskSpec("First job"),)), decision, decision),
+                    conductor=planned(Start(("D1",), (TaskSpec("First job"),)), route_update, route_update),
                     max_running=3,
                     delivery="unknown" if delivery == "unknown" else "applied",
                 )
                 im = self.session(adapter, context_tokens=budget)
                 first = im.admit(ask("Book me a dinner."), delegation_id="D1")
                 await self.until(lambda adapter=adapter: len(adapter.runs) == 1, "the existing booking worker")
+                shipment, correction = "Track shipping.", "Change the booking."
+                if delivery == "oversized_assignment":
+                    shipment += " " + "x" * (4 * budget)
+                if delivery == "oversized_update":
+                    correction += " " + "x" * (4 * budget)
+                caller_input = [*ask(shipment), *ask(correction)]
+                if delivery == "applied":
+                    caller_input += ask("Background speech. " * budget)
                 if delivery == "failed":
                     with patch.object(im.ownership, "reserve", side_effect=ValueError("Test delivery failure")):
-                        response = im.admit(ask("Track shipping. Change the booking."), delegation_id="D2")
+                        response = im.admit(caller_input, delegation_id="D2")
                         await im.decided()
                 else:
-                    response = im.admit(ask("Track shipping. Change the booking."), delegation_id="D2")
+                    response = im.admit(caller_input, delegation_id="D2")
                     await im.decided()
                 if delivery == "unknown":
                     await self.until(
@@ -824,7 +1086,7 @@ class FanInTests(IMCase):
                     self.assertEqual((texts(second), second[-1]["type"]), (["Shipping result."], "response.failed"))
                     continue
                 controls = {control.kind: control for control in im.ledger.controls.values() if "D2" in control.sources}
-                if budget == 900:
+                if delivery in ("oversized_update", "oversized_assignment", "overlapping_input"):
                     self.assertEqual((len(adapter.runs), list(controls)), (1, []))
                     self.assertEqual(texts(second), [TEXTS.routing_rejected_output])
                     self.assertEqual(second[-1]["type"], "response.completed")

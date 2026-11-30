@@ -4,6 +4,8 @@ The Pipecat server runs the same pipeline for the Bluebird Cafe UI bot and Live 
 
 Open the repository UI to ask about the cafe menu, update a cart, or place an order. Each task card in the **Conversation** tab tracks one delegated request and shows the status of any jobs that request starts. If routing fails without assigning any jobs, the card's **Stage** field shows **Couldn't start**. The **Backend tools** section of the **Tools** tab lists the functions configured for the browser example. To connect your own app over WebRTC or WebSocket and supply its prompts and tools, follow the [Live Gateway guide](../../../../../docs/how-to/use-live-gateway.md).
 
+Ask to place an order to start checkout. The café demo keeps orders in memory. The assistant interprets the spoken summary and caller's reply to check that the caller heard and approved the current items, options, quantities, and total. The café tool checks that a result from the current cart view or checkout preview finished playing before a later caller turn. A checkout preview supersedes earlier cart views, and cart changes invalidate prior playback evidence.
+
 ## Default Models
 
 [`examples_registry.yaml`](../../../../../examples_registry.yaml) selects the models for each profile from [`services.yaml`](../../../../../services.yaml).
@@ -72,17 +74,23 @@ For Live API sessions, set `config.core.backend.adapter` to one of the following
 | `llm-agent` | Runs backend model workers. A conductor routes requests when more than one worker is enabled. | `core.backend.llm-agent.max_running` (3 by default) |
 | `harness` | Runs workers and, for parallel work, a conductor through an Agent Client Protocol (ACP) agent such as Hermes. | `core.backend.harness.max_running` (3 by default) |
 
-For `llm-agent` or `harness`, set `core.delegation.result_format: speak_display` to provide display and speech outputs. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](delegation_core/README.md).
+Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](delegation_core/README.md).
 
 Set `core.backend.llm-agent.conductor.strict_tool_arguments` to `true` if your Chat Completions endpoint supports strict function arguments and accepts the `submit_decision` schema. The default is `false`.
 
 ### Talker Style
 
-Set `frontend.cascade.talker_style` by the model's service key, such as `nemotron-lightning`. The `json` default asks for a structured reply. For endpoints without JSON schema support, set `response_format: none` on the model's service entry. The experimental `tools` style requires an endpoint that streams tool calls with `tool_choice: "auto"`. Refer to [Configure LLM](../../../../../docs/how-to/configure-llm.md#reasoning-parser--tool-calling-self-hosted).
+Set `frontend.cascade.talker_style` by the model's service key, such as `nemotron-lightning`. The `json` default asks for a structured reply. For endpoints without JSON schema support, set `response_format: none` on the model's service entry. The experimental `tools` style requires an endpoint that streams tool calls with `tool_choice: "auto"`. In this mode, the frontend waits for the routing decision to complete before speaking. Refer to [Configure LLM](../../../../../docs/how-to/configure-llm.md#reasoning-parser--tool-calling-self-hosted).
 
 ### Turns and Interruptions
 
-While the assistant speaks, `frontend.cascade.speech.interrupt_min_words` recognized words start a caller turn. The default is 2. Smart Turn checks pauses to decide when the caller has finished. With per-sentence synthesis, the frontend tracks playback one sentence at a time.
+While the assistant speaks, the first recognized caller word starts a turn by default. Set `frontend.cascade.speech.interrupt_min_words` to require more words. Smart Turn checks pauses to decide when the caller has finished.
+
+The Talker handles requests to stop speaking and delegates requests to stop, pause, or resume work. With per-sentence synthesis, the frontend keeps every sentence that finished playing before the interruption.
+
+The Writer can present ready results while other work continues. The frontend tracks playback per result, so an interruption can leave unfinished results pending.
+
+Set `TTS_STOP_FRAME_TIMEOUT_S` to adjust how long the TTS service waits for audio before closing an idle synthesis context. The default is 30 s, with a minimum of 5 s. This setting applies to the browser bot and Live API sessions.
 
 The frontend can speak a progress update when the backend sends a new progress note. Set `frontend.cascade.delegation.progress_after_seconds` to change the initial delay of 8 seconds or to `null` to disable automatic progress updates.
 

@@ -14,15 +14,15 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from hashlib import sha256
+from itertools import pairwise
 from typing import TYPE_CHECKING, ClassVar
 from weakref import WeakKeyDictionary
 
 from loguru import logger
 from pipecat.frames.frames import (
-    Frame,
     InterruptionFrame,
+    LLMContextAssistantTimestampFrame,
     LLMContextUserTurnFrame,
-    LLMFullResponseEndFrame,
     LLMMessagesAppendFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
@@ -32,16 +32,17 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations imp
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import NullDisplay
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.handoffs import Acknowledgements, HandOffs
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import HeardLog
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import PLAYBACK_KEY
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import (
     ACTIONS,
     UNUSABLE,
     CallSpec,
     TalkerDecision,
+    section_keys,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome, SpokenLines
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     CALL_FIELDS,
-    RESPONSE_KEY,
     Layout,
     TalkerCall,
     after_failure,
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import DisplaySink
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import FixedLines, PromptSet
+    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Playback
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import Request, ResponseFormat, TalkerChat
     from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationPort
     from nemotron_voice_agent.pipecat.shared.delegation_contract import SettleCallerTurn
@@ -82,6 +84,7 @@ class Kind:
 
 CALLER = Kind("caller", "user", turn=True)
 SPOKEN = Kind("spoken", "assistant")
+HANDOFF = Kind("handoff", "assistant")
 CALL = Kind("call", "assistant")
 CALL_RESULT = Kind("call_result", "tool")
 RESULT = Kind("result", "user", reference=True)
@@ -121,6 +124,7 @@ class RelayScope(Enum):
     CONVERSATION = auto()
     WORK = auto()
     ROUTING_QUESTION = auto()
+    SOURCE_OUTCOME = auto()
 
 
 @dataclass(eq=False)
@@ -183,8 +187,7 @@ class Routing:
     def finished(self, voice: Voice, call: TalkerCall, decision: TalkerDecision | None) -> str:
         """Carry the decision out; a hand-off reserves its work-note entry with nothing awaited before it."""
         routing_failed = decision.diagnostics.get("recovery") in UNUSABLE
-        # Words already said answer the turn, but a ``delegate`` call made with them still hands it over.
-        if call.said and not (decision.action == "delegate" and decision.call_id):
+        if call.said:
             decision = TalkerDecision("speak", call.said, decision.diagnostics)
         else:
             decision = floored(decision, work_open=self.work_open, holding=voice.lines.holding)
@@ -221,6 +224,7 @@ class Relay:
 
     batch: tuple[Owed, ...]
     stamp: tuple
+    sections: tuple[tuple[Owed, ...], ...] = ()
 
     streams: ClassVar[bool] = False
 
@@ -242,11 +246,17 @@ class Relay:
         words = relay_line(decision)
         if words is None:
             return voice.relay_fallback(self.batch)
-        if not words.strip():
+        if self.sections:
+            assert decision is not None
+            if decision.sections is None or len(decision.sections) != len(self.sections):
+                return voice.relay_fallback(self.batch)
+            return voice.deliver_sections(self.batch, self.sections, decision.sections)
+        words = words.strip()
+        if not words:
             voice.delivered(tuple(item for item in self.batch if item.worded), "")
             fixed = tuple(item for item in self.batch if not item.worded)
-            return voice.guard_presentation(voice.delivered(fixed, voice.joined(fixed, "")), fixed) if fixed else None
-        return voice.guard_presentation(voice.delivered(self.batch, voice.joined(self.batch, words)), self.batch)
+            return voice.guard_presentation(voice.delivered(fixed, ""), fixed) if fixed else None
+        return voice.guard_presentation(voice.delivered(self.batch, words), self.batch)
 
     def finished(self, voice: Voice, call: TalkerCall, decision: TalkerDecision | None) -> str:
         """Return the worded line, or the items as written when it fails the checks; nothing once it moved."""
@@ -430,6 +440,7 @@ class PresentationGuard:
     input_stamp: tuple
     fallback_reason: str | None = None
     handed: bool = False
+    omitted: tuple[Owed, ...] = ()
 
 
 def _logged_crash(task: asyncio.Task) -> None:
@@ -452,15 +463,16 @@ class Voice:
         delegation: DelegationPort,
         item_text: Callable[[dict], str],
         display: DisplaySink | None = None,
+        preset_routing: str = "",
         observe: Callable[..., None] = log_observation,
         clock: Callable[[], float] = time.monotonic,
     ):
         """Wire the call's records and its delegation part; the talker is bound by :meth:`bind`."""
         self.config, self.prompts, self.lines, self.delegation = config, prompts, lines, delegation
         self.empty_turn_note, self.observe, self.clock = empty_turn_note, observe, clock
-        self.layout = Layout(prompts, json_rules)
+        self.layout = Layout(prompts, json_rules, preset_routing=preset_routing)
         self.display = display or NullDisplay()
-        self.routing_spec = CallSpec("talker", ACTIONS, prompts.call_hints.talker)
+        self.routing_spec = CallSpec("talker", ACTIONS, prompts.call_hints.talker, prompts.call_hints.lead_in)
         self.answer_spec = CallSpec("writer", ("speak",), prompts.call_hints.answer)
         self.progress_spec = CallSpec("writer", ("speak",), prompts.call_hints.progress)
         self.actions: dict[str, Callable[[Routing, TalkerCall | None, TalkerDecision], str]] = {
@@ -501,6 +513,7 @@ class Voice:
         self.instructions: list[str] = []
         self.seed_roles: list[str] = []
         self.kinds: dict[int, tuple[dict, Kind]] = {}
+        self.spoken_messages: dict[int, Line] = {}
         self.decided: dict[int, dict] = {}
         self._pending_caller_turns: dict[int, SettleCallerTurn] = {}
         self.input_delivery: dict[int, dict] = {}
@@ -606,19 +619,16 @@ class Voice:
         fields = {name: message[name] for name in CALL_FIELDS if name in message}
         return {"role": kind.role, "content": standard_message_text(message), **fields}
 
-    def conversation(self, *, labeled: bool = False) -> list[dict]:
+    def conversation(self, *, routing: bool = False) -> list[dict]:
         """Return a view of what the talker's calls read, each message with its kind; it changes nothing.
 
-        ``labeled``: the routing call's view, with the caller label on a caller turn right after reference data.
+        With ``routing``, omit raw worker results as the routing call does.
         """
-        history, after_reference = [], False
-        for message in self._read():
+        history = []
+        for message in self._read(exclude=self._routing_exclude() if routing else frozenset()):
             kind = self.kind_of(message)
             read = self.as_read(message, kind)
-            if labeled and after_reference and kind.turn:
-                read["content"] = self.prompts.caller_label + read["content"]
-            after_reference = kind.reference
-            history.append({**read, "kind": kind.name})
+            history.append({**read, "kind": (SPOKEN if kind is HANDOFF else kind).name})
         return history
 
     def export_attachment(self, max_items: int) -> tuple[dict, Iterator[tuple[int, dict]]]:
@@ -677,7 +687,7 @@ class Voice:
         response_number = snapshot.get("response_number", 0)
         if type(response_number) is not int or response_number < 0:
             raise ValueError("Invalid frontend attachment response number")
-        kinds = {kind.name: kind for kind in (CALLER, SPOKEN, CALL, CALL_RESULT, RESULT, APP_CONTEXT, TYPED)}
+        kinds = {kind.name: kind for kind in (CALLER, SPOKEN, HANDOFF, CALL, CALL_RESULT, RESULT, APP_CONTEXT, TYPED)}
         self.instructions = list(snapshot["instructions"])
         self.seed_roles = list(snapshot["seed_roles"])
         messages = []
@@ -738,8 +748,16 @@ class Voice:
             return
         ownership = self.reader.ownership
         self.worknote.restore_request_wording(self._confirmed_requests(snapshot["messages"]), ownership)
-        self.worknote.restore_attachment_progress(snapshot.get("progress", []))
-        self.spoken.restore_attachment(snapshot, ownership.bindings)
+        self.worknote.restore_attachment_progress(snapshot.get("progress", []), ownership)
+        continuations = ownership.continuations()
+        scopes = set(ownership.bindings)
+        scopes.update(ref for binding in continuations for ref in binding.predecessors)
+        self.spoken.restore_attachment(snapshot, scopes)
+        self.spoken.retain_continuations(scopes)
+        for binding in continuations:
+            self.spoken.inherit_work(
+                binding.branch_ref, binding.predecessors, predecessor_items=binding.predecessor_items
+            )
         self._attachment_snapshot = None
 
     @staticmethod
@@ -759,16 +777,17 @@ class Voice:
                 confirmed[source] = wording
         return confirmed
 
-    def _read(self, retained: Sequence[dict] | None = None) -> list[dict]:
-        """Return what the calls read: the context and the voice's appends on their way, but notes and unsaid items."""
+    def _read(self, retained: Sequence[dict] | None = None, *, exclude: frozenset[int] = frozenset()) -> list[dict]:
+        """Read the visible context and pending appends, with optional exclusions for this call."""
         if retained is None:
             retained = self.context.get_messages() if self.context else []
         messages = list(retained)
         held = {id(message) for message in messages}
         on_the_way = [message for message in self.sent if id(message) not in held]
-        return [m for m in [*messages, *on_the_way] if self.kind_of(m) is not None and id(m) not in self.unsaid]
+        invisible = self.unsaid | exclude
+        return [m for m in [*messages, *on_the_way] if self.kind_of(m) is not None and id(m) not in invisible]
 
-    def bound(self, *, request: Request | None = None) -> bool:
+    def bound(self, *, request: Request | None = None, exclude: frozenset[int] = frozenset()) -> bool:
         """Drop the oldest turn groups once the context passes ``memory.compact_at`` of ``memory.context_tokens``.
 
         The count holds the instructions and each line in flight whole; each caller turn opens a group, and the newest
@@ -776,7 +795,9 @@ class Voice:
         """
         memory = self.config.memory
         if self.context is None:
-            return request is None or sum(map(message_tokens, request.messages(self._read()))) <= memory.context_tokens
+            return request is None or (
+                sum(map(message_tokens, request.messages(self._read(exclude=exclude)))) <= memory.context_tokens
+            )
         limit = memory.context_tokens if request is not None else memory.compact_at * memory.context_tokens
         messages = self.context.get_messages()
         held = {id(message) for message in messages}
@@ -801,7 +822,11 @@ class Voice:
         tokens += sum(weights)
         dropped: set[int] = set()
         retained = messages
-        size = tokens if request is None else sum(map(message_tokens, request.messages(self._read(retained))))
+        size = (
+            tokens
+            if request is None
+            else sum(map(message_tokens, request.messages(self._read(retained, exclude=exclude))))
+        )
         for group, weight in zip(groups[:-1], weights[:-1], strict=True):
             if size <= limit:
                 break
@@ -825,7 +850,7 @@ class Voice:
                 size = tokens
             else:
                 retained = [message for index, message in enumerate(messages) if index not in dropped]
-                size = sum(map(message_tokens, request.messages(self._read(retained))))
+                size = sum(map(message_tokens, request.messages(self._read(retained, exclude=exclude))))
         if dropped and (request is None or size <= limit):
             for index in dropped:
                 key = id(messages[index])
@@ -834,6 +859,7 @@ class Voice:
                     self.decided,
                     self.noted,
                     self.input_delivery,
+                    self.spoken_messages,
                 ):
                     records.pop(key, None)
             if request is None:
@@ -926,9 +952,8 @@ class Voice:
         elif not self.floor.caller_speaking:
             if self.waiting_lines:
                 call = self.saying(self._next_line())
-            elif self.owed:
-                if batch := self._take():
-                    call = self._said_by(batch)
+            elif self.owed and (batch := self._take()):
+                call = self._said_by(batch)
             elif self.progress_due is not None:
                 call = self._progress()
         self.call = call
@@ -964,8 +989,11 @@ class Voice:
         request = turn or (self.instructions[-1] if self.instruction_due else "")
         plan = Routing(tuple(undecided), request, bool(self.worknote.open()))
         self._tidy()
-        routing = self.layout.routing("\n\n".join(self.instructions), self.worknote.line(), turn, note)
-        if not self.bound(request=routing):
+        routing = self.layout.routing("\n\n".join(self.instructions), self.worknote.line(), note)
+        if undecided:
+            routing = replace(routing, latest_turn_start=undecided[0])
+        exclude = self._routing_exclude()
+        if not self.bound(request=routing, exclude=exclude):
             if undecided:
                 caller_notes = set()
                 for message in undecided:
@@ -985,10 +1013,18 @@ class Voice:
                 self.noted[id(message)] = (message, sequence)
         return TalkerCall(
             spec=self.routing_spec,
-            request=routing,
+            request=replace(routing, history=tuple(self._read(exclude=exclude))),
             streams=plan.streams,
             format=self.routing_format,
             plan=plan,
+        )
+
+    def _routing_exclude(self) -> frozenset[int]:
+        """Keep caller history and explicit seed context in routing, omitting journaled worker output."""
+        return frozenset(
+            id(message)
+            for message in self._read()
+            if self.kind_of(message) is RESULT and id(message) not in self.decided
         )
 
     def _owed_batch(self, entries: Iterable[Owed | Turnover]) -> tuple[Owed, ...]:
@@ -1008,10 +1044,15 @@ class Voice:
 
     def _take(self) -> list[Owed]:
         """Take one Writer batch and handle turnovers in queue order."""
+        selected = self._ready_batch()
+        first = next((entry for entry in self.owed if isinstance(entry, Owed)), None)
+        if selected and selected[0] is not first:
+            for entry in selected:
+                self.owed.remove(entry)
+            return list(selected)
         batch: list[Owed] = []
-        count = len(self._owed_batch(self.owed))
         while self.owed:
-            if len(batch) == count and isinstance(self.owed[0], Owed):
+            if len(batch) == len(selected) and isinstance(self.owed[0], Owed):
                 break
             entry = self.owed.popleft()
             if isinstance(entry, Owed):
@@ -1019,6 +1060,36 @@ class Voice:
             elif not any(self._turnover_holds(entry, item) for item in batch):
                 self._turnover(entry)
         return batch
+
+    def _ready_batch(self) -> tuple[Owed, ...]:
+        """Let a newer delegated request get its result before resuming an interrupted answer."""
+        batch = self._owed_batch(self.owed)
+        if not batch or not all(item.answers for item in batch):
+            return batch
+        latest = next((message for message in reversed(self._read()) if self.kind_of(message) is CALLER), None)
+        delivery = self.input_delivery.get(id(latest), {})
+        source = delivery.get("delegation_id")
+        if delivery.get("state") not in ("never_forwarded", "attempted", "accepted"):
+            return batch
+        if source and any(item.said.delegation_id == source for item in batch):
+            return batch
+        digest = delivery.get("request_digest")
+        newer = [
+            entry
+            for entry in self.worknote.open()
+            if entry.id == source or (entry.reserved and sha256(entry.request.encode()).hexdigest() == digest)
+        ]
+        waiting = any(not (entry.ended or entry.retired) for entry in newer)
+        if not waiting and not any(entry.ready for entry in newer):
+            return batch
+        if self._unfinished_sections(batch)[1]:
+            return batch
+        remaining = tuple(entry for entry in self.owed if isinstance(entry, Owed))[len(batch) :]
+        while following := self._owed_batch(remaining):
+            if self._unfinished_sections(following)[1]:
+                return following
+            remaining = remaining[len(following) :]
+        return () if waiting else batch
 
     @staticmethod
     def _turnover_holds(entry: Turnover, item: Owed) -> bool:
@@ -1041,7 +1112,7 @@ class Voice:
         """Return the call that says ``batch``: the relay's, or the fixed lines as written when none is worded."""
         if any(item.worded for item in batch):
             return self.relay(batch)
-        line = self.delivered(batch, self.joined(batch, ""))
+        line = self.delivered(batch, "")
         return self.saying(line) if line else None
 
     def relay(self, batch: list[Owed]) -> TalkerCall | None:
@@ -1065,38 +1136,186 @@ class Voice:
         with_history = scope is not RelayScope.ROUTING_QUESTION
         if with_history:
             self._tidy()
-        history = self._read() if with_history else []
+        exclude = self._writer_exclusions(batch) if with_history else frozenset()
+        history = self._read(exclude=exclude) if with_history else []
         call = self._relay_call(batch, history)
         limit = self.config.memory.context_tokens
         if sum(map(message_tokens, call.request.messages(history))) > limit:
-            if not with_history or not self.bound(request=call.request):
+            if not with_history or not self.bound(request=call.request, exclude=exclude):
                 return None
-            history = self._read()
+            history = self._read(exclude=exclude)
             call = self._relay_call(batch, history)
             if sum(map(message_tokens, call.request.messages(history))) > limit:
                 return None
-        return call, [dict(message) for message in history]
+        prefixes = call.request.history_prefixes
+        snapshot = [
+            {**message, "content": prefix + standard_message_text(message)}
+            if (prefix := prefixes.get(id(message)))
+            else dict(message)
+            for message in history
+        ]
+        if with_history:
+            latest = next(
+                (
+                    copied
+                    for message, copied in zip(history, snapshot, strict=True)
+                    if message is call.request.latest_turn_start
+                ),
+                None,
+            )
+            call.request = replace(call.request, history=tuple(snapshot), history_prefixes={}, latest_turn_start=latest)
+        return call, snapshot
+
+    def _writer_exclusions(self, batch: Sequence[Owed] = ()) -> frozenset[int]:
+        """Select this Writer request's transcript. A focused result's task label scopes shared caller input."""
+        history = self._read()
+        excluded = {id(message) for message in history if self.kind_of(message) in (RESULT, HANDOFF)}
+        pending = self._writer_pending_turns(batch, history)
+        if self._relay_scope(batch) is RelayScope.WORK:
+            shared = self.worknote.sources_with_other_tasks(
+                tuple(item.said.attribution for item in batch if item.worded)
+            )
+            if shared:
+                turns: dict[str, list[int]] = {}
+                for message in history:
+                    delivery = self.input_delivery.get(id(message), {})
+                    source = delivery.get("delegation_id")
+                    if self.kind_of(message) is CALLER and delivery.get("state") == "accepted" and source in shared:
+                        turns.setdefault(source, []).append(id(message))
+                excluded.update(identities[0] for identities in turns.values() if len(identities) == 1)
+        if not pending:
+            return frozenset(excluded)
+        excluded.update(pending)
+        legacy, branches = self._update_scopes(batch)
+        relevant = set(self.spoken.context_lines(legacy, branches))
+        related_sources = self._writer_related_sources(batch)
+        earlier: dict[str, list[int]] = {}
+        for message in history:
+            identity = id(message)
+            kind = self.kind_of(message)
+            if kind is CALLER:
+                delivery = self.input_delivery.get(identity, {})
+                if delivery.get("state") == "accepted" and (source := delivery.get("delegation_id")):
+                    earlier.setdefault(source, []).append(identity)
+            line = self.spoken_messages.get(identity)
+            if kind is not SPOKEN or line is None or line in relevant or not line.fully_played or len(line.items) != 1:
+                continue
+            item = line.items[0]
+            attribution = item.said.attribution
+            if item.answers and attribution is not None and attribution.focused:
+                source = self.worknote.completed_result_source(attribution)
+                if source is not None and source not in related_sources:
+                    excluded.add(identity)
+                    excluded.update(earlier.get(source, ()))
+        return frozenset(excluded)
+
+    def _writer_pending_turns(self, batch: Sequence[Owed], history: Sequence[dict]) -> dict[int, tuple[str, str]]:
+        """Find caller turns for separate pending work without inferring relationships from wording."""
+        if not batch or self._relay_scope(batch) in (RelayScope.ROUTING_QUESTION, RelayScope.SOURCE_OUTCOME):
+            return {}
+        related = self._writer_related_sources(batch)
+        if not related:
+            return {}
+        waiting = self.worknote.pending_request_refs() - related
+        pending = {}
+        for message in history:
+            if self.kind_of(message) is not CALLER:
+                continue
+            delivery = self.input_delivery.get(id(message), {})
+            source = delivery.get("delegation_id")
+            if source in waiting:
+                pending[id(message)] = (source, standard_message_text(message))
+        return pending
+
+    def _writer_related_sources(self, batch: Sequence[Owed]) -> set[str]:
+        """Protect the requests for ready work and its known continuation chain."""
+        legacy, branches = self._update_scopes(batch)
+        ownership = self.reader.ownership
+        if any(not ownership.request_sources.get(branch) for branch in branches):
+            return set()
+        related_branches = set(branches)
+        continuations = ownership.continuations()
+        for binding in reversed(continuations):
+            if binding.branch_ref in related_branches:
+                related_branches.update(binding.predecessors)
+        for binding in continuations:
+            if related_branches.intersection(binding.predecessors):
+                related_branches.add(binding.branch_ref)
+        related = set(legacy) | {item.said.delegation_id for item in batch if item.worded and item.said.delegation_id}
+        for branch in related_branches:
+            related.update(ownership.request_sources.get(branch, ()))
+            if transport := ownership.current_transport(branch):
+                related.add(transport)
+        return related
 
     def _relay_call(self, batch: Sequence[Owed], history: Sequence[dict] = ()) -> TalkerCall:
         """Return the relay that words ``batch`` with its frozen source/presentation note."""
-        routing_question = self._relay_scope(batch) is RelayScope.ROUTING_QUESTION
-        content, note = self._update(batch)
-        turn = next(
-            (
-                text
-                for message in reversed(history)
-                if self.kind_of(message) is CALLER and (text := standard_message_text(message)).strip()
-            ),
-            "",
+        scope = self._relay_scope(batch)
+        relevant = set(self.spoken.context_lines(*self._update_scopes(batch)))
+        related_sources = self._writer_related_sources(batch)
+        dialogue = self._read()
+        latest_caller = max(
+            (index for index, message in enumerate(dialogue) if self.kind_of(message) is CALLER),
+            default=len(dialogue),
         )
+        recent = {id(message) for message in dialogue[latest_caller + 1 :]}
+        labelled = {
+            id(message): line
+            for message in history
+            if (line := self.spoken_messages.get(id(message))) is not None
+            and line.heard
+            and (
+                line in relevant
+                or related_sources.intersection(line.delegation_ids)
+                or (id(message) in recent and line.kind is LineKind.RESULT)
+            )
+        }
+        content, interrupted, note, has_pending, sections = self._update(
+            batch, history, labelled=frozenset(labelled.values())
+        )
+        one_ready = not interrupted and len(sections) == 1 and len(sections[0]) == 1
+        single_answer = one_ready and sections[0][0].answers
+        single_task = (
+            scope is RelayScope.WORK
+            and one_ready
+            and bool(self.worknote.result_task_label(sections[0][0].said.attribution))
+        )
+        sections = sections if len(sections) > 1 else ()
         instructions = "\n\n".join(self.instructions)
-        relay = self.layout.relay(instructions, content, note, turn=turn, routing_question=routing_question)
-        if routing_question:
+        relay = self.layout.relay(
+            instructions,
+            content,
+            note,
+            interrupted=interrupted,
+            has_pending=has_pending,
+            routing_question=scope is RelayScope.ROUTING_QUESTION,
+            source_outcome=scope is RelayScope.SOURCE_OUTCOME,
+            single_task=single_task,
+            single_answer=single_answer,
+            sections=len(sections),
+        )
+        if scope is RelayScope.ROUTING_QUESTION:
             relay = replace(relay, include_history=False)
-        elif turn and sum(map(message_tokens, relay.messages(history))) > self.config.memory.context_tokens:
-            relay = self.layout.relay(instructions, content, note)
-        plan = Relay(tuple(batch), self._stamp(batch))
-        return TalkerCall(spec=self.answer_spec, request=relay, format=self.talker.response_format, plan=plan)
+        else:
+            relay = replace(
+                relay,
+                history_prefixes={identity: self._heard_label(line) for identity, line in labelled.items()},
+                latest_turn_start=dialogue[latest_caller] if latest_caller < len(dialogue) else None,
+            )
+        plan = Relay(tuple(batch), self._stamp(batch), sections)
+        spec = replace(self.answer_spec, sections=len(sections)) if sections else self.answer_spec
+        return TalkerCall(spec=spec, request=relay, format=self.talker.response_format, plan=plan)
+
+    def _heard_label(self, line: Line) -> str:
+        notes = self.prompts.writer_notes
+        if (
+            notes.heard_task_label
+            and len(line.items) == 1
+            and isinstance(line.items[0], Owed)
+            and (task := self.worknote.result_task_label(line.items[0].said.attribution))
+        ):
+            return notes.heard_task_label.format(task=task)
+        return notes.heard_label
 
     @staticmethod
     def _update_scopes(batch: Sequence[Owed]) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1114,6 +1333,8 @@ class Voice:
     def _item_relay_scope(self, item: Owed) -> RelayScope:
         if item.said.routing_question and self.prompts.routing_question:
             return RelayScope.ROUTING_QUESTION
+        if item.said.source_outcome and self.prompts.source_outcome:
+            return RelayScope.SOURCE_OUTCOME
         if item.said.attribution is not None and item.said.attribution.focused:
             return RelayScope.WORK
         return RelayScope.CONVERSATION
@@ -1147,30 +1368,251 @@ class Voice:
                 rows.append(context)
         return tuple(rows)
 
-    def _update(self, batch: Sequence[Owed]) -> tuple[str, str]:
-        """Return result text with scoped caller input and truthful frontend presentation evidence."""
+    def _playback_note(
+        self,
+        legacy: tuple[str, ...],
+        branches: tuple[str, ...],
+        history: Sequence[dict],
+        *,
+        scope_labels: dict[str, str],
+        include_handoff_words: bool = False,
+        labelled: frozenset[Line] = frozenset(),
+    ) -> str:
+        """Give the model recorded speech and its scope without the internal playback receipt."""
+        recorded = {
+            standard_message_text(message).removesuffix(self.prompts.cut_mark)
+            for message in history
+            if self.kind_of(message) is SPOKEN
+        }
+        notes = []
+        for line in self.spoken.context_lines(legacy, branches):
+            if line in labelled or (line.kind is LineKind.LEAD_IN and not include_handoff_words):
+                continue
+            if line.heard in recorded:
+                continue
+            if not line.heard and line.outcome is not None and not include_handoff_words:
+                continue
+            tasks = dict.fromkeys(
+                label
+                for item in line.items
+                if isinstance(item, Owed) and (label := self.worknote.result_task_label(item.said.attribution))
+            )
+            refs = []
+            if scope_labels:
+                receipt = self.spoken.presentation(line)
+                relevant = set(receipt["context_work_refs"]).intersection(branches)
+                relevant.update(set(receipt["context_delegation_ids"]).intersection(legacy))
+                refs = [label for ref, label in scope_labels.items() if ref in relevant]
+            scope = f"For {', '.join((*tasks, *refs))}: " if tasks or refs else ""
+            if line.heard:
+                delivery = "Played" if line.fully_played else "Words recorded before speech stopped"
+                state = f"{delivery}: {json.dumps(line.heard, ensure_ascii=False)}"
+            elif line.outcome is None:
+                state = "Playback has no recorded words yet." if line.audio_started else "An earlier update is queued."
+            else:
+                state = "Earlier speech stopped before any words were recorded."
+            notes.append(f"- {scope}{state}")
+        return "\n".join(dict.fromkeys(notes))
+
+    def _related_note(self, rows: Sequence[dict], history: Sequence[dict], scope_labels: dict[str, str]) -> str:
+        """Render the caller words needed to associate an update with its request."""
+        if not rows:
+            return ""
+        retained: dict[str, list[str]] = {}
+        caller_words = set()
+        for message in history:
+            if self.kind_of(message) is CALLER:
+                words = standard_message_text(message)
+                caller_words.add(words)
+                source = self.input_delivery.get(id(message), {}).get("delegation_id")
+                if source:
+                    retained.setdefault(source, []).append(words)
+        requests = {source: " ".join(words) for source, words in retained.items()}
+        notes = []
+        for row in rows:
+            branch = row.get("branch_ref")
+            source = branch or row["delegation_id"]
+            same_work = row.get("relationship") in ("same_source", "same_branch")
+            words = row["caller_requests"]
+            if same_work and source in scope_labels:
+                label = scope_labels[source]
+            elif row.get("relationship") == "other_open_source_relevance_unknown":
+                label = "Other open request"
+                words = [word for word in words if word not in caller_words]
+            else:
+                label = "Request for this update"
+                sources = self.reader.ownership.request_sources.get(branch, ()) if branch else (source,)
+                already_shown = {requests.get(ref) for ref in sources}
+                words = [word for word in words if word not in already_shown]
+            notes.extend(f"- {label}: {json.dumps(word, ensure_ascii=False)}" for word in words)
+            later = row.get("later_caller_turns") or [row.get("latest_caller_turn")]
+            notes.extend(f"- Later caller turn: {json.dumps(word, ensure_ascii=False)}" for word in later if word)
+        return "\n".join(dict.fromkeys(notes))
+
+    def _update(
+        self, batch: Sequence[Owed], history: Sequence[dict] = (), *, labelled: frozenset[Line] = frozenset()
+    ) -> tuple[str, str, str, bool, tuple[tuple[Owed, ...], ...]]:
+        """Return the Writer's ready and interrupted answers, pending context, and playback sections."""
         legacy, branches = self._update_scopes(batch)
-        told = self.spoken.context_text(legacy, branches)
+        unfinished, fresh = self._unfinished_sections([item for item in batch if item.worded])
+        scope_labels = self._scope_labels((*legacy, *branches))
         scope = self._relay_scope(batch)
+        told = self._playback_note(
+            legacy,
+            branches,
+            history,
+            scope_labels=scope_labels,
+            labelled=labelled,
+        )
         # A source identity binds a whole caller turn. It cannot identify the clause for this result.
         if scope is RelayScope.ROUTING_QUESTION:
             caller_context = self._question_context(legacy)
         else:
             caller_context = () if scope is RelayScope.WORK else self.worknote.newer_requests(legacy, branches)
-        note = self.layout.note(told, caller_context)
-        worded = [item.said for item in batch if item.worded]
-        if len(worded) > 1 and (branches or len(legacy) > 1):
-            updates = [
-                {
-                    "item_id": result.item_id,
-                    "delegation_id": result.delegation_id or None,
-                    "branch_ref": result.attribution.branch_ref if result.attribution is not None else None,
-                    "text": result.speak,
-                }
-                for result in worded
+        full_history = self._read()
+        retained = {id(message) for message in history}
+        pending_turns = {
+            identity: row
+            for identity, row in self._writer_pending_turns(batch, full_history).items()
+            if identity not in retained
+        }
+        pending_sources = {source for source, _ in pending_turns.values()}
+        request_sources = self.reader.ownership.request_sources
+        caller_context = tuple(
+            row
+            for row in caller_context
+            if not pending_sources.intersection(request_sources.get(row.get("branch_ref"), (row["delegation_id"],)))
+        )
+        pending = self._pending_work(batch, history, projected_turns=pending_turns)
+        related_labels = scope_labels if told or not unfinished else {}
+        note = self.layout.note(
+            told,
+            self._related_note(caller_context, history, related_labels),
+            pending=pending,
+        )
+        group_request = ""
+        if not unfinished and not legacy and len(branches) == 1 and len(fresh) > 1:
+            result = fresh[0].said
+            group_request = self.worknote.result_request(result.delegation_id, result.attribution)
+        single_ready = not unfinished and len(fresh) == 1
+        updates: list[tuple[str, tuple[Owed, ...]]] = []
+        for item in fresh:
+            result = item.said
+            task = self.worknote.result_task_label(result.attribution)
+            speak = (
+                self.prompts.writer_notes.outcome.format(text=result.speak) if result.source_outcome else result.speak
+            )
+            detail = f"Result for task: {task}\n" if task else ""
+            show_request = scope is RelayScope.WORK or (
+                scope is RelayScope.CONVERSATION and (pending_turns or len(batch) > 1)
+            )
+            if unfinished or (not task and show_request and not group_request):
+                request = self.worknote.result_request(result.delegation_id, result.attribution)
+                if request:
+                    detail = f"Caller request: {json.dumps(request, ensure_ascii=False)}\n{detail}"
+            if single_ready and item.answers and scope in (RelayScope.CONVERSATION, RelayScope.WORK):
+                speak = json.dumps({"speech": speak}, ensure_ascii=False)
+            updates.append((detail + speak, (item,)))
+        for text, items in unfinished:
+            requests = dict.fromkeys(
+                self.worknote.result_request(item.said.delegation_id, item.said.attribution) for item in items
+            )
+            previous = [
+                f"Earlier caller request: {json.dumps(request, ensure_ascii=False)}" for request in requests if request
             ]
-            return json.dumps(updates, ensure_ascii=False), note
-        return "\n\n".join(result.speak for result in worded), note
+            updates.append(("\n".join((*previous, text)), items))
+        rendered = [text for text, _ in updates]
+        if len(rendered) > 1:
+            rendered = [f"{key}:\n{text}" for key, text in zip(section_keys(len(rendered)), rendered, strict=True)]
+        ready = "\n\n".join(rendered[: len(fresh)])
+        if group_request:
+            heading = self.prompts.work_texts.request_group.format(
+                request=json.dumps(group_request, ensure_ascii=False)
+            )
+            ready = f"{heading}\n\n{ready}"
+        return (
+            ready,
+            "\n\n".join(rendered[len(fresh) :]),
+            note,
+            bool(pending),
+            tuple(items for _, items in updates),
+        )
+
+    def _pending_work(
+        self,
+        batch: Sequence[Owed],
+        history: Sequence[dict],
+        *,
+        projected_turns: dict[int, tuple[str, str]] | None = None,
+    ) -> str:
+        """Describe pending work without quoting an already visible caller turn again."""
+        scope = self._relay_scope(batch)
+        if scope in (RelayScope.ROUTING_QUESTION, RelayScope.SOURCE_OUTCOME):
+            return ""
+        turns = [message for message in self._read() if self.kind_of(message) is CALLER]
+        recorded = {}
+        visible = {id(message) for message in history}
+        for index, message in enumerate(turns):
+            if id(message) in visible:
+                delivery = self.input_delivery.get(id(message), {})
+                if source := delivery.get("delegation_id") or delivery.get("request_digest"):
+                    recorded[source] = "Latest caller request" if index == len(turns) - 1 else "Earlier caller request"
+        projected: dict[str, list[str]] = {}
+        latest = None
+        if projected_turns:
+            for source, words in projected_turns.values():
+                projected.setdefault(source, []).append(words)
+            if turns and (row := projected_turns.get(id(turns[-1]))) is not None:
+                latest = row[0]
+        labels = {
+            source: "Latest caller request" if source == latest else "Pending caller request" for source in projected
+        }
+        projected_text = {
+            source: f"{labels[source]} {json.dumps(' '.join(words), ensure_ascii=False)}"
+            for source, words in projected.items()
+        }
+        return self.worknote.pending_for_reply(
+            frozenset((item.said.delegation_id, item.said.item_id) for item in batch),
+            recorded_requests=recorded,
+            projected_requests=projected_text,
+        )
+
+    def _unfinished(self, items: Sequence[Owed]) -> tuple[list[str], list[Owed]]:
+        remaining, pending = self._unfinished_sections(items)
+        return [text for text, _ in remaining], pending
+
+    def _unfinished_sections(self, items: Sequence[Owed]) -> tuple[list[tuple[str, tuple[Owed, ...]]], list[Owed]]:
+        """Recover the unplayed part of an interrupted section while all its results are still pending."""
+        pending = set(items)
+        remaining: list[tuple[int, str, tuple[Owed, ...]]] = []
+        if pending:
+            for line in reversed(self.spoken.presentations):
+                if line.outcome is not Outcome.CUT or not line.text.startswith(line.heard):
+                    continue
+                played = len(line.heard)
+                for (start, _), (end, section) in pairwise(((0, ()), *line.item_ends)):
+                    if end <= played or start > played:
+                        continue
+                    if not line.heard:
+                        for item in section:
+                            if item in pending and item.answers and (text := item.said.speak.strip()):
+                                remaining.append((line.number, text, (item,)))
+                                pending.remove(item)
+                        continue
+                    remainder = line.text[played:end].strip()
+                    if remainder and pending.issuperset(section):
+                        remaining.append((line.number, remainder, section))
+                        pending.difference_update(section)
+                if not pending:
+                    break
+        return [(text, section) for _, text, section in sorted(remaining, key=lambda row: row[0])], [
+            item for item in items if item in pending
+        ]
+
+    def _scope_labels(self, refs: tuple[str, ...]) -> dict[str, str]:
+        if len(refs) < 2:
+            return {}
+        return {ref: self.prompts.work_texts.work_item.format(number=number) for number, ref in enumerate(refs, 1)}
 
     def _stamp(self, batch: Sequence[Owed]) -> tuple:
         """Keep normal playback advancement from spending another wording call on unchanged facts."""
@@ -1183,21 +1625,28 @@ class Voice:
         )
 
     def _input_stamp(self, batch: Sequence[Owed]) -> tuple:
-        """Visible caller/app text and source relationships, independent of native bookkeeping/playback.
+        """Conversation input and source relationships that can change what is still owed.
 
-        Writer requests omit native call/result messages and join adjacent user/developer text. Their
-        Python identities and placeholder replacement are not new presentation input. Freeze the visible
-        text itself so an actual edit still invalidates a pending candidate.
+        Writer requests omit native call/result messages and handoff words. A recorded direct reply
+        can answer part of what a pending draft would say and changes the conversation it reads.
         """
         legacy, branches = self._update_scopes(batch)
         if self._relay_scope(batch) is RelayScope.ROUTING_QUESTION:
             return tuple(self.instructions), self._question_context(legacy)
+        heard_reply = next(
+            (line.number for line in reversed(self.spoken.presentations) if line.kind is LineKind.REPLY and line.heard),
+            None,
+        )
+        history = self._read()
         return (
             tuple(self.instructions),
             self.worknote.newer_requests(legacy, branches),
+            self._pending_work(batch, history),
+            tuple(self._writer_pending_turns(batch, history).values()),
+            heard_reply,
             "\n".join(
                 standard_message_text(message)
-                for message in self._read()
+                for message in history
                 if (kind := self.kind_of(message)) and (kind.turn or kind in (APP_CONTEXT, TYPED))
             ),
         )
@@ -1210,7 +1659,7 @@ class Voice:
         """Word what is owed out of band. Replace it when the caller is silent and the actual request changed."""
         if self.talker is None or self._closed:
             return
-        batch = self._owed_batch(self.owed)
+        batch = self._ready_batch()
         early = self.early
         if not any(item.worded for item in batch):
             return
@@ -1218,7 +1667,11 @@ class Voice:
             self.floor.caller_speaking or self._deciding() or early.plan.stamp == self._stamp(batch)
         ):
             return
-        if self.waiting_lines:
+        if self._relay_scope(batch) is not RelayScope.ROUTING_QUESTION and any(
+            line.kind is LineKind.REPLY for line in self.spoken.in_flight_lines()
+        ):
+            return
+        if self.waiting_lines or self.spoken.awaiting_result_playback(*self._update_scopes(batch)):
             return
         prepared = self._prepare_relay(batch)
         if prepared is None:
@@ -1252,7 +1705,7 @@ class Voice:
         while (early := self.early) is not None and early.task is not None and not early.task.done():
             if self.floor.caller_speaking or self._deciding() or self.waiting_lines:
                 return
-            batch = self._owed_batch(self.owed)
+            batch = self._ready_batch()
             if early.plan.stamp != self._stamp(batch):
                 return
             changed = self._wording_changed = asyncio.get_running_loop().create_future()
@@ -1264,19 +1717,6 @@ class Voice:
     def saying(self, line: Line) -> TalkerCall:
         """Return a call that says ``line`` with no model call."""
         return TalkerCall(text=line.text, plan=Saying(line))
-
-    @staticmethod
-    def joined(batch: Sequence[Owed], words: str) -> str:
-        """Return the batch's line: the worded items' words at the first one's place, the fixed lines as written."""
-        parts: list[str] = []
-        placed = False
-        for item in batch:
-            if not item.worded:
-                parts.append(item.said.speak)
-            elif not placed:
-                parts.append(words)
-                placed = True
-        return " ".join(part.strip() for part in parts if part.strip())
 
     def _raw_current(self, item: Owed) -> bool:
         """Allow raw fallback only with a retained original source and no later unincorporated input.
@@ -1332,29 +1772,83 @@ class Voice:
         self.observe("commentary.fallback", reason=reason, raw_items=len(safe), withheld_items=len(withheld))
         if not safe:
             return None
-        line = self.delivered(safe, self.joined(safe, as_written([item for item in safe if item.worded])))
+        unfinished, fresh = self._unfinished([item for item in safe if item.worded])
+        line = self.delivered(safe, "\n".join(filter(None, (*unfinished, as_written(fresh)))))
         return self.guard_presentation(line, safe, fallback_reason=reason)
 
     def guard_presentation(
-        self, line: Line | None, batch: Sequence[Owed], *, fallback_reason: str | None = None
+        self,
+        line: Line | None,
+        batch: Sequence[Owed],
+        *,
+        fallback_reason: str | None = None,
+        omitted: tuple[Owed, ...] = (),
     ) -> Line | None:
         """Keep the frozen wording frontier until actual handoff, without persisting a speech replay plan."""
         if line is not None:
             self._presentation_guards[line] = PresentationGuard(
-                tuple(batch), self._stamp(batch), self._input_stamp(batch), fallback_reason
+                tuple(batch), self._stamp(batch), self._input_stamp(batch), fallback_reason, omitted=omitted
             )
         return line
 
-    def delivered(self, batch: Sequence[Owed], text: str, *, omission_reason: str = "writer_omitted") -> Line | None:
-        """Return the line that says ``batch``, its items said and what it told worded in; ``None`` with no words."""
-        if not text:
+    def deliver_sections(
+        self, batch: Sequence[Owed], sections: tuple[tuple[Owed, ...], ...], words: tuple[str, ...]
+    ) -> Line | None:
+        """Bind each Writer section to its queued items and settle omissions at handoff."""
+        wording = {
+            items[0]: (text, items) for items, speech in zip(sections, words, strict=True) if (text := speech.strip())
+        }
+        included = {item for _, items in wording.values() for item in items}
+        ordered = iter(item for _, items in wording.values() for item in items)
+        spoken = tuple(next(ordered) if item.worded else item for item in batch if not item.worded or item in included)
+        omitted = tuple(item for item in batch if item.worded and item not in included)
+        line = self.delivered(spoken, "", wording=wording)
+        if line is None:
+            self._not_conveyed(omitted, "writer_omitted")
+        return self.guard_presentation(line, batch, omitted=omitted)
+
+    def delivered(
+        self,
+        batch: Sequence[Owed],
+        words: str,
+        *,
+        omission_reason: str = "writer_omitted",
+        wording: dict[Owed, tuple[str, tuple[Owed, ...]]] | None = None,
+    ) -> Line | None:
+        """Put Writer speech at the first worded item's position and keep each fixed line's playback boundary."""
+        parts: list[str] = []
+        ends: list[tuple[int, tuple[Owed, ...]]] = []
+        worded = tuple(item for item in batch if item.worded)
+        length = 0
+        for item in batch:
+            if item.worded:
+                if wording is None:
+                    text, words = words.strip(), ""
+                    items = worded
+                else:
+                    text, items = wording.get(item, ("", ()))
+            else:
+                text, items = item.said.speak.strip(), (item,)
+            if text:
+                length += len(text) + bool(parts)
+                parts.append(text)
+                ends.append((length, items))
+        if not parts:
             self._not_conveyed(batch, omission_reason)
             return None
         kinds = {item.kind for item in batch}
         kind = next(each for each in LINE_KIND_ORDER if each in kinds)
         ids = tuple(dict.fromkeys(item.said.delegation_id for item in batch if item.said.delegation_id))
         refs = frozenset(item.said.attribution.branch_ref for item in batch if item.said.attribution is not None)
-        return Line(kind, text, ids, items=tuple(batch), results=any(item.answers for item in batch), work_refs=refs)
+        return Line(
+            kind,
+            " ".join(parts),
+            ids,
+            items=tuple(batch),
+            results=any(item.answers for item in batch),
+            work_refs=refs,
+            item_ends=tuple(ends),
+        )
 
     def _not_conveyed(self, batch: Sequence[Owed], reason: str) -> None:
         """Settle each result and keep its original reference available for later recap."""
@@ -1382,21 +1876,24 @@ class Voice:
     def _progress(self) -> TalkerCall | None:
         """Return a progress line about the quiet work offered, worded from the work note, if it is still quiet."""
         ids, self.progress_due = self.progress_due, None
+        if self.owed:
+            return None
         sources, update = self.worknote.prepare_progress(ids, self.config.delegation.progress_max_per_delegation)
         if not sources:
             return None
-        if any(source.branch_ref is not None for source in sources):
-            told = self.spoken.context_text(
-                tuple(source.id for source in sources if source.branch_ref is None),
-                tuple(source.branch_ref for source in sources if source.branch_ref is not None),
-            )
-        else:
-            told = "\n".join(filter(None, (self.spoken.told_text(source.id) for source in sources)))
-        note = self.layout.note(told)
         self._tidy()
-        progress = self.layout.progress("\n\n".join(self.instructions), update, note)
-        if not self.bound(request=progress):
+        exclude = self._writer_exclusions()
+        told = self._playback_note(
+            tuple(source.id for source in sources if source.branch_ref is None),
+            tuple(source.branch_ref for source in sources if source.branch_ref is not None),
+            self._read(exclude=exclude),
+            scope_labels=self._scope_labels(tuple(source.branch_ref or source.id for source in sources)),
+            include_handoff_words=True,
+        )
+        progress = self.layout.progress("\n\n".join(self.instructions), update, self.layout.note(told))
+        if not self.bound(request=progress, exclude=exclude):
             return None
+        progress = replace(progress, history=tuple(dict(message) for message in self._read(exclude=exclude)))
         self.worknote.progress_offered(sources)
         self.observe("progress.offered", delegations=[source.id for source in sources])
         plan = Progress(sources, self.version)
@@ -1409,7 +1906,6 @@ class Voice:
             self.hand(Line(LineKind.REPLY, text))
         else:
             line.text += text
-            self.heard_log.replace_agent(line.number, line.text)
 
     def finished(self, call: TalkerCall, decision: TalkerDecision | None) -> str:
         """Act on the call's decision (its plan's); return the words the response lets out at its end."""
@@ -1425,7 +1921,6 @@ class Voice:
         if line is not None:
             if not decision.diagnostics.get("recovery"):
                 line.text = decision.speech
-                self.heard_log.replace_agent(line.number, line.text)
             self.bound()
             self._move()
             return ""
@@ -1447,14 +1942,8 @@ class Voice:
             self._settle_caller_turns(plan.covers, routing_failed=routing_failed)
         return self.actions[decision.action](plan, call, decision)
 
-    def _delegated(self, plan: Routing, call: TalkerCall | None, decision: TalkerDecision) -> str:
-        """Hand the turn to the delegation part with the decision's speech as its lead-in; with no request, nothing.
-
-        Words of the call already said answer the turn as a reply, and the hand-off says no lead-in of its own.
-        """
-        lead_in, text = decision.speech, ""
-        if call is not None and call.said:
-            lead_in, text = "", self._spoke(plan, call, TalkerDecision("speak", call.said, decision.diagnostics))
+    def _delegated(self, plan: Routing, _call: TalkerCall | None, decision: TalkerDecision) -> str:
+        """Hand the caller's request and the optional acknowledgment to the delegation part."""
         if plan.request:
             decided_at = self.floor.caller_starts
             frontier = {
@@ -1471,15 +1960,17 @@ class Voice:
                 frontier.update(state=state, delegation_id=delegation_id)
                 if state != "attempted":
                     self._settle_caller_turns(plan.covers)
+                if state == "unknown":
+                    self._after_call()
 
             self.handoffs.delegate(
                 plan.request,
-                lead_in,
+                decision.lead_in,
                 decided_at=decided_at,
                 call_id=decision.call_id,
                 receipt=receipt,
             )
-        return text
+        return ""
 
     def _waited(self, plan: Routing, call: TalkerCall | None, decision: TalkerDecision) -> str:
         """Say nothing for the turn."""
@@ -1514,6 +2005,9 @@ class Voice:
                 self.request_run()
                 return ""
         if guard is None or not guard.handed:
+            if guard is not None and guard.omitted:
+                self._not_conveyed(guard.omitted, "writer_omitted")
+                guard = replace(guard, batch=line.items, input_stamp=self._input_stamp(line.items), omitted=())
             for item in line.items:
                 if item.message is not None:
                     if item.said.delegation_id:
@@ -1640,8 +2134,9 @@ class Voice:
 
     def _due(self) -> bool:
         """Return whether anything waits for a run of the talker."""
-        owed = any(isinstance(entry, Owed) for entry in self.owed)
-        return bool(owed or self.waiting_lines or self.progress_due or self.instruction_due or self._undecided())
+        return bool(
+            self.waiting_lines or self.progress_due or self.instruction_due or self._undecided() or self._ready_batch()
+        )
 
     def _moved(self) -> None:
         call = self.call
@@ -1674,19 +2169,30 @@ class Voice:
         )
 
     def heard(self, line: Line) -> None:
-        """Settle observed playout, retaining confirmed words even if synthesis failed."""
-        failed = line.outcome is Outcome.SYNTHESIS_FAILED
+        """Settle playback using recorded words and requeue incomplete Writer replies."""
         self.heard_log.presented(line, self.spoken.presentation(line))
         self._presentation_guards.pop(line, None)
-        if failed and line.items:
-            self._not_conveyed(line.items, "synthesis_failed")
+        if line.outcome is Outcome.CUT and line.results and line.heard != line.text:
+            played = len(line.heard) if line.text.startswith(line.heard) else 0
+            completed = {item for end, items in line.item_ends if end <= played for item in items}
+            self._done(tuple(item for item in line.items if item in completed))
+            self._requeue(line, tuple(item for item in line.items if item not in completed))
+            self._move()
+            return
+        elif line.outcome in (Outcome.SYNTHESIS_FAILED, Outcome.PLAYBACK_FAILED) and line.items:
+            self._done(tuple(item for item in line.items if item in line.confirmed_items))
+            missing = tuple(item for item in line.items if item not in line.confirmed_items)
+            if missing:
+                self._not_conveyed(missing, line.outcome.value)
         else:
             self._done(line.items)
         self._moved()
 
     def not_heard(self, line: Line, *, audio_exhausted: bool = False) -> None:
         """Return interrupted items to the queue or settle silent items after their audio attempts."""
-        if line.items and line.number and not audio_exhausted and not line.audio_started:
+        if line.outcome is Outcome.CUT or (
+            line.items and line.number and not audio_exhausted and not line.audio_started
+        ):
             self.heard_log.presented(line, self.spoken.presentation(line))
         else:
             self.heard_log.unsay(line.number)
@@ -1695,10 +2201,14 @@ class Voice:
             if audio_exhausted:
                 self._not_conveyed(line.items, "no_audio")
             else:
-                self.owe_again(line.items)
-                self.observe("answer.requeued", line=line.number, items=len(line.items))
-                self.request_run()
+                self._requeue(line, line.items)
         self._move()
+
+    def _requeue(self, line: Line, items: Sequence[Owed]) -> None:
+        if items:
+            self.owe_again(items)
+            self.observe("answer.requeued", line=line.number, items=len(items))
+            self.request_run()
 
     def say_again(self, line: Line) -> None:
         """Say ``line`` once more, behind the lines already waiting: it produced no audio."""
@@ -1818,13 +2328,19 @@ class Voice:
             self._owe(Owed(said, LineKind.NOTICE, message))
             self.request_run()
 
-    def work_binding(self, branch_ref: str, delegation_id: str) -> None:
+    def work_binding(
+        self,
+        branch_ref: str,
+        delegation_id: str,
+        *,
+        predecessors: tuple[str, ...] = (),
+        predecessor_items: tuple[str, ...] = (),
+    ) -> None:
         """Associate a host-observed branch with actual unscoped lead-ins, without retagging their identities."""
-        branch = self.worknote.branches.get(branch_ref)
-        if branch is not None:
-            for predecessor in branch.predecessor_refs:
-                self.spoken.inherit_work(branch_ref, predecessor)
         self.spoken.bind_work(branch_ref, delegation_id)
+        if self._attachment_snapshot is None and (predecessors or predecessor_items):
+            self.spoken.retain_continuations(self.reader.ownership.bindings.keys() | self.worknote.branches.keys())
+            self.spoken.inherit_work(branch_ref, predecessors, predecessor_items=predecessor_items)
 
     def work_ended(self, branch_ref: str, delegation_id: str) -> None:
         """End only this branch; defer consuming its spoken context behind its own queued result."""
@@ -1833,10 +2349,12 @@ class Voice:
             return
         self.worknote.branch_ended(branch_ref)
         self._owe(Turnover(delegation_id, branch_ref=branch_ref))
+        self._after_call()
 
     def ended(self, delegation_id: str) -> None:
         """Forget, in its turn, what the caller heard of a delegation that ended with nothing more to say."""
         self._owe(Turnover(delegation_id))
+        self._after_call()
 
     def handed_over(self, delegation_id: str, taker: str) -> None:
         """Move, in its turn, what the caller heard of a delegation to ``taker``, which carries its work."""
@@ -1895,7 +2413,7 @@ class Voice:
         worker: PipelineWorker,
     ) -> None:
         """Hear each assistant turn's end, the caller's idle spells, and the talker's errors in the pipeline."""
-        playout_frame: ContextVar[Frame | None] = ContextVar("playout_frame", default=None)
+        playout: ContextVar[Playback | None] = ContextVar("playout", default=None)
 
         @user.event_handler("on_before_push_frame")
         async def before_caller_turn(_, frame):
@@ -1905,29 +2423,36 @@ class Voice:
 
         @assistant.event_handler("on_before_process_frame")
         async def identify_playout(_, frame):
-            # Pipecat's turn callback can run after another frame starts. Its task inherits this frame's identity.
-            playout_frame.set(frame if isinstance(frame, (InterruptionFrame, LLMFullResponseEndFrame)) else None)
+            # Pipecat runs its turn callback in a task that inherits this frame's playback.
+            playout.set(frame.metadata.get(PLAYBACK_KEY))
+
+        @assistant.event_handler("on_before_push_frame")
+        async def bind_playback(aggregator, frame):
+            playback = playout.get()
+            if isinstance(frame, LLMContextAssistantTimestampFrame) and playback is not None:
+                # Pipecat has appended the assistant aggregation before emitting its timestamp.
+                message = next(
+                    (each for each in reversed(aggregator.context.get_messages()) if self.kind_of(each) is SPOKEN),
+                    None,
+                )
+                if message is not None:
+                    if playback.line.kind is LineKind.LEAD_IN and playback.outcome is Outcome.HEARD:
+                        self._register(message, HANDOFF)
+                    elif playback.line.results:
+                        self.spoken_messages[id(message)] = playback.line
 
         @assistant.event_handler("on_assistant_turn_stopped")
         async def on_assistant_turn_stopped(aggregator, message):
-            frame = playout_frame.get()
-            if isinstance(frame, InterruptionFrame) and message.interrupted:
-                self.cut_marked(aggregator.context, frame.id, message.content)
-            elif (
-                isinstance(frame, LLMFullResponseEndFrame) and (number := frame.metadata.get(RESPONSE_KEY)) is not None
-            ):
-                self.spoken.end_played(number, message.content)
+            playback = playout.get()
+            if playback is not None and self.spoken.played(playback, message.content) and message.interrupted:
+                self._mark_cut(aggregator.context, message.content)
             self.bound()
 
         @assistant.event_handler("on_after_process_frame")
         async def settle_playout_without_transcript(_, frame):
-            # Run after any turn-stop callback queued by this frame. A settled receipt is untouched.
-            if isinstance(frame, InterruptionFrame):
-                asyncio.get_running_loop().call_soon(self.spoken.cut_played, frame.id, "")
-            elif (
-                isinstance(frame, LLMFullResponseEndFrame) and (number := frame.metadata.get(RESPONSE_KEY)) is not None
-            ):
-                asyncio.get_running_loop().call_soon(self.spoken.end_played, number, "")
+            # A boundary with no open Pipecat turn has no callback. Give a queued callback first claim.
+            if (playback := frame.metadata.pop(PLAYBACK_KEY, None)) is not None:
+                asyncio.get_running_loop().call_soon(self.spoken.played, playback, "")
 
         @user.event_handler("on_user_turn_idle")
         async def on_user_turn_idle(aggregator):
@@ -1944,9 +2469,8 @@ class Voice:
             self.run_requested = False
             self.request_run()
 
-    def cut_marked(self, context: LLMContext, interruption: int, played: str) -> None:
-        """Settle the cut line with the words the aggregator recorded, ``played``, and cut-mark its context record."""
-        if not self.spoken.cut_played(interruption, played) or not played:
+    def _mark_cut(self, context: LLMContext, played: str) -> None:
+        if not played:
             return
         message = next((each for each in reversed(context.get_messages()) if self.kind_of(each) is SPOKEN), None)
         if message is None or standard_message_text(message) != played:

@@ -177,7 +177,7 @@ class GlobalAdmissionTests(IMCase):
                 )
                 backend = adapter(provider, tools=[tools])
                 backend.max_running = 3
-                routing = () if frontend else (submit,) if mixed else (submit, submit)
+                routing = () if frontend else (submit,)
                 backend.conductor = lambda routing=routing: planned(
                     Start(("D1",)), *routing, Steer(("D3",), (WorkTarget("W1"),))
                 )
@@ -209,7 +209,7 @@ class GlobalAdmissionTests(IMCase):
                     deciding.set()
                     expected = [question, TEXTS.routing_failed_output] if mixed else [TEXTS.routing_rejected_output]
                     self.assertEqual(answers(await read_all(second.stream)), expected)
-                self.assertEqual(len(self.traced("im.decide.retry")), 0 if mixed or frontend else 1)
+                self.assertFalse(self.traced("im.decide.retry"))
                 streamed.set()
                 await self.until(lambda provider=provider: len(provider.payloads) == 3, "the replan after refusals")
                 for call_id in ("call_old", "call_retry"):

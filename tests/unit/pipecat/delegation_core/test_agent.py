@@ -63,6 +63,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     CoreSettings,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
 from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, FakeChat, chunk, core_block, tool_fragment
 from tests.unit.pipecat.delegation_core.helpers import (
@@ -181,7 +182,15 @@ def by_brief(scripts: dict[str, list[list]]) -> Callable[[dict], list]:
     """Build a workers' model that plays the next round for its recorded assignment."""
 
     def respond(payload: dict) -> list:
-        brief = json.loads(texts_of(payload)[-1])["private_backend_state"]["initial_assignment"]
+        texts = texts_of(payload)
+        state = json.loads(texts[-1])["private_backend_state"]
+        brief = state.get("initial_assignment")
+        if brief is None:
+            brief = next(
+                json.loads(text)["conductor_routing_context"]["task_input"]
+                for text in texts
+                if text.startswith('{"conductor_routing_context":')
+            )
         return scripts[brief].pop(0)
 
     return respond
@@ -292,6 +301,11 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         endpoint = ModelEndpoint("test/model", "http://localhost:1/v1", extra_params=thinking)
         (function,) = VOCABULARY.conductor_tools()
         function.pop("type")
+        parameters = function["parameters"]
+        parameters["$defs"]["sources"]["items"]["enum"] = ["D1"]
+        choices = parameters["properties"]["actions"]["items"]["oneOf"]
+        stop_all = next(action for action in choices if "scope" in action["properties"])
+        stop_all["properties"]["delegations"]["items"]["enum"] = ["D1"]
         for config, temperature, strict in (
             ({"strict_tool_arguments": True}, 0.0, {"strict": True}),
             ({"temperature": None}, 0.7, {}),
@@ -370,7 +384,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             return events if ending is None else [*events[:-1], ending]
 
         conductor = ScriptedProvider(respond=respond, endpoint=OTHER)
-        workers = ScriptedProvider(respond=lambda payload: text_round(reply))
+        workers = ScriptedProvider(respond=lambda payload: text_round(json.dumps({"speak": reply, "display": None})))
 
         class Scripted(AgentSource):
             @classmethod
@@ -412,7 +426,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 if len(attempts) == 2:
                     initial, repair = attempts
                     self.assertEqual(repair["input"][:-1], initial["input"][:-1])
-                    self.assertIn(reason, round_data(repair)["decision_rejection"])
+                    self.assertEqual(round_data(repair)["placement_attempt"], 2)
+                    self.assertNotIn("decision_rejection", round_data(repair))
                     self.assertEqual(round_data(repair)["new_requests"], round_data(initial)["new_requests"])
         for worker_request in workers.payloads:
             self.assertIn(TEXTS.result_formats["speak_display"], worker_request["instructions"])
@@ -530,7 +545,11 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([work["state"] for work in round_data(payload)["works"]], ["answered"])
         self.assertEqual(payload["instructions"], TEXTS.conductor_prompt.format(max_running=3))
         self.assertEqual([tool["name"] for tool in payload["tools"]], list(TEXTS.control_tools))
-        actions = payload["tools"][0]["parameters"]["properties"]["actions"]["items"]["oneOf"]
+        parameters = payload["tools"][0]["parameters"]
+        actions = parameters["properties"]["actions"]["items"]["oneOf"]
+        self.assertEqual(parameters["$defs"]["sources"]["items"]["enum"], ["D1", "D2"])
+        stop_all = next(action for action in actions if "scope" in action["properties"])
+        self.assertEqual(stop_all["properties"]["delegations"]["items"]["enum"], ["D1", "D2"])
         self.assertTrue(any("targets" in action["required"] for action in actions))
         self.assertEqual(payload["tool_choice"], {"type": "function", "name": "submit_decision"})
         self.assertNotIn("parallel_tool_calls", payload)
@@ -541,30 +560,61 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         await decide(conductor_on(unset, reasoning_effort=None), given(a_request("D1", "Teas?")))
         self.assertEqual((len(model.payloads), "reasoning" in unset.payloads[0]), (1, False))
         self.assertIs(unset.payloads[0]["parallel_tool_calls"], False)
-        idle_actions = unset.payloads[0]["tools"][0]["parameters"]["properties"]["actions"]["items"]["oneOf"]
-        self.assertEqual(idle_actions, [action for action in actions if "targets" not in action["required"]])
+        idle_parameters = unset.payloads[0]["tools"][0]["parameters"]
+        idle_actions = idle_parameters["properties"]["actions"]["items"]["oneOf"]
+        self.assertEqual(
+            [action["properties"]["action"]["const"] for action in idle_actions], ["start", "stop", "caller_message"]
+        )
+        self.assertEqual(idle_parameters["$defs"]["sources"]["items"]["enum"], ["D1"])
         capped = ScriptedProvider(decisions(start("D1", "D2")))
         await decide(conductor_on(capped, max_output_tokens_per_request=128), given(*requests))
         self.assertEqual(capped.payloads[0]["max_output_tokens"], 2 * 128)
 
     async def test_the_round_reads_the_conversation_works_and_requests(self):
+        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerAnswer
+
         said = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Tea is $3."}]}
+        private = WorkerAnswer({**said, "content": "An answer written but not played."})
         call = {"type": "function_call", "call_id": "x", "name": "get_menu", "arguments": "{}"}
-        conversation = ({"type": "message", "role": "user", "content": "Hi."}, said, call)
+        conversation = ({"type": "message", "role": "user", "content": "Hi."}, said, call, private)
         model, works = ScriptedProvider(decisions(steer("W1", "D2"))), (a_work("W1", "running", "answered"),)
         line = {"source_message_id": "D2", "sequence": 2, "text": "Green."}
-        request = replace(a_request("D2", "Green."), caller_lines=(line,))
-        await decide(conductor_on(model), given(request, works=works, conversation=conversation, new_from=1))
+        request = a_request("D2", "Raw transcript with playback IDs.")
+        request = replace(request, input=({**request.input[0], "id": "D2"},), caller_lines=(line,))
+        context = {
+            "caller_turns": [(2, "Green.")],
+            "playback": [
+                {
+                    "sequence": 1,
+                    "recorded_sentence_prefix": "Which tea?",
+                    "complete_conveyance": True,
+                    "line_id": "internal-playback-id",
+                }
+            ],
+            "notes": [],
+        }
+        inputs = given(request, works=works, conversation=conversation, new_from=1)
+        conductor = conductor_on(model)
+        await decide(conductor, replace(inputs, caller_context={"D2": context}))
         data = round_data(model.payloads[0])
         self.assertEqual(data["conversation"], [{"role": "assistant", "text": "Tea is $3."}])
-        green = [{"delegation_id": "D2", "messages": [{"role": "user", "text": "Green."}], "source_lines": [line]}]
+        self.assertEqual(data["previous_backend_replies"], ["An answer written but not played."])
+        archived = json.loads(conductor.memory.items()[0]["content"][0]["text"])
+        self.assertEqual(archived["previous_backend_replies"], data["previous_backend_replies"])
+        green = [
+            {
+                "delegation_id": "D2",
+                "messages": [{"role": "assistant", "text": "Which tea?"}, {"role": "user", **line}],
+            }
+        ]
+        self.assertEqual([row["delegation_id"] for row in data["new_requests"]], ["D2"])
         self.assertEqual(data["new_requests"], green)
+        self.assertEqual(next(reversed(data)), "new_requests")
         [work] = data["works"]
-        self.assertEqual([work[key] for key in ("work_id", "state", "seconds")], ["W1", "running", 3.0])
-        teas = [{"delegation_id": "D1", "messages": [{"role": "user", "text": "Find teas."}]}]
-        self.assertEqual(work["requests"], teas)
-        task = {"task_id": "W1.2", "state": "answered", "brief": None, "steps": ["get_menu: done"], "acted": True}
-        self.assertEqual(work["tasks"][1], {**task, "progress": "Looking.", "seconds": 2.2, "stop": "none"})
+        self.assertEqual([work[key] for key in ("work_id", "state")], ["W1", "running"])
+        self.assertEqual(work["requests"], [{"delegation_id": "D1", "delivery": "landed", "text": "Find teas."}])
+        self.assertEqual(work["tasks"][1], {"task_id": "W1.2", "state": "answered", "progress": "Looking."})
+        self.assertNotIn("internal-playback-id", json.dumps(data))
 
     async def test_a_tasks_open_question_is_read_only_while_it_holds_one(self):
         model = ScriptedProvider(decisions(steer("W1", "D2", task_id="W1.2")))
@@ -626,14 +676,17 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         }
         for name, (round_, settings) in cases.items():
             with self.subTest(name):
-                model = ScriptedProvider(*([round_] if round_ else []))
+                rounds = [round_] if round_ else []
+                if name == "malformed calls":
+                    rounds.append(round_)
+                model = ScriptedProvider(*rounds)
                 content = text_none if round_ is None else "Also this."
                 request = Request("D2", ({"type": "message", "role": "user", "content": content},))
                 target = FakeDecisionTarget()
                 with self.assertRaises((RuntimeError, TimeoutError, TypeError, ValueError)):
                     await conductor_on(model, **settings).decide(given(request, works=(a_work("W1"),)), target.place)
                 self.assertEqual(target.decisions, [])
-                self.assertEqual(len(model.payloads), int(round_ is not None))
+                self.assertEqual(len(model.payloads), len(rounds))
 
         decision = json.dumps({"actions": [start("D2")]})
         calls = [
@@ -656,6 +709,38 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(client.requests), 1)
                 self.assertNotIn("parallel_tool_calls", client.requests[0])
 
+    async def test_a_refused_decision_is_repaired_through_the_chat_tool_exchange(self):
+        first = json.dumps({"actions": [start("D404")]})
+        second = json.dumps({"actions": [start("D1")]})
+        client = FakeChat(
+            [chunk(tool_calls=[tool_fragment(0, "refused", "submit_decision", first)]), chunk(finish="tool_calls")],
+            [chunk(tool_calls=[tool_fragment(0, "accepted", "submit_decision", second)]), chunk(finish="tool_calls")],
+        )
+        conductor = conductor_on(ChatCompletionsBackend(ENDPOINT, NO_RETRY, client))
+        self.addAsyncCleanup(conductor.close)
+        target = FakeDecisionTarget()
+        rejected = DecisionRejected("D404 is not a pending caller source")
+
+        async def place(decision):
+            if decision.actions[0].delegations == ("D404",):
+                raise rejected
+            return await target.place(decision)
+
+        await conductor.decide(given(a_request("D1", "Check teas.")), place)
+        self.assertEqual(target.decisions, [Start(("D1",), (TaskSpec("Caller request."),))])
+        initial, repair = client.requests
+        self.assertEqual(repair["messages"][:-2], initial["messages"])
+        call, result = repair["messages"][-2:]
+        [tool_call] = call["tool_calls"]
+        self.assertEqual(tool_call["function"]["name"], "submit_decision")
+        self.assertEqual(result, {"role": "tool", "tool_call_id": tool_call["id"], "content": rejected.tool_output()})
+        remembered, accepted_call, accepted_result = conductor.memory.items()
+        historical = json.loads(remembered["content"][0]["text"])
+        self.assertEqual([entry["delegation_id"] for entry in historical["historical_requests"]], ["D1"])
+        self.assertFalse({"new_requests", "pending_request_ids"} & historical.keys())
+        self.assertEqual(json.loads(accepted_call["arguments"]), json.loads(second))
+        self.assertEqual(accepted_call["call_id"], accepted_result["call_id"])
+
     async def test_memory_keeps_whole_rounds_within_its_budget(self):
         # With a budget of 1, every round is over it alone, so only the newest stays.
         for budget, kept in ((1, 3), (8000, 6)):
@@ -677,7 +762,9 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.payloads[1]["input"]), 1)
 
         malformed = a_round(call_events("submit_decision", {"actions": "[]"}, call_id="malformed"))
-        model = ScriptedProvider(decisions(start("D1")), malformed, decisions(start("D2")), decisions(start("D2")))
+        model = ScriptedProvider(
+            decisions(start("D1")), malformed, malformed, *(decisions(start("D2")) for _ in range(3))
+        )
         conductor = conductor_on(model)
         await decide(conductor, given(a_request("D1", "Teas?")))
         request = given(a_request("D2", "Green only."))
@@ -695,9 +782,24 @@ class AgentTests(IMCase):
     def agent(self, conductor, workers, **kwargs):
         return source(conductor, workers, **kwargs).new()
 
+    async def test_result_repair_uses_the_workers_provider_without_tools(self):
+        speech, display = "Tea is available.", "Pickup counter."
+        conductor = ScriptedProvider(decisions(start("D1")))
+        workers = ScriptedProvider(
+            text_round(f"{speech}\n{display}"), text_round(json.dumps({"speak": speech, "display": display}))
+        )
+        im = self.session(self.agent(conductor, workers), result_format=SpeakDisplay())
+        events = await self.request(im, "Check tea.", "D1")
+        self.assertEqual(answers(events), [speech])
+        self.assertEqual(len(conductor.payloads), 1)
+        first, repair = workers.payloads
+        self.assertEqual(repair["model"], first["model"])
+        self.assertEqual((repair["tools"], repair["tool_choice"]), ([], "none"))
+
     async def test_only_capacity_one_interprets_an_update_during_an_app_wait(self):
         updated = "Look for decaf too."
         settings = {"tools": [MENU]}
+        lifecycle_tools = {"cancel_work", "set_work_state"}
         for capacity in (1, 3):
             with self.subTest(capacity=capacity):
                 conductor = ScriptedProvider(decisions(start("D1")), decisions(steer("W1", "D2")))
@@ -705,10 +807,22 @@ class AgentTests(IMCase):
                 release_control = asyncio.Event()
                 if capacity == 1:
                     rounds.append(gated(release_control, text_round("Still waiting for the menu.")))
+                else:
+                    rounds.append(
+                        a_round(
+                            call_events("set_work_state", {"state": "paused"}, call_id="blocked_pause"),
+                            call_events("cancel_work", {}, call_id="blocked_cancel", index=1),
+                        )
+                    )
                 workers = ScriptedProvider(*rounds, text_round("The menu has decaf."))
                 adapter = self.agent(conductor, workers, settings=SETTINGS.model_copy(update={"max_running": capacity}))
                 im = self.session(adapter)
                 first = await read(im.admit(ask("Find a coffee."), delegation_id="D1", settings=settings).stream)
+                ordinary = {"get_menu", "caller_message", "resolve_questions"}
+                self.assertEqual(
+                    {tool["name"] for tool in workers.payloads[0]["tools"]},
+                    ordinary | lifecycle_tools if capacity == 1 else ordinary,
+                )
                 with mock.patch.object(adapter, "start_control", wraps=adapter.start_control) as start_control:
                     im.admit(ask(updated), delegation_id="D2")
                     await self.until(lambda im=im: not im.waits_for_decision, "placed caller update")
@@ -747,6 +861,12 @@ class AgentTests(IMCase):
                 )
                 self.assertIn(updated, texts_of(workers.payloads[resumed_index]))
                 self.assertIn(outputs[0], workers.payloads[resumed_index]["input"])
+                if capacity == 3:
+                    await self.until(lambda im=im: im.ledger.tasks["W1.1"].state == "answered", "the worker's answer")
+                    self.assertEqual(
+                        [(row["call_id"], row["reason"]) for row in self.traced("tools.refused")],
+                        [("blocked_pause", "unlisted"), ("blocked_cancel", "unlisted")],
+                    )
 
     async def test_usage_correlation_is_stable_across_attachments_and_does_not_log_kept_authority(self):
         lines = self.enterContext(logged("DEBUG"))

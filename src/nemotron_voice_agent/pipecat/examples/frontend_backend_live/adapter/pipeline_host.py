@@ -22,6 +22,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.bridge 
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.serializer import LiveFrameSerializer
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import FrontendEdges
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.output import playback_output
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_bool, parse_env_int
 from nemotron_voice_agent.pipecat.shared.audio_recorder import AudioDump, create_audio_recorder
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import build_pipeline_params
@@ -68,7 +69,7 @@ class WebRtcEdges:
                 audio_out_10ms_chunks=parse_env_int(AUDIO_OUT_CHUNKS_SETTING, WEBRTC_AUDIO_OUT_CHUNKS),
             ),
         )
-        return [webrtc.input()], [webrtc.output()]
+        return [webrtc.input()], [playback_output(webrtc)]
 
 
 class WebSocketEdges:
@@ -96,7 +97,7 @@ class WebSocketEdges:
                 serializer=serializer,
             ),
         )
-        return [websocket.input()], [websocket.output(), LiveWebSocketSilence(session, serializer)]
+        return [websocket.input()], [playback_output(websocket), LiveWebSocketSilence(session, serializer)]
 
 
 MEDIA_EDGES: dict[str, type[MediaEdges]] = {"webrtc": WebRtcEdges, "websocket": WebSocketEdges}

@@ -240,8 +240,10 @@ class FromConfigTests(unittest.TestCase):
             with self.subTest(instructions=blank):
                 adapter, _, _, _ = self.build(session(instructions=blank))
                 self.assertEqual(adapter.instructions, adapter.prompts.text("Talker", "generic"))
+                self.assertEqual(adapter.preset_routing, adapter.prompts.text("Routing", "generic"))
         adapter, _, _, _ = self.build(session(instructions="  Be brief.\n"))
         self.assertEqual(adapter.instructions, "  Be brief.\n")
+        self.assertEqual(adapter.preset_routing, "")
 
     def test_the_shipped_default_is_the_generic_talker_as_written(self):
         catalog = ExampleCatalog({"llm": [{"model_id": "org/front", "base_url": "http://front/v1"}]})
@@ -258,7 +260,7 @@ class FromConfigTests(unittest.TestCase):
         frontend = {"talker_style": "json", "slot": "llm", "model": "model-of-llm", "base_url": LOCAL["base_url"]}
         assert info["frontend"] == {**frontend, "prompt": "generic"}
         speech = {"vad_start_seconds": 0.12, "vad_stop_seconds": 0.2, "turn_silence_seconds": 1.2}
-        self.assertEqual(info["speech"], {"tts_mode": "per_sentence", **speech, "interrupt_min_words": 2})
+        self.assertEqual(info["speech"], {"tts_mode": "per_sentence", **speech, "interrupt_min_words": 1})
         self.assertEqual(set(info), {"frontend", "speech"})
         self.assertNotIn("nvapi-secret", json.dumps(info))
         stitched = CascadeAdapter.describe(TALKER_SETTINGS, FakeCatalog(synthesis_mode="stitched"))
@@ -402,10 +404,15 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
 
     def parts(self, adapter, runtime):
         texts = adapter.prompts.cascade
-        sources = [f"agent_prompts.Cascade.{name}" for name in ("frame_before", "frame_after", "routing", "json_rules")]
+        sources = [
+            f"agent_prompts.Cascade.{name}" for name in ("frame_before", "frame_after", "routing", "routing_json_rules")
+        ]
         named = [{"source": source, "text": getattr(texts, source.split(".")[-1])} for source in sources]
         instructions = {"source": "session.instructions", "text": "Be brief."}
-        return [named[0], instructions, *named[1:], {"source": "runtime data, after the conversation", "text": runtime}]
+        parts = [named[0], instructions, *named[1:]]
+        cue = f"Routing policy for the following caller turn:\n{texts.decision_cue}"
+        runtime = f"{runtime}\n\n{cue}" if runtime else cue
+        return [*parts, {"source": "runtime data", "text": runtime}]
 
     async def test_history_in_responses_mode_shows_the_backend_busy(self):
         adapter = self.adapter(reports_events=True)
@@ -418,7 +425,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         work = voice.worknote.line()
         self.assertTrue(work)
         texts = adapter.prompts.cascade
-        runtime = f"{texts.runtime_label}\n{work}\n\n{texts.decision_cue}"
+        runtime = f"{texts.runtime_label}\n{work}"
         self.assertEqual(history["frontend"]["prompt"], self.parts(adapter, runtime))
         self.assertTrue(history["backend"]["busy"])
         [pending] = history["backend"]["pending"]
@@ -430,9 +437,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         history = await adapter.history()
         self.assertIsNone(history["backend"])
         self.assertEqual(history["frontend"]["messages"], [])
-        texts = adapter.prompts.cascade
-        runtime = f"{texts.runtime_label}\n{texts.decision_cue}"
-        self.assertEqual(history["frontend"]["prompt"], self.parts(adapter, runtime))
+        self.assertEqual(history["frontend"]["prompt"], self.parts(adapter, ""))
 
     async def test_blank_instructions_show_as_the_talker_entry(self):
         adapter = self.adapter(reports_events=True)

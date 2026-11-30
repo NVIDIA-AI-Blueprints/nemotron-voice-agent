@@ -9,7 +9,7 @@ import asyncio
 import json
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +17,7 @@ from loguru import logger
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
     BoundaryInput,
+    ContextBudgetExceeded,
     Steering,
     StopOutcome,
     TaskContext,
@@ -36,14 +37,12 @@ from .protocol import (
     CancelDispatch,
     HarnessSession,
     HeldCall,
-    Mailbox,
     MessageChunk,
     NativeCompletion,
     PlanUpdate,
     PromptDispatched,
     PromptEnded,
     RefusedReply,
-    Runtime,
     SessionEvent,
     ThoughtChunk,
     ToolCard,
@@ -53,14 +52,14 @@ from .protocol import (
     refused_reply,
 )
 from .render import output_text
-from .runtime import cancel_in_background, give_back
-from .sessions import KeptSession, keys, unread
+from .runtime import cancel_in_background
+from .sessions import WorkerSession, keys, unread
 
 if TYPE_CHECKING:
     from .adapter import HarnessAdapter
     from .control import BorrowedControl
+    from .sessions import KeptSession
 
-OPEN_ATTEMPTS = 2
 LOGGED_TEXT_CHARS = 300
 
 
@@ -174,20 +173,11 @@ class WorkerRun:
         self.host = host
         self.foreground = Foreground(task, task.tool_sources(host.tools))
         self.execution_ref = task.execution_ref
-        self.role = host.workers
         self.settings, self.agent = host.settings, host.settings.agent
         self.round = 0
         self.usage_report = usage.WorkerUsage(host)
         self.stopped = False
-        self.runtime: Runtime | None = None
-        self.session: HarnessSession | None = None
-        self.door: WorkerDoor | None = None
-        self.mailbox: Mailbox = asyncio.Queue()
-        self._first_prompt_blocks: tuple[str, ...] | None = None
-        self.instructions = ""
-        self.served: list[str] = []
-        self.usage: Mapping[str, Any] | None = None
-        self.tool_rows = False
+        self.native = WorkerSession(host, self.execution_ref)
         self._stopping: asyncio.Future | None = None
         self._released = asyncio.Event()
         self._reading_finished = asyncio.Event()
@@ -210,14 +200,28 @@ class WorkerRun:
         )
 
     @property
+    def session(self) -> HarnessSession | None:
+        """The current native conversation available to a borrowed foreground."""
+        return self.native.session
+
+    @property
+    def door(self) -> WorkerDoor | None:
+        """The MCP endpoint of the current native session."""
+        return self.native.door
+
+    @property
     def needs_initial_prompt(self) -> bool:
         """Whether the current native session has yet to receive its first prompt."""
-        return self._first_prompt_blocks is not None
+        return self.native.first_prompt_blocks is not None
 
     @property
     def task(self) -> TaskContext:
         """The immutable context of the currently active foreground."""
         return self.foreground.task
+
+    def can_borrow(self, original: TaskContext) -> bool:
+        """Check that the control request names the unborrowed business foreground."""
+        return self.task is original and self._borrowed is None
 
     def borrow(self, lease: BorrowedControl, task: TaskContext) -> Foreground:
         """Move the original foreground aside intact for one Core-only control invocation."""
@@ -286,8 +290,13 @@ class WorkerRun:
         self._notify_quiescent()
         return lambda: self._quiet_callbacks.pop(token, None)
 
+    @property
+    def reader_idle(self) -> bool:
+        """Whether the foreground has stopped consuming native events."""
+        return self._reading_finished.is_set()
+
     def _notify_quiescent(self) -> None:
-        if not (self.retirement.qualified and self._reading_finished.is_set()):
+        if not (self.retirement.qualified and self.reader_idle):
             return
         for token in tuple(self._quiet_callbacks):
 
@@ -303,7 +312,15 @@ class WorkerRun:
         if not (self.foreground.done or self.stopped or self.foreground.suspended):
             if self.door is not None:
                 self.door.admission_changed()
-            self.mailbox.put_nowait(Wake())
+            self.wake_reader()
+
+    def check_steering_input(self, items: Sequence[dict]) -> None:
+        """Keep the current request and its tool evidence in the native reprompt budget."""
+        self.task.check_history_fit(items)
+
+    def wake_reader(self) -> None:
+        """Wake the active foreground reader on its current session."""
+        self.native.wake()
 
     async def resume(self) -> None:
         """Queue waiting steering, then answer the held app call without claiming native input ingestion."""
@@ -335,7 +352,7 @@ class WorkerRun:
         """Suspend business inference while retaining its task context and genuine effects."""
         if self._borrowed is not None:
             return await self._borrowed.business_suspension()
-        return await self._suspend_foreground()
+        return await self.suspend_foreground()
 
     async def prepare_restricted_control(self) -> None:
         """Settle the old native invocation before interpreting input in a separate restricted model call."""
@@ -349,12 +366,18 @@ class WorkerRun:
         for batch in reversed(waiting):
             self.task.settle(batch, "not_applied")
 
-    async def _suspend_foreground(self, *, reading: bool = False) -> StopOutcome:
+    def defer_follow_up(self) -> None:
+        """Return input the settled invocation could not send, keeping business effects with their owner."""
+        self.return_next_prompts()
+        self.task.defer_unapplied_input()
+        self.foreground.done = True
+
+    async def suspend_foreground(self, *, reading: bool = False) -> StopOutcome:
         """Confirm only this foreground; an already-dispatched Core business operation may still be pending."""
         self.foreground.suspended = True
         if self.door is not None and self.foreground.suspend_pause is None:
             self.foreground.suspend_pause = self.door.pause_admissions(self.task.texts.not_run_output)
-        self.mailbox.put_nowait(Wake())
+        self.wake_reader()
         outcome: StopOutcome = "unconfirmed"
         try:
             async with asyncio.timeout(self.settings.stop_timeout_seconds):
@@ -440,7 +463,7 @@ class WorkerRun:
             and session.alive
             and session.capabilities.continuation
             and self._history_mode == self.task.history_mode
-            and self.instructions == self._instructions()
+            and self.native.instructions == self._instructions()
             and door is not None
             and door.resume_admissions(pause, self.task, self.foreground.sources)
         )
@@ -459,7 +482,7 @@ class WorkerRun:
         self.return_next_prompts()
         batches: list[Steering] = []
         try:
-            self._collect(batches)
+            self.collect_steering(batches)
             door, session, turn = self.door, self.session, self.foreground.turn
             pending = [held for held in self.foreground.forwarded if not held.answer.done()]
             if any(held.call_id not in self.foreground.suspend_outputs for held in pending):
@@ -483,7 +506,7 @@ class WorkerRun:
             self.foreground.suspended = self.foreground.done = self.foreground.answered = False
             self.foreground.suspend_pause = None
             if reusable:
-                if self._first_prompt_blocks is None:
+                if self.native.first_prompt_blocks is None:
                     self.foreground.shown += keys([item for item in unseen if item is not mode])
                     text = self.host.renderer.transcript(unseen)
                 else:
@@ -491,7 +514,7 @@ class WorkerRun:
                     text = self.host.renderer.worker_input(history)
                 scheduled = tuple(batches)
                 batches.clear()
-                self._prompt(text, scheduled)
+                self.schedule_prompt(text, scheduled)
             elif session is None:
                 for steering in reversed(batches):
                     self.task.settle(steering, "not_applied")
@@ -516,7 +539,7 @@ class WorkerRun:
             self.door.stop_admissions(self.task.texts.stopped_output)
         self._close_door(self.task.texts.stopped_output)
         self._observe_dropped_turn("stop_requested")
-        self.mailbox.put_nowait(Wake())
+        self.wake_reader()
         outcome: StopOutcome = "unconfirmed"
         session = self.session
         try:
@@ -546,23 +569,27 @@ class WorkerRun:
         closed, or by a task whose Work outlived the call: no later task's history holds that Work's steps.
         """
         self._released.set()
-        self.mailbox.put_nowait(Wake())
+        self.wake_reader()
         self._observe_dropped_turn("stop_requested" if self.stopped else "incomplete")
-        kept = self._kept()
-        if kept is not None:
-            self.runtime = self.session = self.door = None
-            kept.runtime.leave()
+        foreground = self.foreground
+        if (
+            self._borrowed is None
+            and foreground.answered
+            and not self.stopped
+            and self.task.can_dispatch()
+            and (foreground.turn is None or foreground.turn.cancel_dispatch == "not_dispatched")
+            and not (
+                foreground.next_prompts
+                or foreground.prompt_inputs
+                or foreground.forwarded
+                or foreground.app_queue
+                or foreground.running
+                or foreground.cards_open
+            )
+            and (kept := self.native.detach_for_pool(self.task, foreground.shown)) is not None
+        ):
             self.retirement.finish()
-            if self.task.after_call:
-                self._retire_kept(kept, "a marked task")
-                return
-            evicted = self.host.keep(kept)
-            if evicted is kept:
-                self._retire_kept(kept, "the pool closed")
-                return
-            self.task.trace("harness.session_kept", server=kept.door.name, session=kept.session.id)
-            if evicted is not None:
-                self._retire_kept(evicted, "evicted")
+            self.native.keep(self.task, kept)
             return
         self._close_door(self.task.texts.stopped_output)
         if self.door is not None:
@@ -570,32 +597,28 @@ class WorkerRun:
         self.return_next_prompts()
         session = self.session
         if session is not None:
-            session.retire()
+            self.native.retire()
             for prompt, batches in self.foreground.prompt_inputs.items():
                 state = session.prompt_state(prompt)
                 delivery = "unknown" if state.dispatched else "not_applied"
                 for steering in reversed(batches):
                     self.task.settle(steering, delivery)
             self.foreground.prompt_inputs.clear()
-        runtime, self.runtime = self.runtime, None
-        if runtime is not None:
-            pending = list(self.door.pending_calls) if self.door is not None else []
-            if self.foreground.turn is not None and self.foreground.turn.cancelling is not None:
-                pending.append(self.foreground.turn.cancelling)
-            self.retirement.finish(
-                give_back(runtime, session, pending_calls=pending),
-                runtime=runtime,
-                finalize=self._drain_retirement_events,
-            )
-        else:
-            self.retirement.finish()
+        turn = self.foreground.turn
+        cancellation = turn.cancelling if turn is not None else None
+        self.native.release(
+            self.retirement,
+            output=self.task.texts.stopped_output,
+            cancellation=cancellation,
+            finalize=self._drain_retirement_events,
+        )
 
     def _close_door(self, text: str) -> None:
         if self.door is not None:
             try:
                 self._answer_forwarded()
             finally:
-                self.host.bridge.close(self.door, text)
+                self.native.close_door(text)
 
     def _answer_forwarded(self) -> None:
         """Preserve returned app facts while releasing old held calls without applying caller steering."""
@@ -631,62 +654,11 @@ class WorkerRun:
                 held.reply(self.task.texts.not_run_output)
         return token
 
-    def _kept(self) -> KeptSession | None:
-        """Return the session for a later task: only once its task answered and nothing of the task is left in it."""
-        session, door, runtime = self.session, self.door, self.runtime
-        if (
-            self._borrowed is not None
-            or session is None
-            or door is None
-            or runtime is None
-            or not self.foreground.answered
-            or self.stopped
-            or not self.task.can_dispatch()
-        ):
-            return None
-        if self.foreground.turn is not None and self.foreground.turn.cancel_dispatch != "not_dispatched":
-            return None
-        left = (
-            session.outstanding,
-            self.foreground.next_prompts,
-            self.foreground.prompt_inputs,
-            self.foreground.forwarded,
-            self.foreground.app_queue,
-        )
-        lost = not (runtime.client.alive and session.alive and session.quiescent and door.admission_open)
-        if (
-            any(left)
-            or self.foreground.running
-            or self.foreground.cards_open
-            or door.held
-            or door.admitting
-            or door.app_admissions
-            or door.pending_calls
-            or lost
-        ):
-            return None
-        served = [*self.served, self.task.work_id, self.task.task_id]
-        return KeptSession(
-            runtime,
-            session,
-            door,
-            self.mailbox,
-            self.instructions,
-            list(self.foreground.shown),
-            self.usage,
-            self.tool_rows,
-            served,
-            self.task.task_id,
-            time.monotonic(),
-            history_mode=self.task.history_mode,
-        )
-
     async def _open(self) -> None:
         """Take the first idle session of its thread that fits (:meth:`_adopt`), else open a fresh one, and prompt it.
 
-        The history is read before the walk, so one over the budget fails the task and leaves every idle session as it
-        was. The walk never awaits, so two tasks never take the same session, and its checks (:meth:`_misfit`) retire
-        only a lost session.
+        Validate the history budget before inspecting the idle pool. Reusing a session is synchronous so another
+        task cannot take it between the compatibility check and the prompt.
         """
         await self._wait_for_predecessors()
         if self._released.is_set():
@@ -695,15 +667,13 @@ class WorkerRun:
         history = self.task.history()
         instructions = self._instructions()
         why = []
-        for kept in () if self.runtime is not None else self.host.candidates(self.task):
-            misfit = self._misfit(kept, instructions, history)
+        for kept in () if self.native.runtime is not None else self.host.candidates(self.task):
+            misfit = self.native.misfit(kept, self.task, self.foreground.sources, instructions, history)
             if misfit is None:
-                misfit = self._adopt(kept, instructions)
+                misfit = self._adopt(kept)
                 if misfit is None:
                     return
             why.append(misfit)
-        if self.runtime is None:
-            self.runtime = await self.host.shared(self.role)
         await self._open_session(instructions, why or ["no idle session of its thread"])
 
     async def _wait_for_predecessors(self) -> None:
@@ -726,27 +696,7 @@ class WorkerRun:
         """Compose the worker's stable native policy separately from untrusted tool results and task input."""
         return self.task.request().get("instructions") or ""
 
-    def _misfit(self, kept: KeptSession, instructions: str, history: list[dict]) -> str | None:
-        """Return why the idle session ``kept`` cannot serve the task; else ``None``.
-
-        A session whose process or session is lost is retired on the way; any other stays idle as it was.
-        """
-        if not (kept.runtime.client.alive and kept.session.alive):
-            why = "session lost" if kept.runtime.client.alive else "process lost"
-            self.host.take_kept(kept)
-            self._retire_kept(kept, why)
-            return why
-        if not kept.session.quiescent:
-            return "native invocation remains unconfirmed"
-        if kept.instructions != instructions:
-            return "other instructions"
-        if kept.history_mode != self.task.history_mode:
-            return "other history mode"
-        if not kept.door.serves(self.task, self.foreground.sources):
-            return "another toolset"
-        return unread(kept.shown, history).why
-
-    def _adopt(self, kept: KeptSession, instructions: str) -> str | None:
+    def _adopt(self, kept: KeptSession) -> str | None:
         """Take over ``kept``, which fits: a turn place, waiting steering, its door, then the items it has not read.
 
         Return ``None`` once it is prompted. A full process, or a history that the steering left it unfit for, returns
@@ -755,21 +705,14 @@ class WorkerRun:
         if not self.host.take_place(kept.runtime):
             return "process full"
         batches: list[Steering] = []
-        adopted = False
         try:
-            self._collect(batches)
+            self.collect_steering(batches)
             history = self.task.history(extra=[item for batch in batches for item in batch.items])
             missed = unread(kept.shown, history)
             if missed.items is None or not kept.door.rebind(self.task, self.foreground.sources):
                 return missed.why or "another toolset"
-            self.host.take_kept(kept)
-            self.runtime, self.session, self.door, self.mailbox = kept.runtime, kept.session, kept.door, kept.mailbox
-            adopted = True
-            while not self.mailbox.empty():
-                self.mailbox.get_nowait()
-            self.instructions, self.served = instructions, list(kept.served)
+            self.native.adopt(kept)
             self.foreground.shown = [*kept.shown, *keys(missed.items)]
-            self.usage, self.tool_rows = kept.usage, kept.tool_rows
             self.task.trace(
                 "harness.session_reused",
                 server=kept.door.name,
@@ -784,26 +727,14 @@ class WorkerRun:
             text = self.host.renderer.transcript(missed.items)
             scheduled = tuple(batches)
             batches.clear()
-            self._prompt(text, scheduled)
+            self.schedule_prompt(text, scheduled)
             self.foreground.turn.reused = True
             return None
         finally:
             for batch in reversed(batches):
                 self.task.settle(batch, "not_applied")
-            if not adopted:
+            if self.session is not kept.session:
                 kept.runtime.leave()
-
-    def _retire_kept(self, kept: KeptSession, why: str) -> None:
-        """Retire ``kept``, an idle session out of the pool that holds no place, and say why."""
-        closed = kept.retire(self.host.bridge)
-        self.task.trace(
-            "harness.session_retired",
-            server=kept.door.name,
-            session=kept.session.id,
-            last_task=kept.last_task,
-            why=why,
-            closed=closed,
-        )
 
     async def _open_session(self, instructions: str, why: list[str], batches: tuple[Steering, ...] = ()) -> None:
         """Keep taken input owned until scheduling, returning every certainly-unsent batch on an early exit."""
@@ -821,76 +752,43 @@ class WorkerRun:
 
         ``why`` says why the task opens a fresh session: one reason per idle session it tried, or why it left its own.
         """
-        runtime, started = self.runtime, time.monotonic()
-        for attempt in range(1, OPEN_ATTEMPTS + 1):
-            name = runtime.server_name(self.role.prefix)
-            mailbox: Mailbox = asyncio.Queue()
-            door = self.host.own_door(
-                WorkerDoor(
-                    name,
-                    self.task,
-                    self.foreground.sources,
-                    mailbox,
-                    tool_timeout_seconds=self.settings.tool_timeout_seconds,
-                    invocation_active=lambda: False,
-                ),
-            )
-            server, session = self.host.bridge.open(door), None
-            try:
-                folder = runtime.session_folder(f"{self.execution_ref}-{name}")
-                blocks = self.agent.prepare(folder, instructions)
-                session = await runtime.client.new_session(folder, server, mailbox, role="worker")
-                listed = await self._listed(door)
-            except BaseException:
-                if session is not None:
-                    session.retire()
-                self.host.bridge.close(door, self.task.texts.stopped_output)
-                raise
-            if listed:
-                break
-            session.retire()
-            self.host.bridge.close(door, self.task.texts.stopped_output)
-            logger.warning(f"harness.session_not_ready task={self.task.task_id} server={name} attempt={attempt}")
-        else:
-            raise RuntimeError("The agent did not list the session's tools: its MCP connection to the bridge failed")
-        self.mailbox, self.door, self.session = mailbox, door, session
+        seconds = await self.native.open(self.task, self.foreground.sources, instructions)
+        if seconds is None:
+            await self.release()
+            return
         self.foreground.turn = None
         self.foreground.shown = []
-        self._first_prompt_blocks = blocks
-        self.usage = dict.fromkeys(usage.COUNTERS, 0)
-        self.instructions, self.served = instructions, []
-        seconds = round(time.monotonic() - started, 3)
-        self.task.trace("harness.session_opened", server=name, session=session.id, seconds=seconds, why=why)
+        self.task.trace(
+            "harness.session_opened", server=self.door.name, session=self.session.id, seconds=seconds, why=why
+        )
         if self.stopped or self._released.is_set():
             await self.release()
             return
         if not prompt or self.foreground.suspended:
             return
-        self._collect(batches)
+        self.collect_steering(batches)
         history = self.task.history(extra=[item for batch in batches for item in batch.items])
         self.foreground.shown = keys(history)
         text = self.host.renderer.worker_input(history)
         scheduled = tuple(batches)
-        batches.clear()  # _prompt owns both successful scheduling and rejection before dispatch.
-        self._prompt(text, scheduled)
+        batches.clear()  # Scheduling owns both successful dispatch and refusal before dispatch.
+        self.schedule_prompt(text, scheduled)
 
-    async def _open_for_control(self) -> None:
+    async def open_for_control(self) -> None:
         """Open only a never-opened logical worker, without starting a business prompt or another control runtime."""
         await self._wait_for_predecessors()
         if self.stopped or self._released.is_set():
             raise RuntimeError("The native logical worker is no longer available")
         if self.session is not None:
             return
-        if self.runtime is None:
-            self.runtime = await self.host.shared(self.role)
         await self._prepare_session(self._instructions(), ["first logical worker control"], [], prompt=False)
-        if self.session is None or self.door is None:
+        if (self.session is None or self.door is None) and not (self.stopped or self.released):
             raise RuntimeError("The first native worker session did not open")
 
-    def _prompt(self, text: str, batches: tuple[Steering, ...] = ()) -> None:
+    def schedule_prompt(self, text: str, batches: tuple[Steering, ...] = ()) -> int:
         """Bind immutable input and any unsent startup instructions to one scheduled native invocation."""
-        if self._first_prompt_blocks:
-            text = "\n\n".join((*self._first_prompt_blocks, text))
+        if self.native.first_prompt_blocks:
+            text = "\n\n".join((*self.native.first_prompt_blocks, text))
         try:
             prompt = self.session.prompt(text, may_dispatch=self._can_dispatch)
         except BaseException:
@@ -899,6 +797,7 @@ class WorkerRun:
             raise
         self.foreground.prompt_inputs[prompt] = batches
         self._start_turn(prompt)
+        return prompt
 
     def _can_dispatch(self) -> bool:
         return bool(
@@ -909,14 +808,6 @@ class WorkerRun:
             and self.door.task is self.task
         )
 
-    async def _listed(self, door: WorkerDoor) -> bool:
-        try:
-            async with asyncio.timeout(self.settings.ready_timeout_seconds):
-                await door.listed.wait()
-            return True
-        except TimeoutError:
-            return False
-
     def _start_turn(self, prompt: int) -> None:
         self.foreground.open_prompts.add(prompt)
         session = self.session
@@ -924,7 +815,7 @@ class WorkerRun:
             session_id = session.id
         except Exception:
             session_id = None
-        self.foreground.turn = _Turn(prompt, self.usage, session_id=session_id, started_round=self.round)
+        self.foreground.turn = _Turn(prompt, self.native.usage, session_id=session_id, started_round=self.round)
         self.door.invocation = self.foreground.turn
         self.door.invocation_active = lambda: session.prompt_state(prompt).phase == "dispatched"
         self.door.admission_changed()
@@ -970,7 +861,7 @@ class WorkerRun:
         """
         turn = self.foreground.turn
         if turn is None or self.task.after_call:
-            return await self.mailbox.get()
+            return await self.native.next_event()
         started = time.monotonic()
         door = self.door
         paused_before = door.placement_elapsed() if door is not None else 0.0
@@ -981,10 +872,10 @@ class WorkerRun:
                 else max(self.settings.turn_timeout_seconds - turn.used, 0.001)
             )
             async with asyncio.timeout(limit):
-                return await self.mailbox.get()
+                return await self.native.next_event()
         except TimeoutError:
             if self.task.after_call:
-                return await self.mailbox.get()
+                return await self.native.next_event()
             return _TimedOut()
         finally:
             paused = (door.placement_elapsed() - paused_before) if door is not None else 0.0
@@ -1119,48 +1010,39 @@ class WorkerRun:
         if self.stopped or self.foreground.suspended or self._released.is_set():
             return
         turn_usage = self.turn_usage(turn)
-        candidate = self._candidate()
         failure = self._turn_failure(turn)
-        reason = failure or self._unparsed(candidate)
-        if reason is None:
-            self.between_rounds()
-            if self.foreground.next_prompts:
+        if failure is not None:
+            if turn.reused and not turn.seen and turn.ended is not None and turn.ended.dispatch == "not_dispatched":
                 async for event in self.close_round(None, turn_usage):
                     yield event
-                await self.prompt_next_now()
+                await self._renew()
                 return
-            self.task.trace("harness.answered", round=self.round, seconds=round(time.monotonic() - turn.started, 3))
-            async for event in self.close_round(candidate, turn_usage):
-                yield event
-            self.foreground.done = self.foreground.answered = True
-            return
-        if (
-            failure is not None
-            and turn.reused
-            and not turn.seen
-            and turn.ended is not None
-            and turn.ended.dispatch == "not_dispatched"
-        ):
-            async for event in self.close_round(None, turn_usage):
-                yield event
-            await self._renew()
-            return
-        if failure is not None:
             async for event in self.fail_round(failure, self._last_text(), turn_usage):
                 yield event
-        if not self.foreground.calls:
-            # Safe: the open round holds no call whose output could join before it.
+            return
+
+        candidate = self._candidate()
+        reason = self._unparsed(candidate)
+        if reason is None or not self.foreground.calls:
             self.between_rounds()
         else:
             self.steering_ready()
-        waiting = self.foreground.next_prompts
-        if waiting:
+        if self.foreground.next_prompts:
             async for event in self.close_round(None, turn_usage):
                 yield event
-            await self.prompt_next_now()
+            try:
+                await self.prompt_next_now()
+            except ContextBudgetExceeded:
+                self.defer_follow_up()
             return
-        async for event in self.fail_round(reason, self._last_text(), turn_usage):
+        if reason is not None:
+            async for event in self.fail_round(reason, self._last_text(), turn_usage):
+                yield event
+            return
+        self.task.trace("harness.answered", round=self.round, seconds=round(time.monotonic() - turn.started, 3))
+        async for event in self.close_round(candidate, turn_usage):
             yield event
+        self.foreground.done = self.foreground.answered = True
 
     def _turn_failure(self, turn: _Turn) -> str | None:
         completion = self.agent.completion(turn.ended or PromptEnded(turn.main, turn.stop, turn.usage, turn.error))
@@ -1188,13 +1070,12 @@ class WorkerRun:
     def _observe_dropped_turn(self, ending: str) -> None:
         self.usage_report.dropped(self.task, self.foreground.turn, self.round, ending)
 
-    def _collect(self, batches: list[Steering]) -> list[Steering]:
+    def collect_steering(self, batches: list[Steering]) -> None:
         """Let the owed outputs join at a safe point, then add every waiting batch to ``batches`` after them."""
         steering = self._boundary().steering
         while steering is not None:
             batches.append(steering)
             steering = self._boundary().steering
-        return batches
 
     def _boundary(self) -> BoundaryInput:
         """Take input at a safe point and retain unread tool results for a suspended invocation."""
@@ -1220,15 +1101,15 @@ class WorkerRun:
             return
         batches, self.foreground.next_prompts = self.foreground.next_prompts, []
         try:
-            self._collect(batches)
+            self.collect_steering(batches)
             extra = [item for batch in batches for item in batch.items]
-            self.task.history(extra=extra)
+            self.check_steering_input(extra)
             items = [*extra, *self.task.backend_state(extra)]
             text = self.host.renderer.transcript(items)
             self.task.trace("harness.steer_prompted", round=self.round, batches=len(batches))
             scheduled = tuple(batches)
             batches.clear()
-            self._prompt(text, scheduled)
+            self.schedule_prompt(text, scheduled)
         finally:
             for batch in reversed(batches):
                 self.task.settle(batch, "not_applied")
@@ -1238,11 +1119,8 @@ class WorkerRun:
 
         Nothing of the task reached it, so the fresh session takes the whole history with the batches left waiting.
         """
-        session = self.session
-        self.session = None
-        closed = session.retire()
         why = "a failed first prompt"
-        self.task.trace("harness.session_retired", server=self.door.name, session=session.id, why=why, closed=closed)
+        self.native.discard_failed_session(self.task, why)
         await self.reopen(why)
 
     async def reopen(self, why: str, *, instructions: str | None = None) -> None:
@@ -1252,8 +1130,7 @@ class WorkerRun:
         """
         batches, self.foreground.next_prompts = self.foreground.next_prompts, []
         self._close_door(self.task.texts.not_run_output)
-        if self.session is not None:
-            self.session.retire()
+        self.native.retire()
         (
             self.foreground.next_prompts,
             self.foreground.prompt_inputs,
@@ -1263,7 +1140,6 @@ class WorkerRun:
         self.foreground.open_prompts = set()
         self.foreground.running, self.foreground.cards_open, self.foreground.runtime_calls = set(), set(), {}
         self.foreground.pending = self.foreground.boundary = None
-        self.tool_rows = False
         await self._open_session(self._instructions() if instructions is None else instructions, [why], tuple(batches))
 
     def _seen(self) -> None:
@@ -1287,10 +1163,7 @@ class WorkerRun:
 
     def drain_recovery_events(self) -> None:
         """Settle tool effects from the old invocation and discard any deferred obsolete wording."""
-        while self.foreground.pending is not None or not self.mailbox.empty():
-            event, self.foreground.pending = self.foreground.pending, None
-            if event is None:
-                event = self.mailbox.get_nowait()
+        while (event := self._pending_native_event()) is not None:
             self.apply_event(event)
             if self.foreground.pending is event:
                 self.foreground.pending = None
@@ -1298,14 +1171,15 @@ class WorkerRun:
 
     def _drain_retirement_events(self) -> None:
         """Join late tool facts and wake the stopped reader after consuming its old mailbox events."""
-        while self.foreground.pending is not None or not self.mailbox.empty():
-            event, self.foreground.pending = self.foreground.pending, None
-            if event is None:
-                event = self.mailbox.get_nowait()
+        while (event := self._pending_native_event()) is not None:
             if isinstance(event, (ToolCard, ToolCardEnd, CallRunning, CallSettled, PromptEnded)):
                 self.apply_event(event)
         self.foreground.pending = self.foreground.boundary = None
-        self.mailbox.put_nowait(Wake())
+        self.wake_reader()
+
+    def _pending_native_event(self) -> SessionEvent | _TimedOut | None:
+        event, self.foreground.pending = self.foreground.pending, None
+        return self.native.ready_event() if event is None else event
 
     def _model_output(self, event: SessionEvent, message_id: str | None) -> bool:
         """Note that model output begins; return whether a boundary waits for it, the event read again next round."""
@@ -1381,31 +1255,24 @@ class WorkerRun:
 
     def tool_card_end(self, event: ToolCardEnd) -> None:
         """Read a tool call's end: the transcript holds a tool row, and an agent's own call reports its outcome."""
-        if not self._current_event(event):
-            self.foreground.cards_open.discard(event.call_id)
-            call = self.foreground.runtime_calls.pop(event.call_id, None)
-            if call is not None:
-                owner = self._observed_owners.pop(event.call_id, self.task)
-                owner.tool_outcome(event.call_id, event.output, "failed" if event.failed else "done")
-            self._ready_app()
-            return
-        self._seen()
-        self.foreground.activity = self.foreground.activity_since_message = True
-        self.tool_rows = True
-        self.foreground.cards_open.discard(event.call_id)
-        call = self.foreground.runtime_calls.pop(event.call_id, None)
-        if call is not None:
-            owner = self._observed_owners.pop(event.call_id, self.task)
-            owner.tool_outcome(event.call_id, event.output, "failed" if event.failed else "done")
+        if self._current_event(event):
+            self._seen()
+            self.foreground.activity = self.foreground.activity_since_message = True
+        self.settle_tool_card(event, self.foreground)
         self._ready_app()
 
+    def settle_tool_card(self, event: ToolCardEnd, foreground: Foreground) -> None:
+        """Apply a tool terminal to its originating foreground and call owner."""
+        foreground.cards_open.discard(event.call_id)
+        call = foreground.runtime_calls.pop(event.call_id, None)
+        if call is not None:
+            owner = self._observed_owners.pop(event.call_id, foreground.task)
+            owner.tool_outcome(event.call_id, event.output, "failed" if event.failed else "done")
+
     def plan(self, event: PlanUpdate) -> None:
-        """Read the agent's plan as a progress note, never history."""
-        if not self._current_event(event):
-            return
-        self._seen()
-        if event.entries and not self.task.pending_input_ready():
-            self.task.progress("; ".join(event.entries))
+        """Count the native plan as invocation activity while keeping its text private."""
+        if self._current_event(event):
+            self._seen()
 
     def user_text(self, event: UserText) -> None:
         """Read a prompt the agent drains or replays itself: a boundary between model calls."""
@@ -1431,7 +1298,7 @@ class WorkerRun:
                 model_consumed=None,
             )
         if self.foreground.turn is not None and self.foreground.turn.main == event.prompt:
-            self._first_prompt_blocks = None
+            self.native.first_prompt_blocks = None
             self.foreground.turn.invocation_id = event.invocation_id
 
     def prompt_ended(self, event: PromptEnded) -> None:
@@ -1453,7 +1320,7 @@ class WorkerRun:
         if turn is None or event.prompt != turn.main:
             self.foreground.open_prompts.discard(event.prompt)
             return
-        self.usage = usage.snapshot(event.usage)
+        self.native.usage = usage.snapshot(event.usage)
         if turn is not None and event.prompt == turn.main:
             turn.ended = event
             turn.invocation_id = event.invocation_id

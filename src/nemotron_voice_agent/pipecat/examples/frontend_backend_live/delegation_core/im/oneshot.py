@@ -12,7 +12,6 @@ from typing import Any
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import BackendAdapter
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import DelegationSettings, Texts
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import TaskHistory
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import ResultFormat
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.run import TaskRun, WorkRun
@@ -73,19 +72,16 @@ class OneShotSession(IMSession):
         """Refuse any request of the client's own: the client owns everything after its one response."""
         raise DelegationError("A one-shot session serves exactly one request")
 
-    def work_input(self, work: WorkRun) -> list[dict]:
-        """Return the request's input as sent, with no records block."""
-        return deepcopy(work.requested)
+    def start_task_history(self, task: TaskRun) -> None:
+        """Use the input as sent, without trimming."""
+        task.conversation.start_stateless(task.work.input)
 
-    def history_for(self, work: WorkRun, task: TaskRun) -> TaskHistory:
-        """Return the input as sent, never trimmed or cut."""
-        return TaskHistory(work.input, None, None, self.texts.cut_output)
-
-    def commentary(self, task: TaskRun, message: dict) -> None:
+    def commentary(self, task: TaskRun, message: dict) -> dict:
         """Write a round's message that is not its answer as it is: a one-shot session has no notes."""
         text = message_text(message)
         task.record.progress = text
         task.work.write(lambda writer: writer.message(text, "commentary"))
+        return message
 
     def progress(self, task: TaskRun, text: str) -> None:
         """Write nothing: a one-shot session has no progress notes."""

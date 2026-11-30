@@ -13,18 +13,13 @@ from dataclasses import FrozenInstanceError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
     Attribution,
     Binding,
-    Obligation,
     OwnerSettlement,
+    OwnerState,
     Provenance,
     decode_provenance,
     encode_provenance,
 )
 from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY, strip_provenance
-
-
-def pending(ref="edge_A", branch="branch_A"):
-    """An actual placement edge, independent from stable output branch identity."""
-    return Obligation(ref, branch, "active", False, False, None, None, None)
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -34,13 +29,10 @@ class ProvenanceTests(unittest.TestCase):
             "response_3",
             "D3",
             3,
-            (Binding("branch_A", "D4", 1), Binding("branch_B", "D3", 0)),
-            (
-                Obligation("edge_A", "branch_A", "transferred", False, False, None, None, "D4"),
-                pending("edge_B", "branch_B"),
-            ),
+            (Binding("branch_A", "D4", 1), Binding("branch_B", "D3", 0, predecessors=("branch_A",))),
+            OwnerState(("branch_A", "branch_B"), pending=True, successors=("D4",)),
             Attribution("branch_A", "D3", 0),
-            (OwnerSettlement("D1", 1, "handed_over", ()),),
+            (OwnerSettlement("D1", 1, "handed_over", OwnerState()),),
         )
 
     def test_json_roundtrip_preserves_old_item_owner_separate_from_new_binding(self):
@@ -65,8 +57,8 @@ class ProvenanceTests(unittest.TestCase):
         raw = encode_provenance(self.value)
         mutations = [
             ("version", True),
-            ("version", 1.0),
-            ("version", 2),
+            ("version", 2.0),
+            ("version", 1),
             ("owner_revision", True),
             ("owner_revision", 1.0),
             ("owner_revision", -1),
@@ -78,41 +70,25 @@ class ProvenanceTests(unittest.TestCase):
         for key, value in mutations:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 decode_provenance({WORK_PROVENANCE_KEY: {**raw, key: value}})
-        for flag in ("delivery_pending", "publication_pending"):
-            for value in (0, 1, "false", None):
-                altered = deepcopy(raw)
-                altered["obligations"][0][flag] = value
-                with self.subTest(flag=flag, value=value), self.assertRaises(ValueError):
-                    decode_provenance({WORK_PROVENANCE_KEY: altered})
-
-    def test_distinct_placement_edges_can_share_a_stable_output_branch(self):
-        value = Provenance(
-            "conversation",
-            "response",
-            "canonical_Core_owner",
-            0,
-            (Binding("branch_A", "canonical_Core_owner", 0),),
-            (pending("source_one"), pending("source_two")),
-        )
-        event = {WORK_PROVENANCE_KEY: encode_provenance(value)}
-        self.assertEqual(len(decode_provenance(event).obligations), 2)
-        # Transport identity is a separate consumer namespace, not a structural equality assertion.
-        self.assertEqual(decode_provenance(event).owner_ref, "canonical_Core_owner")
-
-    def test_duplicate_identities_and_false_settlement_are_rejected(self):
-        raw = encode_provenance(self.value)
-        for field in ("bindings", "obligations", "owner_settlements"):
+        for value in (0, 1, "false", None):
             altered = deepcopy(raw)
-            altered[field].append(deepcopy(altered[field][0]))
-            with self.subTest(field=field), self.assertRaises(ValueError):
+            altered["state"]["pending"] = value
+            with self.subTest(pending=value), self.assertRaises(ValueError):
+                decode_provenance({WORK_PROVENANCE_KEY: altered})
+
+    def test_duplicate_identities_and_conflicting_outcomes_are_rejected(self):
+        raw = encode_provenance(self.value)
+        for path in (("bindings",), ("owner_settlements",), ("state", "branches")):
+            altered = deepcopy(raw)
+            values = altered[path[0]] if len(path) == 1 else altered[path[0]][path[1]]
+            values.append(deepcopy(values[0]))
+            with self.subTest(path=path), self.assertRaises(ValueError):
                 decode_provenance({WORK_PROVENANCE_KEY: altered})
         for changes in (
-            {"state": "settled", "terminal_outcome": "answered", "publication_pending": True},
-            {"state": "settled", "terminal_outcome": None},
-            {"state": "transferred", "to_owner_ref": None},
-            {"stop_outcome": "confirmed"},
+            {"answered": True},
+            {"pending": False, "transferred": True, "successors": []},
+            {"failed": ["unknown_branch"]},
         ):
-            altered = deepcopy(raw)
-            altered["obligations"][1].update(changes)
+            altered = {**raw, "state": {**raw["state"], **changes}}
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 decode_provenance({WORK_PROVENANCE_KEY: altered})

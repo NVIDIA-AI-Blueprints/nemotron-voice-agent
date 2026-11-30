@@ -92,6 +92,8 @@ class FanInBoundaryTests(IMCase):
         self.calls = 0
 
         class Conductor:
+            model_placement = True
+
             async def decide(_, given, place):
                 self.calls += 1
                 for arrival in given.arrivals:
@@ -269,10 +271,10 @@ class FanInBoundaryTests(IMCase):
 
         action = self.im.ledger.actions["call-a"]
         self.assertEqual((action.state, action.late_outcome, action.late_output), ("unclear", "done", output["output"]))
-        (status,), omitted = self.im.task_results(action.task)
+        (status,) = self.im.task_results(action.task)
         self.assertEqual(
-            (status["outcome"], status["late_evidence"], status["output"], omitted),
-            ("done", True, output["output"], 0),
+            (status["outcome"], status["late_evidence"], status["output"]),
+            ("done", True, output["output"]),
         )
         self.assertEqual(self.im.reconcile_tool_outputs([output]), {"recorded_call_ids": ["call-a"], "resumed": False})
         with self.assertRaisesRegex(DelegationError, "conflicts"):
@@ -529,7 +531,7 @@ class FanInBoundaryTests(IMCase):
             if entry.delegation_id != combined or (proof := decode_provenance(entry.event)) is None:
                 continue
             key = proof.owner_ref, proof.owner_revision
-            facts = proof.bindings, proof.obligations, proof.owner_settlements, proof.request_sources
+            facts = proof.bindings, proof.state, proof.owner_settlements, proof.request_sources
             self.assertEqual(snapshots.setdefault(key, facts), facts)
         self.assertTrue(snapshots)
         im._prune()
@@ -551,6 +553,7 @@ class FanInBoundaryTests(IMCase):
         )
 
         class Conductor:
+            model_placement = True
             round = 0
 
             async def decide(self, given, place):
@@ -652,4 +655,7 @@ class FanInBoundaryTests(IMCase):
         sources = self.reading.reader.ownership.request_sources
         self.assertEqual(sources[old_branch], {first, shared, newer} if applied else {first, newer})
         self.assertEqual(sources[b_branch], {second, shared})
+        if not applied:
+            bindings = self.reading.reader.ownership.bindings
+            self.assertEqual(bindings[actual.task.work.branch_ref].predecessors, (old_branch,))
         self.assertFalse(any(kind == "delegation.provenance_refused" for kind, _ in self.reading.events))
