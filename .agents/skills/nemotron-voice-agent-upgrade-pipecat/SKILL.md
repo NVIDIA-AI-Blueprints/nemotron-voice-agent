@@ -1,9 +1,9 @@
 ---
 name: nemotron-voice-agent-upgrade-pipecat
-description: Upgrade the Nemotron Voice Agent to a new Pipecat (pipecat-ai) version. Reads release notes for every release in range, diffs old vs new, discovers every example pipeline and Pipecat call site, implements changes, then runs multi-agent gap analysis until clean. Generic across Pipecat versions.
-version: "2.4.0"
+description: Upgrade the Nemotron Voice Agent to a new Pipecat (pipecat-ai) version. Use when bumping pipecat-ai or the Pipecat browser client packages, or migrating this repository's pipelines to changed Pipecat APIs. Reads release notes for every release in range, diffs old vs new, discovers every example pipeline and Pipecat call site, implements changes, then runs multi-agent gap analysis until clean. Not for deploying the stack or changing `.env`, catalogs, or prompts (use nemotron-voice-agent-deploy), or for bumping non-Pipecat dependencies.
 license: CC-BY-4.0 AND Apache-2.0
 metadata:
+  version: "2.4.0"
   author: NVIDIA Voice Agent Team <nemotron-voice-agent@nvidia.com>
   tags: [upgrade, migration, pipecat, voice-agent, nemotron]
 ---
