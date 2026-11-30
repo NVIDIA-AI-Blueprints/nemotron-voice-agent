@@ -173,15 +173,15 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
 
 
 class GreetingTests(BotCase):
-    async def test_the_edited_cafe_seed_keeps_the_intro_and_routing_policy(self):
+    async def test_the_edited_airline_seed_keeps_the_intro_and_routing_policy(self):
         self.chat.script.extend(
             [
-                frontend_helpers.writer_reply("Welcome to Bluebird."),
-                frontend_helpers.decision("speak", "I can help with the menu and pickup orders."),
+                frontend_helpers.writer_reply("Welcome to Demo Air."),
+                frontend_helpers.decision("speak", "I can help with flights and trips."),
             ]
         )
-        talker = f"{PROMPTS_FILE['cafe']['content'].rstrip()}\nKeep the greeting brief."
-        self.body.update(system_prompt="detailed thinking off", prompt_key="cafe", prompt_content=talker)
+        talker = f"{PROMPTS_FILE['airline']['content'].rstrip()}\nKeep the greeting brief."
+        self.body.update(system_prompt="detailed thinking off", prompt_key="airline", prompt_content=talker)
         self.enterContext(patch.dict(os.environ))
         for name in ("PROMPT_FILE_PATH", "PROMPT_SELECTOR"):
             os.environ.pop(name, None)
@@ -196,14 +196,14 @@ class GreetingTests(BotCase):
             await self.until(lambda: len(self.tts.spoken) == 2, "a capabilities reply")
 
         frontend = await self.run_bot(during_run)
-        self.assertEqual(self.tts.spoken, ["Welcome to Bluebird.", "I can help with the menu and pickup orders."])
+        self.assertEqual(self.tts.spoken, ["Welcome to Demo Air.", "I can help with flights and trips."])
         intro = PROMPTS_FILE["agent_prompts"]["Lines"]["intro"]["content"]
         self.assertIn(intro, json.dumps(self.chat.requests[0]["messages"], ensure_ascii=False))
-        channel = PROMPTS_FILE["agent_prompts"]["Channel"]["cafe"]["content"].strip()
+        channel = PROMPTS_FILE["agent_prompts"]["Channel"]["airline"]["content"].strip()
         self.assertIn(
             f"detailed thinking off\n\n{talker}\n\n{channel}", self.chat.requests[0]["messages"][0]["content"]
         )
-        routing = PROMPTS_FILE["agent_prompts"]["Routing"]["cafe"]["content"]
+        routing = PROMPTS_FILE["agent_prompts"]["Routing"]["airline"]["content"]
         self.assertNotIn(routing, self.chat.requests[0]["messages"][0]["content"])
         self.assertIn(routing, self.chat.requests[1]["messages"][0]["content"])
         self.assertEqual(self.aggregator_welcome, [True])
@@ -245,7 +245,7 @@ class GreetingTests(BotCase):
             keys,
             [
                 "Cascade.tool_frame_before",
-                "Channel.cafe",
+                "Channel.airline",
                 "Cascade.frame_after",
                 "Cascade.tool_routing",
                 "Cascade.tool_rules",
@@ -278,7 +278,7 @@ class RealtimeGreetingTests(BotCase):
         self.serializer.set_emit(self.emit)
         self.transport._realtime_serializer = self.serializer
         self.body["protocol"] = "realtime"
-        self.chat.script.append(frontend_helpers.writer_reply("Welcome to Bluebird."))
+        self.chat.script.append(frontend_helpers.writer_reply("Welcome to Demo Air."))
 
     async def emit(self, event):
         self.sent.append(event)
@@ -301,7 +301,7 @@ class RealtimeGreetingTests(BotCase):
             self.assertIsNotNone(await self.sends(self.TYPED))
 
         await self.run_bot(during_run)
-        self.assertEqual(self.tts.spoken, ["Welcome to Bluebird."])
+        self.assertEqual(self.tts.spoken, ["Welcome to Demo Air."])
 
     async def test_typed_text_is_taken_at_once_when_the_welcome_is_off(self):
         self.welcome = False
@@ -454,42 +454,46 @@ class BotCallTests(BotCase):
         messages = self.transport.outbound.messages
         return {data["task_id"]: data for data in messages if data.get("type") == "agent-task-update"}
 
-    async def test_each_cafe_order_runs_the_cafes_tool_and_shows_its_card(self):
+    async def test_each_airline_request_runs_the_tool_and_shows_its_card(self):
         edit = "A browser session's extra instruction."
-        overrides = {"Channel.cafe": edit, "Cascade.answer": "Keep this reply short.", "Backend.cafe": "Take orders."}
+        overrides = {
+            "Channel.airline": edit,
+            "Cascade.answer": "Keep this reply short.",
+            "Backend.airline": "Take requests.",
+        }
         self.body["prompt_overrides"] = overrides
         first, second = asyncio.Event(), asyncio.Event()
-        worded = "One large latte is in your cart, five ninety-seven with tax."
+        worded = "DA101 is on time eighty-four percent of the time."
         self.chat.script += [
-            frontend_helpers.decision("delegate", "Let me add that."),
+            frontend_helpers.decision("delegate", "Let me check that."),
             frontend_helpers.writer_reply(worded),
             frontend_helpers.decision("delegate", "One moment."),
-            frontend_helpers.writer_reply("Your Matcha is ordered."),
+            frontend_helpers.writer_reply("DA102 is on time eighty-one percent of the time."),
         ]
-        arguments = '{"action":"add","item_id":"lat","size":"large"}'
-        commentary = "Private worker state: apply this cart change to the current task."
-        result = "Added one large Latte. Your total is $5.97 with tax."
-        detail = "Subtotal $5.50 plus $0.47 tax."
+        arguments = '{"flight_number":"DA101"}'
+        commentary = "Private worker state: look up this flight."
+        result = "DA101 is on time 84 percent of the time."
+        detail = "DA101: 84 percent on time, average delay 11 minutes."
         self.backend.script += [
             [
-                chunk(commentary, tool_calls=[tool_fragment(0, "call_1", "manage_cart", arguments)]),
+                chunk(commentary, tool_calls=[tool_fragment(0, "call_1", "get_ontime_trend", arguments)]),
                 chunk(finish="tool_calls"),
             ],
             first,
             [chunk(json.dumps({"speak": result, "display": detail}), finish="stop")],
             second,
-            [chunk('{"speak":"Ordered one Matcha.","display":null}', finish="stop")],
+            [chunk('{"speak":"DA102 is on time 81 percent of the time.","display":null}', finish="stop")],
         ]
 
         def heard(frontend) -> list[str]:
             return [m["content"] for m in frontend.context.get_messages() if m["role"] == "assistant"]
 
         async def during_run(frontend):
-            await self.stt.propose("A large latte, please.")
+            await self.stt.propose("How often is DA101 on time?")
             await self.until(lambda: self.tts.spoken, "the first lead-in")
             first.set()
             await self.until(lambda: len(heard(frontend)) == 2, "the first answer heard")
-            await self.stt.propose("One Matcha, please.")
+            await self.stt.propose("And DA102?")
             await self.until(lambda: len(self.tts.spoken) == 3, "the second lead-in")
             second.set()
             await self.until(lambda: len(heard(frontend)) == 4, "the second answer heard")
@@ -498,9 +502,12 @@ class BotCallTests(BotCase):
             )
 
         frontend = await self.run_bot(during_run)
-        self.assertEqual(self.tts.spoken, ["Let me add that.", worded, "One moment.", "Your Matcha is ordered."])
+        self.assertEqual(
+            self.tts.spoken,
+            ["Let me check that.", worded, "One moment.", "DA102 is on time eighty-one percent of the time."],
+        )
         tool_result = next(m for m in self.backend.requests[1]["messages"] if m["role"] == "tool")
-        self.assertEqual(json.loads(tool_result["content"])["status"], "added")
+        self.assertEqual(json.loads(tool_result["content"])["ontime_pct"], 84)
         self.assertIn(commentary, json.dumps(self.backend.requests[1]["messages"]))
         self.assertNotIn(commentary, str(self.chat.requests))
         self.assertNotIn(commentary, json.dumps(self.transport.outbound.messages))
@@ -509,7 +516,7 @@ class BotCallTests(BotCase):
         writer_system = self.chat.requests[1]["messages"][0]["content"]
         self.assertIn(overrides["Cascade.answer"], writer_system)
         worker_system = self.backend.requests[0]["messages"][0]["content"]
-        self.assertTrue(worker_system.startswith(f"{overrides['Backend.cafe']}\n\n{edit}"))
+        self.assertTrue(worker_system.startswith(f"{overrides['Backend.airline']}\n\n{edit}"))
         relay = self.chat.requests[1]["messages"][-1]["content"]
         self.assertIn(result, relay)
         self.assertNotIn(detail, relay)
@@ -530,8 +537,8 @@ class BotCallTests(BotCase):
         self.assertEqual(
             [(card["query"], card["status"], card["response"]) for card in self.cards().values()],
             [
-                ("A large latte, please.", "done", result),
-                ("One Matcha, please.", "done", "Ordered one Matcha."),
+                ("How often is DA101 on time?", "done", result),
+                ("And DA102?", "done", "DA102 is on time 81 percent of the time."),
             ],
         )
 

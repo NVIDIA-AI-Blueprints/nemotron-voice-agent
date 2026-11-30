@@ -34,7 +34,7 @@ class PromptFileTests(unittest.TestCase):
     def test_a_named_prompt_is_read_stripped_or_refused(self):
         self.assertEqual(LOADED.text("Channel", "cafe"), GROUPS["Channel"]["cafe"]["content"].strip())
         where = re.escape(str(PROMPTS_PATH))
-        unknown = rf"agent_prompts\.Backend\.kiosk was not found in {where}; known: cafe, generic"
+        unknown = rf"agent_prompts\.Backend\.kiosk was not found in {where}; known: cafe, airline, generic"
         with self.assertRaisesRegex(KeyError, unknown):
             LOADED.text("Backend", "kiosk")
         blank = replace(LOADED, agent_prompts={"Channel": {"cafe": {"content": " \n"}}})

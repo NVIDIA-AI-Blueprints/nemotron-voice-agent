@@ -1,0 +1,35 @@
+{
+  "airline": {"horizon_days": 60},
+  "airports": {"BOS": "Boston", "DEN": "Denver", "ORD": "Chicago", "SEA": "Seattle", "SFO": "San Francisco", "JFK": "New York"},
+  "cabins": {"economy": 1.0, "premium": 1.6, "business": 2.8},
+  "refund": {"full_days_ahead": 7, "late_pct": 50},
+  "meals": ["standard", "vegetarian", "vegan", "gluten_free", "kosher"],
+  "flights": [
+    {"number": "DA101", "from": "BOS", "to": "DEN", "depart": "07:15", "minutes": 245, "base": 189, "ontime_pct": 84, "avg_delay_min": 11},
+    {"number": "DA102", "from": "DEN", "to": "BOS", "depart": "08:30", "minutes": 215, "base": 179, "ontime_pct": 81, "avg_delay_min": 14},
+    {"number": "DA103", "from": "BOS", "to": "ORD", "depart": "09:00", "minutes": 150, "base": 119, "ontime_pct": 88, "avg_delay_min": 8},
+    {"number": "DA104", "from": "ORD", "to": "BOS", "depart": "12:10", "minutes": 125, "base": 115, "ontime_pct": 79, "avg_delay_min": 17},
+    {"number": "DA201", "from": "DEN", "to": "SEA", "depart": "10:20", "minutes": 165, "base": 129, "ontime_pct": 90, "avg_delay_min": 6},
+    {"number": "DA202", "from": "SEA", "to": "DEN", "depart": "14:40", "minutes": 150, "base": 125, "ontime_pct": 86, "avg_delay_min": 9},
+    {"number": "DA203", "from": "SFO", "to": "DEN", "depart": "06:45", "minutes": 150, "base": 139, "ontime_pct": 92, "avg_delay_min": 5},
+    {"number": "DA204", "from": "DEN", "to": "SFO", "depart": "17:30", "minutes": 155, "base": 139, "ontime_pct": 83, "avg_delay_min": 12},
+    {"number": "DA301", "from": "JFK", "to": "ORD", "depart": "07:40", "minutes": 160, "base": 99, "ontime_pct": 77, "avg_delay_min": 19},
+    {"number": "DA302", "from": "ORD", "to": "JFK", "depart": "18:05", "minutes": 135, "base": 99, "ontime_pct": 80, "avg_delay_min": 15},
+    {"number": "DA303", "from": "SEA", "to": "SFO", "depart": "11:50", "minutes": 125, "base": 109, "ontime_pct": 89, "avg_delay_min": 7},
+    {"number": "DA304", "from": "JFK", "to": "SFO", "depart": "08:25", "minutes": 385, "base": 259, "ontime_pct": 85, "avg_delay_min": 10},
+    {"number": "DA305", "from": "JFK", "to": "ORD", "depart": "13:15", "minutes": 160, "base": 105, "ontime_pct": 87, "avg_delay_min": 9}
+  ],
+  "disruptions": [
+    {"flight": "DA101", "day_offset": 1, "state": "delayed", "delay_min": 45, "reason": "late inbound aircraft"},
+    {"flight": "DA301", "day_offset": 0, "state": "cancelled", "reason": "crew availability"}
+  ],
+  "accounts": [
+    {"user_id": "jane_doe_001", "name": "Jane Doe", "tier": "Gold", "bookings": [
+      {"booking_id": "K7Q2ZP", "flight": "DA101", "day_offset": 1, "cabin": "economy", "passengers": ["Jane Doe"], "seat": "18A", "meal": "vegetarian"},
+      {"booking_id": "M4X8RT", "flight": "DA304", "day_offset": 24, "cabin": "business", "passengers": ["Jane Doe", "Tom Doe"], "seat": "2A", "meal": "standard"}
+    ]},
+    {"user_id": "sam_lee_002", "name": "Sam Lee", "tier": "Silver", "bookings": [
+      {"booking_id": "R5D8LC", "flight": "DA301", "day_offset": 0, "cabin": "economy", "passengers": ["Sam Lee"], "seat": "9C", "meal": "standard"}
+    ]}
+  ]
+}

@@ -1,12 +1,12 @@
 # Frontend/Backend Live Cascaded Example
 
-The Pipecat server runs the same pipeline for the Bluebird Cafe UI bot and Live API sessions. It uses automatic speech recognition (ASR), a talker large language model (LLM), and text-to-speech (TTS). The talker replies, delegates, or waits. The backend does the delegated work. The frontend uses recent conversation to word backend replies and speaks when the caller is idle.
+The Pipecat server runs the same pipeline for the Demo Air UI bot and Live API sessions. It uses automatic speech recognition (ASR), a talker large language model (LLM), and text-to-speech (TTS). The talker replies, delegates, or waits. The backend does the delegated work. The frontend uses recent conversation to word backend replies and speaks when the caller is idle.
 
-![Frontend/Backend Live flow for the Bluebird Cafe example: ASR feeds the talker LLM, which speaks through TTS and delegates work through the request ledger to the backend LLM and the cafe tools](images/frontend-backend-live-flow.gif)
+![Frontend/Backend Live flow, shown with the Bluebird Cafe preset: ASR feeds the talker LLM, which speaks through TTS and delegates work through the request ledger to the backend LLM and the cafe tools](images/frontend-backend-live-flow.gif)
 
-Open the repository UI to ask about the cafe menu, update a cart, or place an order. Each task card in the **Conversation** tab tracks one delegated request and shows the status of any jobs that request starts. If routing fails without assigning any jobs, the card's **Stage** field shows **Couldn't start**. The **Backend tools** section of the **Tools** tab lists the functions configured for the browser example. To connect your own app over WebRTC or WebSocket and supply its prompts and tools, follow the [Live Gateway guide](../../../../../docs/how-to/use-live-gateway.md).
+Open the repository UI to ask about flights, check a flight's status, or book, change, or cancel a trip. Demo Air is a made-up airline: its flights, fares, and accounts come from a small JSON file, and nothing is booked or charged. Sample accounts are `jane_doe_001` and `sam_lee_002`. Each task card in the **Conversation** tab tracks one delegated request and shows the status of any jobs that request starts. If routing fails without assigning any jobs, the card's **Stage** field shows **Couldn't start**. The **Backend tools** section of the **Tools** tab lists the functions configured for the browser example. To connect your own app over WebRTC or WebSocket and supply its prompts and tools, follow the [Live Gateway guide](../../../../../docs/how-to/use-live-gateway.md).
 
-Ask to place an order to start checkout. Your request can serve as approval after you hear the contents and total of the unchanged cart. When approval is still needed, the checkout preview plays in its own reply and the assistant waits for your answer. The checkout tool checks that the completed reply contains each distinct menu item name and the total in dollars and cents. The assistant interprets approval of quantities and options. A preview supersedes earlier cart views. Cart changes invalidate earlier summaries. The café demo keeps orders in memory.
+In the Bluebird Cafe example, ask to place an order to start checkout. Your request can serve as approval after you hear the contents and total of the unchanged cart. When approval is still needed, the checkout preview plays in its own reply and the assistant waits for your answer. The checkout tool checks that the completed reply contains each distinct menu item name and the total in dollars and cents. The assistant interprets approval of quantities and options. A preview supersedes earlier cart views. Cart changes invalidate earlier summaries. The café demo keeps orders in memory.
 
 ## Default Models
 
@@ -50,7 +50,7 @@ Run these commands from the repository root.
 6. Open `https://localhost:7860/`. For connection issues, refer to [Browser Access](../../../../../docs/06-troubleshooting.md#browser-access).
 7. Select **Connect**.
 8. Allow microphone access if prompted.
-9. Ask what teas the cafe has after the greeting. Expect a spoken reply and a delegated task in the **Conversation** tab.
+9. Say "I need to fly from Boston to Denver tomorrow" after the greeting. Expect a spoken reply and a delegated task in the **Conversation** tab.
 10. Select **Disconnect** to end the session.
 11. Stop the deployment with `docker compose --profile <recipe> down` using the same recipe.
 
@@ -64,7 +64,7 @@ Edit the `config` block of the `pipecat.examples.frontend-backend-live` entry in
 | --- | --- |
 | `frontend.cascade` | Talker model slot, [routing format](#talker-style), and [turn and speech settings](#turns-and-interruptions). Refer to the [frontend settings](config_manager/schema.py). |
 | `core` | Backend adapter, model slot, and delegation behavior. Refer to [Choose a Backend Adapter](#choose-a-backend-adapter) and the [Core settings](delegation_core/config.py). |
-| `ui_bot` | The cafe's channel and overrides for its backend prompt and tools. The shipped `ui_bot.core` selects `llm` for the UI. |
+| `ui_bot` | The UI bot's domain (`airline`) and overrides for its backend prompt and tools. The shipped `ui_bot.core` selects `llm` for the UI. |
 
 For credentials and backend endpoint APIs, refer to [Configure Services](../../../../../docs/how-to/configure-services.md#frontendbackend-live-backend-endpoints).
 
@@ -78,7 +78,7 @@ For Live API sessions, set `config.core.backend.adapter` to one of the following
 | `llm-agent` | Runs backend model workers. A conductor routes requests when more than one worker is enabled. | `core.backend.llm-agent.max_running` (3 by default) |
 | `harness` | Runs workers and, for parallel work, a conductor through an Agent Client Protocol (ACP) agent such as Hermes. | `core.backend.harness.max_running` (3 by default) |
 
-Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](delegation_core/README.md).
+Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The UI bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](delegation_core/README.md).
 
 Set `core.backend.llm-agent.conductor.strict_tool_arguments` to `true` if your Chat Completions endpoint supports strict function arguments and accepts the `submit_decision` schema. The default is `false`.
 
@@ -104,7 +104,7 @@ The frontend can speak a progress update when the backend sends a new progress n
 
 ### Prompts
 
-[`prompts.yaml`](prompts.yaml) contains the `cafe` preset for the UI and the Live defaults under `agent_prompts`. To adapt the UI bot to another domain, update its talker prompt and greeting, `ui_bot.channel`, and the prompt and tools in `ui_bot.core.backend`. For Live prompt overrides, refer to [Frontend/Backend Live Prompt Catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
+[`prompts.yaml`](prompts.yaml) contains the `airline` and `cafe` presets for the UI and the Live defaults under `agent_prompts`. To switch the UI bot to another domain, such as the cafe, set `defaults.prompt` and `agent_prompt_keys`, then update `ui_bot.channel` and the prompt and tools in `ui_bot.core.backend`. For Live prompt overrides, refer to [Frontend/Backend Live Prompt Catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
 
 ## Customization
 

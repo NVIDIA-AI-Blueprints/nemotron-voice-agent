@@ -499,15 +499,15 @@ class DefaultPromptTests(RootCase, unittest.IsolatedAsyncioTestCase):
         defaults = factory.backend_defaults(state.core, endpoints, instructions)
         return build_core(state.core, endpoints=endpoints, defaults=defaults)
 
-    async def test_no_instructions_get_the_generic_or_the_cafe_prompt(self):
+    async def test_no_instructions_get_the_generic_or_the_airline_prompt(self):
         groups = yaml.safe_load(Path(factory.__file__).with_name("prompts.yaml").read_text(encoding="utf-8"))
         groups = groups["agent_prompts"]
-        channel, core = groups["Channel"]["cafe"]["content"].strip(), groups["Core"]
+        channel, core = groups["Channel"]["airline"]["content"].strip(), groups["Core"]
         notes = (core["texts.caller_note"]["content"], core["texts.voice_note"]["content"])
         live = await self.system_message(factory.delegation_core)
         self.assertEqual(live, compose(groups["Backend"]["generic"]["content"].strip(), *notes))
         self.assertNotIn(channel, live)
         self.assertNotIn("Bluebird", live)
         ui_bot = await self.system_message(self.ui_bot_core, '{"speak":"Done.","display":null}')
-        cafe = f"{groups['Backend']['cafe']['content'].strip()}\n\n{channel}"
-        self.assertEqual(ui_bot, compose(cafe, *notes, core["texts.result_formats.speak_display"]["content"]))
+        airline = f"{groups['Backend']['airline']['content'].strip()}\n\n{channel}"
+        self.assertEqual(ui_bot, compose(airline, *notes, core["texts.result_formats.speak_display"]["content"]))
