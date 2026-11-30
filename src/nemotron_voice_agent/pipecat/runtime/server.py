@@ -750,10 +750,18 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
 
     @app.post("/api/offer")
     async def offer(
-        request: SmallWebRTCRequest,
+        http_request: Request,
         background_tasks: BackgroundTasks,
         pipeline_mode: str = Query(default=""),
     ):
+        # The browser client sends its custom data as camelCase ``requestData``; only
+        # ``SmallWebRTCRequest.from_dict`` maps that to ``request_data`` (FastAPI's own body
+        # parsing would silently drop it, and with it the session ticket).
+        try:
+            body = await http_request.json()
+            request = SmallWebRTCRequest.from_dict(dict(body))
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=422, content={"info": f"Invalid offer request: {exc}"})
         request_data = request.request_data if isinstance(request.request_data, dict) else {}
         ticket = request_data.get("session_ticket")
         try:

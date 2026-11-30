@@ -119,15 +119,22 @@ class ServerRouteTests(unittest.TestCase):
             issued = issuer.post("/api/session-config", json={"pipeline_mode": "generic-assistant"}).json()
             ticket = issued["ticket"]
 
-            bad = other_worker.post("/api/offer", json={**offer, "request_data": {"session_ticket": ticket + "x"}})
+            # The Pipecat JS client sends custom data as camelCase ``requestData``.
+            bad = other_worker.post("/api/offer", json={**offer, "requestData": {"session_ticket": ticket + "x"}})
             self.assertEqual(bad.status_code, 400)
-            ok = other_worker.post("/api/offer", json={**offer, "request_data": {"session_ticket": ticket}})
+            malformed = other_worker.post("/api/offer", content=b"not json")
+            self.assertEqual(malformed.status_code, 422)
+            ok = other_worker.post("/api/offer", json={**offer, "requestData": {"session_ticket": ticket}})
             self.assertEqual(ok.status_code, 200)
+            snake = other_worker.post("/api/offer", json={**offer, "request_data": {"session_ticket": ticket}})
+            self.assertEqual(snake.status_code, 200)
 
-        body = bot_args[0].body
-        self.assertNotIn("session_ticket", body)
-        self.assertEqual(body["pipeline_mode"], "generic-assistant")
-        self.assertEqual(body["session_id"], issued["session_id"])
+        for runner_args in bot_args:
+            body = runner_args.body
+            self.assertNotIn("session_ticket", body)
+            self.assertEqual(body["pipeline_mode"], "generic-assistant")
+            self.assertEqual(body["session_id"], issued["session_id"])
+        self.assertEqual(len(bot_args), 2)
 
     def test_websocket_rejects_an_invalid_ticket_and_accepts_a_valid_one(self) -> None:
         async def bot(runner_args) -> None:
