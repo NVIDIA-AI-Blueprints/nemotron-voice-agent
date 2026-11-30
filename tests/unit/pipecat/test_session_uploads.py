@@ -126,3 +126,10 @@ def test_abort_all_drops_partial_uploads() -> None:
     receiver.abort_all()
     with pytest.raises(UploadError, match="unknown upload_id"):
         receiver.handle("upload-chunk", {"upload_id": "u", "seq": 0, "data": _b64(b"abcd")})
+
+
+def test_blank_session_id_constructs_but_rejects_uploads() -> None:
+    receiver = UploadReceiver("  ", {"attachments"})
+    with pytest.raises(UploadError, match="session ticket"):
+        receiver.handle("upload-start", {"upload_id": "u", "target": "attachment", "total_bytes": 4})
+    receiver.abort_all()

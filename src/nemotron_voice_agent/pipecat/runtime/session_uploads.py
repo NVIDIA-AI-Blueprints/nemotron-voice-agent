@@ -67,9 +67,11 @@ class UploadReceiver:
         max_bytes: int = MAX_UPLOAD_BYTES,
         max_concurrent: int = MAX_CONCURRENT_UPLOADS,
     ) -> None:
-        """Bind the receiver to one session; ``capabilities`` come from the example's registry entry."""
-        if not session_id.strip():
-            raise ValueError("session_id is required")
+        """Bind the receiver to one session; ``capabilities`` come from the example's registry entry.
+
+        A blank ``session_id`` (a connection opened without a session ticket) is allowed so the
+        session can still start; uploads are then refused with an :class:`UploadError`.
+        """
         self._session_id = session_id.strip()
         self._capabilities = frozenset(capabilities)
         self._max_bytes = max_bytes
@@ -102,6 +104,8 @@ class UploadReceiver:
     # -- protocol steps ---------------------------------------------------------------
 
     def _start(self, data: dict) -> dict[str, Any]:
+        if not self._session_id:
+            raise UploadError("uploads require a session started with a session ticket")
         upload_id = self._upload_id(data)
         if upload_id in self._pending:
             raise UploadError("upload_id already in use")
