@@ -164,7 +164,9 @@ def latency_metric_group(turn: int, latency_secs: float, breakdown) -> dict:
 
 def realtime_client_tools_enabled(transport) -> bool:
     """Return whether the Realtime client registered tools through ``session.tools``."""
-    return getattr(transport, "_realtime_client_tools", None) is not None
+    from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import RealtimeClientTools
+
+    return isinstance(getattr(transport, "_realtime_client_tools", None), RealtimeClientTools)
 
 
 def add_realtime_client_tools(

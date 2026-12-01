@@ -589,6 +589,9 @@ class RealtimeLifecycleObserver(BaseObserver):
         self._client_tools.call_emitted(
             call_id=tool_call_id, name=name, response_id=self._conversation.response_id or ""
         )
+        if self._run_generations and self._run_generations[-1] == 0:
+            # The call opened this response, so the run that made it now owns it.
+            self._run_generations[-1] = self._open_generation()
 
     def _track_tool_call(self, tool_call_id: str) -> None:
         if tool_call_id:

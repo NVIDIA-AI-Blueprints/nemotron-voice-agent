@@ -117,7 +117,7 @@ class ScriptedLLM(NvidiaLLMService):
     requests: list[list[Any]] = []
 
     async def get_chat_completions(self, context):
-        params = self.get_llm_adapter().get_llm_invocation_params(
+        params = await self.get_llm_adapter().get_llm_invocation_params(
             context, system_instruction=self._settings.system_instruction, convert_developer_to_user=False
         )
         ScriptedLLM.requests.append(list(self.build_chat_completion_params(params)["messages"]))
