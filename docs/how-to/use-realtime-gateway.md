@@ -60,7 +60,13 @@ asyncio.run(main())
 
 Use `ws://` when `PIPELINE_TLS=false`; otherwise `wss://`.
 
-Authentication, authorization, quotas, and rate limits are deployment-layer responsibilities; the gateway does not provide them.
+### Authenticate
+
+Set `REALTIME_API_KEY` to require a deployment master key. A client then sends it as `Authorization: Bearer <key>`, which the OpenAI SDKs do from `api_key=`. The gateway compares it in constant time and closes a handshake with a missing or wrong key with WebSocket code `1008` before it accepts the connection. When `REALTIME_API_KEY` is unset the endpoint is open, which suits only an isolated local deployment.
+
+The key is for server-side clients. A browser cannot set the `Authorization` header and must not hold the key, so a browser client needs a trusted proxy that adds it. Authorization beyond this key, quotas, and rate limits remain deployment-layer responsibilities.
+
+A Realtime session that waits on an unresponsive LLM endpoint re-issues the request once after `REALTIME_LLM_RETRY_TIMEOUT_SECS` (default `15`) without output. This applies only to Realtime sessions on an HTTP LLM endpoint.
 
 ### Optional Session Overrides
 

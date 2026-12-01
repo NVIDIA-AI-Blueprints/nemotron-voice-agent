@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nemotron 3.5 Super VL on NVIDIA Cloud.** The Cloud endpoint exposes a Reasoning Effort setting. Frontend/Backend Live uses this endpoint as its Cloud backend default. The stock Server recipe instead starts a local Super VL NIM on GPUs `1` and `2`, with the talker and speech services on GPU `0`.
 - **LLM time to first answer token (TTFAT).** Shown per LLM in the client Metrics tab and reported in the scaling benchmark.
 
+- **Realtime gateway authentication.** Set `REALTIME_API_KEY` to require `Authorization: Bearer <key>` on `WS /v1/realtime`.
+
 ### Changed
 
 - **Audio recorder uses one flag.** Set `ENABLE_AUDIO_DUMP=true` instead of `ENABLE_ASR_AUDIO_DUMP` and `ENABLE_TTS_AUDIO_DUMP`. The recorder saves the streams it captures: a server-side stereo conversation mix, ASR input, and TTS output. Refer to [Enable the Audio Recorder](docs/how-to/enable-audio-recorder.md) for formats and storage.

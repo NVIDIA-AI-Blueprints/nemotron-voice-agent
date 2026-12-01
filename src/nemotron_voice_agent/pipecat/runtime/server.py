@@ -1003,7 +1003,18 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
             DEFAULT_PIPELINE_MODE,
             handle_realtime_websocket,
         )
+        from nemotron_voice_agent.pipecat.runtime.gateways.realtime.auth import (
+            RealtimeAuthenticationError,
+            authenticate_realtime_websocket,
+        )
         from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import CLIENT_TOOLS_CAPABILITY
+
+        try:
+            authenticate_realtime_websocket(websocket.headers)
+        except RealtimeAuthenticationError:
+            # Close before accepting: the handshake is refused and no session state exists yet.
+            await websocket.close(code=1008, reason="realtime authentication failed")
+            return
 
         async def _ensure_ready(config: dict) -> None:
             example = _resolve_example(config)

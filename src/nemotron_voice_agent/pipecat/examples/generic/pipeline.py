@@ -50,6 +50,7 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     load_service_entry_by_id,
     normalize_lang_code,
     nvidia_api_key,
+    parse_env_float,
     parse_env_int,
     parse_json_dict,
     resolve_prompt,
@@ -75,6 +76,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     realtime_client_tools_enabled,
     realtime_tool_result_processors,
     register_session_start_handlers,
+    runner_protocol,
     turn_taking_latency_secs,
     with_realtime_observers,
 )
@@ -231,10 +233,19 @@ async def bot(runner_args: RunnerArguments) -> None:
         llm_service = AddressedNvidiaStreamingLLMService if streaming else AddressedNvidiaLLMService
     else:
         llm_service = NvidiaStreamingLLMService if streaming else NvidiaLLMService
+    llm_kwargs: dict = {}
+    if runner_protocol(runner_args) == "realtime" and not streaming:
+        # A Realtime client waits for the response, so a request the endpoint never answers must not hang it:
+        # re-issue it once when it yields nothing in time. RTVI sessions keep Pipecat's defaults.
+        llm_kwargs = {
+            "retry_on_timeout": True,
+            "retry_timeout_secs": parse_env_float("REALTIME_LLM_RETRY_TIMEOUT_SECS", 15.0, min_value=1.0),
+        }
     llm = llm_service(
         api_key=nvidia_api_key(),
         base_url=base_url,
         settings=llm_settings,
+        **llm_kwargs,
     )
 
     tools_schema = None
