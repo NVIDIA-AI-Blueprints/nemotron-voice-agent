@@ -184,43 +184,14 @@ class DelegationTests(EngineCase):
             request for request in self.chat.requests if request["messages"][0]["content"].startswith("Look things up.")
         ]
         self.assertEqual(len(backend), 2)
-        self.assertTrue(
-            any(
-                message.get("role") == "assistant" and message.get("content") == proposal
-                for message in backend[1]["messages"]
-            )
+        delivered = "\n".join(row["content"] or "" for row in backend[1]["messages"] if row["role"] == "user")
+        self.assertIn(f"Earlier worker answer (reference only):\n{proposal}", delivered)
+        recorded_speech = (
+            f"Recorded conversation in this handoff\nAssistant: Let me check.\nAssistant: {worded}"
+            "\n\nCaller input in this handoff\nCaller: Yes, proceed."
         )
-        delivered = next(
-            message["content"]
-            for message in backend[1]["messages"]
-            if message.get("role") == "user" and "Caller: Yes, proceed." in str(message.get("content"))
-        )
-        receipts = [
-            json.loads(line.partition(": ")[2]) for line in delivered.splitlines() if line.startswith("Agent: ")
-        ]
-        completed = next(receipt for receipt in receipts if receipt["kind"] == "result")
-        self.assertEqual(
-            completed,
-            {
-                "line_id": played.number,
-                "kind": "result",
-                "playback_state": "complete",
-                "audio_started": True,
-                "recorded_sentence_prefix": worded,
-                "complete_conveyance": True,
-                "delegation_ids": [source],
-                "work_refs": [branch_ref],
-                "results": [result],
-            },
-        )
-        self.assertNotIn("16.63", json.dumps(completed))
-        self.assertLess(delivered.index(worded), delivered.index("Caller: Yes, proceed."))
-        self.assertTrue(
-            any(
-                receipt["kind"] == "lead_in" and receipt["recorded_sentence_prefix"] == "Let me check."
-                for receipt in receipts
-            )
-        )
+        self.assertIn(recorded_speech, delivered)
+        self.assertNotIn("recorded_sentence_prefix", delivered)
         remaining = self.engine.voice.heard_log.delegation_input()[0][0]["content"][0]["text"]
         self.assertNotIn(worded, remaining, "accepted input consumes the old presentation receipt once")
 
@@ -291,7 +262,8 @@ class DelegationTests(EngineCase):
         wording = messages[-1]
         self.assertEqual(wording["role"], "user")
         self.assertIn({"role": "user", "content": question}, messages[:-1])
-        self.assertTrue(wording["content"].startswith(PROMPTS.update_label + answer), wording["content"])
+        ready = json.dumps({"speech": answer})
+        self.assertEqual(wording["content"], f"<current_update>\n{PROMPTS.update_label}{ready}\n</current_update>")
         context = [(m["role"], m["content"], m["kind"]) for m in self.engine.voice.conversation()]
         self.assertIn(("user", question, "typed"), context)
         self.assertNotIn("caller", [kind for _, _, kind in context])
@@ -311,13 +283,8 @@ class DelegationTests(EngineCase):
         messages = self.chat.requests[1]["messages"]
         update = messages[-1]["content"]
         self.assertIn("Weather: sunny, 72 degrees.", update)
-        evidence, _ = json.JSONDecoder().raw_decode(messages[-2]["content"].partition("(presentation evidence: ")[2])
-        (lead_in,) = evidence
-        self.assertEqual((lead_in["state"], lead_in["recorded_sentence_prefix"]), ("heard", "One moment."))
-        self.assertNotIn("text", lead_in)
-        self.assertTrue(lead_in["audio_started"])
-        self.assertTrue(lead_in["complete_conveyance"])
-        self.assertEqual(lead_in["delegation_ids"], [created["id"]])
+        self.assertFalse(any("One moment." in message["content"] for message in messages))
+        self.assertTrue(update.startswith("<current_update>"))
         schema = self.chat.requests[1]["response_format"]["json_schema"]["schema"]
         self.assertEqual(schema["properties"]["action"]["enum"], ["speak"])
         self.assertEqual(len(self.chat.requests), 2)

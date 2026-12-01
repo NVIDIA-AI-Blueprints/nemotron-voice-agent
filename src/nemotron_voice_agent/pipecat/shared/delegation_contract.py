@@ -28,6 +28,8 @@ AppResultState = float | Literal["closed", "cancelled"]
 AppResultWindow = Callable[[str, str, AppResultState], None]
 APP_RESULT_WINDOW = "_nva_app_result_window"
 WORK_PROVENANCE_KEY = "_nva_work"
+WORK_STATUS_EVENT = "_nva_work_status"
+WORK_STATUS_REVISION = "_nva_work_status_revision"
 
 
 @dataclass(frozen=True)
@@ -39,10 +41,11 @@ class AppCallDelivery:
 
 
 class CallerContext(TypedDict):
-    """Caller text and playback evidence carried between the frontend and Core."""
+    """Caller text, playback evidence, and notes for the full transcript window."""
 
     caller_turns: list[tuple[int, str]]
     playback: list[dict]
+    notes: list[str]
 
 
 class SettleCallerTurn(Protocol):
@@ -58,8 +61,8 @@ def is_progress(item: dict) -> bool:
 
 
 def strip_provenance(event: Mapping[str, object]) -> dict:
-    """Copy a public event without its host-only work provenance."""
-    return {key: value for key, value in event.items() if key != WORK_PROVENANCE_KEY}
+    """Copy a public event without its host-only work state."""
+    return {key: value for key, value in event.items() if key not in (WORK_PROVENANCE_KEY, WORK_STATUS_REVISION)}
 
 
 @dataclass(frozen=True)

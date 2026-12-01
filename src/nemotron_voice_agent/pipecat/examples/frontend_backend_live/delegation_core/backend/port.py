@@ -11,6 +11,7 @@ worker sessions. :class:`AdapterSource` is one per core, :class:`BackendAdapter`
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, runtime_checkable
@@ -19,7 +20,7 @@ from nemotron_voice_agent.pipecat.shared.delegation_contract import is_progress
 
 if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import Texts
-    from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import CallerContext, ModelEndpoint
 
 # Who runs a call: the app (a function the request declared), the backend, or none (refused: its output says why).
 Route = Literal["app", "backend", "refused"]
@@ -34,7 +35,19 @@ Phase = Literal["commentary", "final_answer"]
 
 
 class DecisionRejected(ValueError):
-    """An invalid or incomplete decision attempt that failed before Core admitted an action."""
+    """An invalid decision that Core has not applied."""
+
+    def tool_output(self) -> str:
+        """Report refusal to the conductor without claiming any action ran."""
+        return json.dumps({"status": "rejected", "executed": False, "error": str(self)})
+
+
+class IncompleteDecision(DecisionRejected):
+    """A conductor turn ended before it could submit any action."""
+
+
+class ContextBudgetExceeded(RuntimeError):
+    """Required items cannot fit the worker's context budget."""
 
 
 class PlacementExpired(str):
@@ -72,6 +85,33 @@ class ToolSource(Protocol):
         A repeated ``call_id`` adds nothing a second time.
         Other exceptions after dispatch preserve uncertainty about effects already started.
         """
+
+
+@dataclass(frozen=True)
+class PlayedResult:
+    """Host evidence that a specific task publication played."""
+
+    task_id: str
+    item_id: str
+    sequence: int
+
+
+@dataclass(frozen=True)
+class ToolCallContext:
+    """The applied caller turn and completed publication evidence available to an application tool."""
+
+    task_id: str
+    caller_sequence: int | None
+    played_results: tuple[PlayedResult, ...] = ()
+    prior_publications: frozenset[str] = frozenset()
+
+
+@runtime_checkable
+class ContextualToolSource(ToolSource, Protocol):
+    """An application source that opts into host evidence at tool execution."""
+
+    async def execute_with_context(self, call_id: str, name: str, arguments: str, context: ToolCallContext) -> str:
+        """Execute with authoritative host context supplied separately from the model's arguments."""
 
 
 # A fresh set of the server tool sources, made by the root for each IM session.
@@ -173,6 +213,14 @@ class TaskContext(Protocol):
         Required extra items count against the same budget without joining history or becoming applied input.
         """
 
+    def check_history_fit(
+        self, extra: Sequence[dict], *, pending_calls: Sequence[dict] = (), unconfirmed_calls: Sequence[str] = ()
+    ) -> None:
+        """Fit extra input and pending call evidence without advancing the rendered view."""
+
+    def defer_unapplied_input(self) -> None:
+        """Finish a successful invocation and leave certainly unsent input for its exact successor."""
+
     def refresh_history(self, *, unconfirmed_calls: Sequence[str] = ()) -> None:
         """Reconcile recorded ancestry and actual late tool results before a delayed native prompt.
 
@@ -237,7 +285,7 @@ class TaskContext(Protocol):
         """Report that a call the backend ran ended; an ``unclear`` call's ``output`` says why, for the logs only."""
 
     def progress(self, text: str) -> None:
-        """Report activity that is not model text, such as a harness's plan: a progress note, never history."""
+        """Publish a caller-facing status authored by the runtime, separate from model text and plans."""
 
     def take_boundary_input(self) -> BoundaryInput:
         """Join the app's outputs to the conversation and hand over waiting steering: a safe point.
@@ -316,6 +364,14 @@ class ControlRun(BackendRun, Protocol):
     parent: BackendRun | None
 
 
+@runtime_checkable
+class SteeringPreflight(Protocol):
+    """A worker that must fit new input alongside its current request."""
+
+    def check_steering_input(self, items: Sequence[dict]) -> None:
+        """Validate pending input against this worker's retained view without applying it."""
+
+
 @dataclass(frozen=True)
 class Request:
     """One delegation's request, as a conductor reads it: an arrival, or a request a Work carries."""
@@ -349,7 +405,6 @@ class TaskSummary:
     stop: Literal["none", "stop_requested", "stopped", "unconfirmed"] = "none"
     answer_publication: Literal["none", "pending", "written", "superseded"] = "none"
     tool_results: tuple[dict, ...] = ()
-    tool_results_omitted: int = 0
     continues: str | None = None
     successor_task_id: str | None = None
     successor_work_id: str | None = None
@@ -391,9 +446,8 @@ class ConductorInput:
     conversation_ref: str | None = None
     last_ended_task: str | None = None
     control_actions: tuple[dict, ...] = ()
-    # Proven pre-admission rejection from the previous bounded attempt; not a provider failure or new caller input.
-    decision_rejection: str | None = None
     available_worker_slots: int | None = None
+    caller_context: Mapping[str, CallerContext] = field(default_factory=dict)
 
     def routing_targets(self) -> dict:
         """List the currently presented work that accepts a steer or can be continued."""
@@ -598,13 +652,16 @@ class ControlTools(Protocol):
 class Conductor(Protocol):
     """Selects placement actions while the Core owns their admission and execution."""
 
+    model_placement: bool
+
     async def decide(self, given: ConductorInput, place: Place) -> None:
         """Place decisions through ``place``, each awaited for its outcome text, then return.
 
         The IM calls it one at a time within a call; an arrival may cancel it once before it placed anything, and the
         conductor may let its agent finish that turn before it ends. A call's end cancels it without waiting, so a later
         call's ``decide()`` calls may start while it still runs. Concurrent ``place()`` calls apply in order, and one
-        after it ended is refused. Core owns bounded recovery and truthful failure of unresolved obligations.
+        after it ended is refused. Model conductors can repair a rejected tool call once using its refusal output.
+        Core can repeat an incomplete turn once when it has not admitted anything, and settles unresolved requests.
         The conductor never runs work itself.
         """
 
@@ -632,6 +689,14 @@ class BackendAdapter(Protocol):
 
     async def close(self) -> None:
         """Release the session's connections and its conductor."""
+
+
+@runtime_checkable
+class ResultFormatter(Protocol):
+    """A backend that can format a completed result in one isolated model call."""
+
+    async def format_result(self, model: str | None, payload: dict) -> dict | None:
+        """Return the completed response from a tools-disabled invocation, when available."""
 
 
 class AdapterSource(Protocol):

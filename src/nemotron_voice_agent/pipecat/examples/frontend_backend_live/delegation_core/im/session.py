@@ -9,7 +9,7 @@ import asyncio
 import contextvars
 import json
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -28,6 +28,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     ConductorInput,
     Decision,
     DecisionRejected,
+    IncompleteDecision,
     Outcome,
     PlacementExpired,
     Request,
@@ -41,8 +42,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import DelegationSettings, Texts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import (
     Conversation,
-    TaskHistory,
-    owed_outputs,
     with_ids,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.decisions import (
@@ -58,9 +57,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     compose,
     is_user_message,
     records_parts,
-    scoped_items,
     settings_for,
-    with_parts,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.notes import ProgressNotes
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.ownership import ResponseOwnership
@@ -80,10 +77,12 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     ResponseBook,
     ResponseStream,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.tools import WORK_LIFECYCLE_TOOLS
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+    CallerDialogue,
+    WorkerDraft,
     call_arguments,
     is_message,
-    message_text,
     validate_output_content,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import (
@@ -213,6 +212,7 @@ class IMSession:
         self.running: set[TaskRun] = set()
         self._capacity_change: asyncio.Future[None] | None = None
         self.parked: dict[str, Parked] = {}
+        self.expired_app_frames: dict[str, Parked] = {}
         self._app_result_window: AppResultWindow | None = None
         self.admitted = 0
         self._input_order: dict[str, int] = {}
@@ -267,12 +267,14 @@ class IMSession:
 
     @property
     def work_tools(self) -> tuple[str, ...]:
-        """The IM's work tools of every task: ``continue_after_call`` too when the work can outlive the call.
+        """The tools offered to regular workers under the selected conductor.
 
-        It can in a conversation that opted in, on a backend that runs more than one task at once, so a task slot stays
-        free for the call.
+        A parallel model conductor handles lifecycle requests. The steer rule leaves them for the worker to
+        interpret. After-call work needs an opted-in conversation and a free slot for the call.
         """
-        tools = ("cancel_work", "set_work_state", "caller_message", "resolve_questions")
+        tools: tuple[str, ...] = ("caller_message", "resolve_questions")
+        if not (self.backend.max_running > 1 and self.conductor.model_placement):
+            tools = (*WORK_LIFECYCLE_TOOLS, *tools)
         return (*tools, "continue_after_call") if self.continuable and self.backend.max_running > 1 else tools
 
     @property
@@ -416,8 +418,7 @@ class IMSession:
         for work in self.works.values():
             items += deepcopy(work.requested)
             for task in work.tasks:
-                if task.view is not None:
-                    items += task.record.without_superseded_answer(task.view.own())
+                items += task.conversation.public_items()
         return items
 
     def spawn(self, work: Coroutine) -> asyncio.Task:
@@ -476,7 +477,9 @@ class IMSession:
         delegation.call_generation = self._call_generation
         delegation.caller_excerpt = caller_excerpt
         if caller_context is not None and delegation.input and is_user_message(delegation.input[0]):
-            self._caller_context[delegation.input[0]["id"]] = deepcopy(caller_context)
+            item, context = delegation.input[0], deepcopy(caller_context)
+            self._caller_context[item["id"]] = context
+            delegation.input[0] = CallerDialogue(item, context)
         self.remember_input_order(delegation.input)
         stream = ResponseStream()
         self.book.open(delegation.id, stream, *self.response_settings(settings))
@@ -502,6 +505,10 @@ class IMSession:
         """Return a caller message's admission order when retained."""
         return self._input_order.get(message_id)
 
+    def caller_evidence(self, message_id: str) -> CallerContext | None:
+        """Read the observed transcript attached to a retained caller message."""
+        return self._caller_context.get(message_id)
+
     def remember_input_order(self, items: Sequence[dict]) -> None:
         """Record caller chronology on admission, independently of later per-task application order."""
         for item in items:
@@ -525,6 +532,10 @@ class IMSession:
         """Return a request's input as the ledger recorded it; none for a request the ledger forgot."""
         record = self.ledger.delegations.get(delegation_id)
         return deepcopy(record.input) if record is not None else []
+
+    def placement_items(self, sources: Sequence[str], extra: Sequence[dict] = ()) -> list[dict]:
+        """Read all caller input and retained clarification context for a placement."""
+        return [*deepcopy(list(extra)), *(item for source in sources for item in self.request_items(source))]
 
     def request_view(self, delegation_id: str, *, pending: bool = False) -> Request:
         """Return the full input and its separately retained caller excerpt for a job record."""
@@ -585,10 +596,9 @@ class IMSession:
     async def _decide(self) -> None:
         """Call ``decide()``, restarted once by an arrival before it placed anything; then place what it left.
 
-        Normal leftovers get one retry; questions remain until explicit resolution or ownership transfer.
+        Repeat a turn that ended before it could submit a decision. The conductor handles tool refusals.
         """
-        restarted, normal_rounds = False, 0
-        decision_rejection = None
+        restarted, attempt = False, 1
         self._placed_any = False
         while True:
             if not await self._placement_attached():
@@ -598,12 +608,10 @@ class IMSession:
             self._may_restart = not restarted
             self._decision_epoch += 1
             try:
-                given, cursor = self._conductor_input(given_ids, attempt=normal_rounds + 1)
+                given, cursor = self._conductor_input(given_ids, attempt=attempt)
             except Exception as failure:
                 error = failure
                 break
-            if decision_rejection is not None:
-                given = replace(given, decision_rejection=decision_rejection)
             call = self._call = object()
             attachment_epoch = self._attachment_epoch
             self.observe("im.routing.started", delegation_ids=given_ids)
@@ -625,17 +633,14 @@ class IMSession:
                 restarted = True
                 self.observe("im.decide.restarted", arrivals=len(self.arrivals))
                 continue
-            normal_rounds += 1
-            remaining = [d for d in given_ids if d in self.arrivals]
             if error is None:
                 self._cursor = cursor
-            repairable = error is None or isinstance(error, DecisionRejected) and not self._placed_any
-            if repairable and remaining and normal_rounds < 2 and not self.closed:
-                decision_rejection = str(error) if isinstance(error, DecisionRejected) else None
+            if attempt == 1 and isinstance(error, IncompleteDecision) and not self._placed_any and not self.closed:
+                attempt = 2
                 self.observe(
                     "im.decide.retry",
-                    delegation_ids=remaining,
-                    reason="unplaced" if error is None else "decision_rejected",
+                    delegation_ids=given_ids,
+                    reason="incomplete_decision",
                 )
                 continue
             break
@@ -774,6 +779,7 @@ class IMSession:
             last_ended_task=self._last_ended_task(),
             control_actions=self.control_view(),
             available_worker_slots=self.available_worker_slots(),
+            caller_context=self._caller_context.copy(),
         ), read_through
 
     def control_view(self) -> tuple[dict, ...]:
@@ -797,7 +803,7 @@ class IMSession:
         works = tuple(work.summary() for work in [*self.works.values(), *self.ended_works])
         return (*works, *self.retained_question_works({work.work_id for work in works}))
 
-    def task_results(self, task_id: str) -> tuple[tuple[dict, ...], int]:
+    def task_results(self, task_id: str) -> tuple[dict, ...]:
         """Expose bounded actual operation evidence for status without restarting the business worker."""
         actions = [
             action for action in self.ledger.actions.values() if action.task == task_id and action.runner != "im"
@@ -838,7 +844,7 @@ class IMSession:
                     "late_evidence": action.late_outcome is not None,
                 }
             )
-        return tuple(rows), len(actions) - len(selected)
+        return tuple(rows)
 
     def retained_question_works(self, shown: set[str]):
         """Expose unresolved thread questions beyond the recent-result presentation window."""
@@ -859,7 +865,6 @@ class IMSession:
                     if q.open and q.owner_task_id == task.id
                 )
                 if questions:
-                    results, omitted = self.task_results(task.id)
                     tasks.append(
                         TaskSummary(
                             task.id,
@@ -874,8 +879,7 @@ class IMSession:
                             questions=questions,
                             stop=task.stop.state,
                             answer_publication=task.answer_publication,
-                            tool_results=results,
-                            tool_results_omitted=omitted,
+                            tool_results=self.task_results(task.id),
                             continues=task.continues,
                             successor_task_id=task.successor_task_id,
                             successor_work_id=task.successor_work_id,
@@ -995,12 +999,10 @@ class IMSession:
         self._take(sources, self._given)
 
     def control_settled(self, sources: tuple[str, ...]) -> None:
-        """Revise each owner and complete ready responses outside a batch admission."""
-        for source in sources:
-            owner = self.ownership.owner(source)
-            owner.revision += 1
-            if not self._admitting_decision:
-                self.ownership.finish_owner(owner)
+        """Complete ready responses outside a batch admission."""
+        if not self._admitting_decision:
+            for source in sources:
+                self.ownership.finish_owner(self.ownership.owner(source))
 
     def can_publish_lifecycle(self, source: str, *, retain_for_reconnect: bool) -> bool:
         """Check whether a lifecycle update still belongs to this call and an open response."""
@@ -1172,6 +1174,82 @@ class IMSession:
         ``continues`` names the ended Work or task whose thread it continues; ``None`` begins a new thread.
         ``input_items`` retains an exact unapplied payload, including clarification and control evidence.
         """
+        work, predecessors = self._draft_work(
+            delegations,
+            briefs,
+            continues,
+            extra=extra,
+            settings=settings,
+            input_items=input_items,
+            worker_scopes=worker_scopes,
+        )
+        record = work.record
+        self.ledger.register_work(record)
+        self.works[record.id] = work
+        self.ownership.register(work, predecessors)
+        work.start_barrier = start_barrier
+        for task, source_task in zip(work.tasks, predecessors, strict=True):
+            if source_task is not None:
+                source_task.successor_task_id, source_task.successor_work_id = task.task_id, work.id
+                if source_task.answer_publication == "pending":
+                    self.supersede_answer(source_task)
+                task.presentation.inherit(source_task)
+                task.record.unresolved_input_order = source_task.unresolved_input_order
+        tasks = tuple(task.id for task in record.tasks)
+        for delegation in delegations:
+            joined = self.ledger.delegations[delegation]
+            if joined.placements and record.continues is not None:
+                joined.placements = tuple(
+                    Placement(record.id, tasks)
+                    if target.work == record.continues or record.continues in target.tasks
+                    else target
+                    for target in joined.placements
+                )
+                joined.work, joined.tasks = joined.placements[0].work, joined.placements[0].tasks
+            else:
+                joined.placements = (*joined.placements, Placement(record.id, tasks))
+                joined.work, joined.tasks = joined.placements[0].work, joined.placements[0].tasks
+        work.take_over_at_start(delegations[1:])
+        fence_order = max(self._failed_frontend_input_order, unresolved_input_order)
+        if fence_order:
+            for task in work.tasks:
+                task.fence_unresolved_input(fence_order)
+        work.begin()
+        return work
+
+    def check_work_input(
+        self,
+        sources: tuple[str, ...],
+        specs: tuple[TaskSpec, ...],
+        extra: tuple[dict, ...],
+        worker_scopes: tuple[tuple[InputScope, ...], ...],
+        *,
+        offset: int,
+    ) -> None:
+        """Fit each proposed worker's first model request without admitting the work or changing its predecessor."""
+        work, predecessors = self._draft_work(sources, specs, extra=extra, worker_scopes=worker_scopes, offset=offset)
+        work.requests[:] = sources
+        work.record.move("running")
+        work.input = deepcopy(work.requested)
+        for task, predecessor in zip(work.tasks, predecessors, strict=True):
+            task.record.move("running")
+            if predecessor is not None:
+                task.presentation.inherit(predecessor, preview=True)
+            task.record_initial_input(preview=True)
+            self.start_task_history(task)
+
+    def _draft_work(
+        self,
+        delegations: Sequence[str],
+        briefs: Iterable[str | TaskSpec],
+        continues: str | None = None,
+        *,
+        extra: Sequence[dict] = (),
+        settings: dict | None = None,
+        input_items: Sequence[dict] | None = None,
+        worker_scopes: tuple[tuple[InputScope, ...], ...] = (),
+        offset: int = 0,
+    ) -> tuple[WorkRun, list[Task | None]]:
         newest = self.ledger.delegations[delegations[-1]]
         specs = [spec if isinstance(spec, TaskSpec) else TaskSpec(spec) for spec in briefs]
         for spec in specs:
@@ -1208,15 +1286,16 @@ class IMSession:
         ids = [task.id for task in predecessors if task is not None]
         if len(ids) != len(set(ids)):
             raise ValueError("A thread can have only one successor in a Work")
-        record = self.ledger.new_work(
+        record = self.ledger.draft_work(
             delegations[:1],
             deepcopy(newest.settings if settings is None else settings),
             tuple(spec.brief for spec in specs),
+            offset=offset,
         )
         if len(predecessors) == 1 and predecessors[0] is not None:
             continues = predecessors[0].id
         record.continues = continues
-        focused = self.backend.max_running > 1 and getattr(self.conductor, "model_placement", True)
+        focused = self.backend.max_running > 1 and self.conductor.model_placement
         for index, task in enumerate(record.tasks):
             task.history_mode = "focused" if focused or (specs and specs[index].verifies is not None) else "shared"
             predecessor = predecessors[index]
@@ -1230,70 +1309,23 @@ class IMSession:
             )
             if task.verifies is not None:
                 task.history_mode = "focused"
-        work = self.works[record.id] = WorkRun(self, record)
-        work.start_barrier = start_barrier
-        work.requested[:0] = deepcopy(list(extra))
-        for task, source_task in zip(work.tasks, predecessors, strict=True):
-            task.initial_requested[:0] = deepcopy(list(extra))
-            if source_task is not None:
-                source_task.successor_task_id, source_task.successor_work_id = task.task_id, work.id
-                if source_task.answer_publication == "pending":
-                    self.supersede_answer(source_task)
-                task.presentation.inherit(source_task)
-                task.record.unresolved_input_order = source_task.unresolved_input_order
-                for question in source_task.questions:
-                    if question.open and question.owner_task_id == source_task.id:
-                        if question.dispatch == "pending":
-                            question.dispatch = "dropped"
-                        question.previous_owners = (*question.previous_owners, question.owner_task_id)
-                        question.owner_task_id = task.task_id
-                        task.record.questions.append(question)
-                        task.presentation.refresh_question_summary()
-                        source_task.question = None
-                        task.trace(
-                            "im.question.transferred",
-                            question_id=question.id,
-                            origin_task_id=source_task.id,
-                            owner_task_id=task.task_id,
-                        )
-        tasks = tuple(task.id for task in record.tasks)
-        for delegation in delegations:
-            joined = self.ledger.delegations[delegation]
-            if joined.placements and continues is not None:
-                joined.placements = tuple(
-                    Placement(record.id, tasks) if target.work == continues or continues in target.tasks else target
-                    for target in joined.placements
-                )
-                joined.work, joined.tasks = joined.placements[0].work, joined.placements[0].tasks
-            else:
-                joined.placements = (*joined.placements, Placement(record.id, tasks))
-                joined.work, joined.tasks = joined.placements[0].work, joined.placements[0].tasks
-        work.take_over_at_start(delegations[1:])
-        if input_items is not None:
-            work.requested = deepcopy(list(input_items))
-            for task in work.tasks:
-                task.initial_requested = deepcopy(list(input_items))
+        work = WorkRun(self, record)
+        work.requested = (
+            self.placement_items(delegations, extra) if input_items is None else deepcopy(list(input_items))
+        )
+        for task in work.tasks:
+            task.initial_requested = deepcopy(work.requested)
+            task.request_ids = list(delegations)
         if worker_scopes:
             for task, scopes in zip(work.tasks, worker_scopes, strict=True):
                 if scopes:
                     task.initial_scopes = scopes
                     task.history_mode = task.record.history_mode = "focused"
-        fence_order = max(self._failed_frontend_input_order, unresolved_input_order)
-        if fence_order:
-            for task in work.tasks:
-                task.fence_unresolved_input(fence_order)
-        work.begin()
-        return work
+        return work, predecessors
 
-    def work_input(self, work: WorkRun) -> list[dict]:
-        """Return a starting Work's input as its tasks read it: its requests, the work records in the newest."""
-        return with_parts(work.requested, *self.records_parts(exclude=work))
-
-    def records_parts(
-        self, exclude: WorkRun | None = None, joining: Mapping[str, Sequence[str]] | None = None
-    ) -> tuple[str, ...]:
+    def records_parts(self, exclude: WorkRun | None = None) -> tuple[str, ...]:
         """Return the work records block and the closing line, as a request's extra parts; none with no record."""
-        return records_parts(self.texts.records_block, self.texts.closing_line, self.records(exclude, joining))
+        return records_parts(self.texts.records_block, self.texts.closing_line, self.records(exclude))
 
     def retained_thread(self, task_id: str | None) -> list[dict] | None:
         """Return model-facing thread evidence, omitting a superseded final by its original item identity."""
@@ -1303,62 +1335,31 @@ class IMSession:
         record = self.ledger.tasks.get(task_id)
         return record.without_superseded_answer(history) if record is not None and history is not None else history
 
-    def history_for(self, work: WorkRun, task: TaskRun) -> TaskHistory:
-        """Return a starting task's view: the conversation's window, its Work's input, its brief, what joined before."""
-        _, window = self.conversation.window()
-        ancestor = self.retained_thread(task.continues or task.record.verifies) or []
-        initial = scoped_items(task.initial_requested, task.initial_scopes)
-        pending = scoped_items(task.pending, task.pending_scopes)
-        if task.history_mode == "focused":
-            window = []
-            records = json.dumps(work.record_line(task=task), ensure_ascii=False)
-            prefix = [*ancestor, *with_parts(initial, self.texts.records_block.format(records=records))]
-        else:
-            prefix = [*window, *work.input]
-        view = TaskHistory(prefix, self.settings.context_tokens, self.settings.tool_output_chars, self.texts.cut_output)
-        task.thread_items = deepcopy([*ancestor, *initial])
-        task.ancestor_size = len(ancestor)
-        if task.brief and not task.initial_scopes:
-            brief = task.assignment_message()
-            view.join([brief])
-            task.thread_items.append(deepcopy(brief))
-        view.join(pending)
-        task.thread_items.extend(deepcopy(pending))
-        return view
+    def start_task_history(self, task: TaskRun) -> None:
+        """Prepare a stateful task's first model view."""
+        task.conversation.start_stateful(task.work.input)
 
-    def instruction_notes(self) -> tuple[str, ...]:
+    def instruction_notes(self, task: BackendTask | None = None) -> tuple[str, ...]:
         """Return what the IM adds to every task's instructions, in order: the caller, voice and format notes."""
-        return (self.caller_note, self.voice_note, self.result_format.note)
+        explicit_format = task is not None and (task.options.get("text") or {}).get("format")
+        return (self.caller_note, self.voice_note, "" if explicit_format else self.result_format.note)
 
     def response_settings(self, settings: dict | None) -> tuple[str, str | None]:
         """Return what a request's response reports: its model, and its instructions as the IM composes them."""
         task = settings_for(settings or {}, self.defaults)
-        return task.model, compose(task.instructions, *self.instruction_notes())
+        return task.model, compose(task.instructions, *self.instruction_notes(task))
 
-    def records(self, exclude: WorkRun | None = None, joining: Mapping[str, Sequence[str]] | None = None) -> list[dict]:
-        """Return the work records: the newest ended Works, then every open one.
+    def records(self, exclude: WorkRun | None = None) -> list[dict]:
+        """Return the work records: the newest ended Works, then every open one."""
+        works = [work for work in self.works.values() if exclude is None or work.id != exclude.id]
+        return [work.record_line() for work in [*self.ended_works, *works]]
 
-        ``joining`` names, by Work, the requests that join it with the steer being read.
-        """
-        works = [work for work in self.works.values() if work is not exclude]
-        return [work.record_line((joining or {}).get(work.id, ())) for work in [*self.ended_works, *works]]
-
-    def commentary(self, task: TaskRun, message: dict) -> None:
-        """Write a backend message that is not the task's answer as a progress note."""
-        text = message_text(message)
-        if text.strip():
-            task.record.progress = text
-            if task.stop_reason is None:
-                self.notes.note(
-                    task.work.carrier,
-                    text,
-                    self.ownership.attribution(task.work, task_ref=task.task_id),
-                    hold=self.ownership.managed(task.work) and not task.work.unheard(),
-                    eligible=task.publication_guard(),
-                )
+    def commentary(self, task: TaskRun, message: dict) -> dict:
+        """Keep ordinary nonfinal model text in worker history during Live work."""
+        return WorkerDraft(message)
 
     def progress(self, task: TaskRun, text: str) -> None:
-        """Write a task's activity that is not model text as a progress note."""
+        """Publish a caller-facing status explicitly authored by the backend runtime."""
         if task.stop_reason is None:
             self.notes.note(
                 task.work.carrier,
@@ -1374,15 +1375,7 @@ class IMSession:
 
     def task_ended(self, task: TaskRun, *, continue_pending: bool = False) -> None:
         """Save the ended task's thread and carry its unapplied input to one exact successor."""
-        history = Conversation(self.settings.context_tokens, self.settings.tool_output_chars, self.texts.cut_output)
-        history.join(
-            [
-                *task.thread_items,
-                *owed_outputs(task.thread_items, self.texts.owed_output, task.outputs),
-                *task.control_items,
-            ]
-        )
-        self.thread_history[task.task_id] = history.window()[1]
+        self.thread_history[task.task_id] = task.conversation.retained()
         pending = task.unapplied() if continue_pending else []
         stale = [
             waiting
@@ -1497,9 +1490,9 @@ class IMSession:
             if any(q.open and q.owner_task_id == task.id for task in work.tasks for q in task.questions)
         }
         execution_owners = {
-            owner for work in self.works.values() for task in work.tasks for owner in task.execution_owners
+            owner for work in self.works.values() for task in work.tasks for owner in task.conversation.execution_owners
         }
-        execution_owners.update(owner for task in self.running for owner in task.execution_owners)
+        execution_owners.update(owner for task in self.running for owner in task.conversation.execution_owners)
         needed.update(task.work for key, task in self.ledger.tasks.items() if key in execution_owners)
         needed.update(task.work_id for task in self.running)
         sources = {
@@ -1518,6 +1511,11 @@ class IMSession:
         for delegation in [d for d in self.incoming if d not in self.ledger.delegations]:
             del self.incoming[delegation]
         self.ownership.prune()
+        self.expired_app_frames = {
+            call_id: frame
+            for call_id, frame in self.expired_app_frames.items()
+            if frame.work.id in self.ledger.works or self.ownership.owed_output(frame.delegation_id)
+        }
         needed_inputs = {item.get("id") for record in self.ledger.delegations.values() for item in record.input}
         needed_inputs.update(
             item.get("id") for row in self.clarifications.values() if row["state"] == "waiting" for item in row["input"]
@@ -1538,7 +1536,7 @@ class IMSession:
                     for item in waiting.batch.items
                     if is_user_message(item)
                 )
-                if task.view is None:
+                if not task.conversation.started:
                     needed_inputs.update(
                         item.get("id") for item in (*task.initial_requested, *task.pending) if is_user_message(item)
                     )
@@ -1640,15 +1638,7 @@ class IMSession:
             task.record_step(call_id, outcome)
             item = {"type": "function_call_output", "call_id": call_id, "output": "" if output is None else output}
             task.outputs[call_id] = item
-            for index, old in enumerate(task.thread_items):
-                if old.get("type") == "function_call_output" and old.get("call_id") == call_id:
-                    task.thread_items[index] = item
-                    break
-            else:
-                if any(
-                    old.get("type") == "function_call" and old.get("call_id") == call_id for old in task.thread_items
-                ):
-                    task.thread_items.append(item)
+            task.conversation.record_output(item)
             if task.ended:
                 self.task_ended(task)
 
@@ -1734,6 +1724,11 @@ class IMSession:
             unsent = all(self.ledger.actions[key].app_delivered is False for key in parked.calls)
             self._set_app_window(parked, "cancelled" if stop_state == "cancelled" and unsent else "closed")
 
+    def retain_expired_app_frame(self, parked: Parked) -> None:
+        """Keep a timed-out app frame so late results can unblock its unaffected siblings."""
+        if self.ownership.owner(parked.delegation_id).composed:
+            self.expired_app_frames.update(dict.fromkeys(parked.calls, parked))
+
     def check_retained_app_call(self, call_id: str) -> tuple[RetainedAppCall, Admission | None]:
         """Revalidate a Core publication that the transport confirms it has never queued for delivery."""
         if self.closed or self.detached or not self.attachment_ready:
@@ -1817,7 +1812,7 @@ class IMSession:
         if not results:
             return self._accept(items, delegation_id, settings, deepcopy(settings or {}))
         outputs = self._function_outputs(results)
-        expired = {self.ownership.expired[call_id] for call_id in outputs if call_id in self.ownership.expired}
+        expired = {self.expired_app_frames[call_id] for call_id in outputs if call_id in self.expired_app_frames}
         recovering = [frame for frame in expired if self.ownership.owed_output(frame.delegation_id)]
         if recovering and messages:
             raise ValueError(
@@ -1826,7 +1821,7 @@ class IMSession:
         parked = {self.parked[call_id] for call_id in outputs if call_id in self.parked}
         if not parked:
             if recovering:
-                if len(expired) != 1 or any(call_id not in self.ownership.expired for call_id in outputs):
+                if len(expired) != 1 or any(call_id not in self.expired_app_frames for call_id in outputs):
                     raise ValueError("The results answer calls of more than one response")
                 (frame,) = expired
                 if set(outputs) != set(frame.calls):
@@ -1834,9 +1829,9 @@ class IMSession:
                         "Return the output of every function call before response.create",
                         FUNCTION_CALL_OUTPUTS_REQUIRED,
                     )
-                if frame not in self.ownership.expired_consumed:
+                if not frame.late_result_consumed:
                     self._record_late_app_outputs(outputs)
-                    self.ownership.expired_consumed.add(frame)
+                    frame.late_result_consumed = True
                     stream = ResponseStream()
                     record = self.ledger.delegations[frame.delegation_id]
                     self.book.open(frame.delegation_id, stream, *self.response_settings(record.settings))
@@ -1871,6 +1866,10 @@ class IMSession:
                 logger.warning("App output step {} failed ({})", type(step).__name__, type(error).__name__)
                 continue
             outputs = rendered
+        for call_id, output in outputs.items():
+            action = self.ledger.actions[call_id]
+            if output["output"] != action.output:
+                action.worker_output = deepcopy(output["output"])
         # Typed messages with the outputs count as a new request.
         if messages:
             self.admitted += 1

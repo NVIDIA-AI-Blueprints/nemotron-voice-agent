@@ -33,6 +33,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.permissions import (
     Reject,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
 from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.delegation_core.harness.doubles import (
     AGENT_BLOCKS,
@@ -286,6 +287,21 @@ class RestrictedExecutionTests(IMCase):
         )
         task = im.works["W1"].tasks[0]
         return source, im, task, initial
+
+    async def test_native_result_repair_uses_the_configured_model_without_tools(self):
+        speech, display = "Tea is available.", "Pickup counter."
+        provider = ScriptedProvider(text_round(json.dumps({"speak": speech, "display": display})), endpoint=ENDPOINT)
+        _, adapter = self.harness(provider, RecordingTools(("lookup",)))
+        im = self.session(adapter, result_format=SpeakDisplay())
+        response = im.admit(ask("Check tea."), delegation_id="D1", settings={"model": "requested/model"})
+        await until(
+            lambda: im.works and (run := im.works["W1"].tasks[0].run) is not None and run.foreground.turn is not None
+        )
+        worker = im.works["W1"].tasks[0].run.session
+        worker.answer(1, "answer", f"{speech}\n{display}")
+        self.assertEqual(answers(await read_all(response.stream, timeout=2)), [speech])
+        (repair,) = provider.payloads
+        self.assertEqual((repair["model"], repair["tools"], repair["tool_choice"]), (None, [], "none"))
 
     async def test_held_application_stop_runs_only_core_tools_and_preserves_the_original_result_owner(self):
         provider = ScriptedProvider(call_round("cancel_work", {}, "stop_control"), endpoint=ENDPOINT)

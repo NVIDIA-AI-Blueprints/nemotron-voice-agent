@@ -76,7 +76,7 @@ class SpeechConfig(StrictModel):
     # A pause this long ends the turn, whatever Smart Turn judged.
     turn_silence_seconds: Seconds = 1.2
     # The words that start the caller's turn while the bot speaks.
-    interrupt_min_words: WholeNumber = 2
+    interrupt_min_words: WholeNumber = 1
 
 
 class LiveConfig(StrictModel):

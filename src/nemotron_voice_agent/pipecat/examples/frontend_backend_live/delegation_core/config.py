@@ -110,7 +110,7 @@ class DelegationSettings(Settings):
     # The most conversations whose work still runs after their call, at once; a further continue_after_call is refused.
     # A kept conversation whose work has ended does not count: it holds only memory until its keep time ends.
     max_after_call_conversations: WholeNumber = 8
-    # A name in texts.result_formats: plain, or speak_display (a show item, then the answer to speak).
+    # A name in texts.result_formats: plain or speak_display.
     result_format: Text = "plain"
     # The server label of the show item; the root hands it to the frontend too.
     display_label: Text = "delegation_core"
@@ -132,6 +132,7 @@ class Texts(Settings):
     caller_note: StrictStr
     voice_note: StrictStr
     result_formats: dict[str, StrictStr]
+    result_repair_note: StrictStr = ""
     handover_line: Text
     cancelled_line: Text
     unconfirmed_line: Text

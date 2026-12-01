@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
     Attribution,
     Binding,
-    Obligation,
+    OwnerState,
     Provenance,
+    TaskFact,
     decode_provenance,
 )
 
@@ -22,21 +24,10 @@ class OwnerView:
     """The newest host snapshot of one canonical Core output owner."""
 
     revision: int
-    obligations: tuple[Obligation, ...]
+    state: OwnerState
     disposition: str | None = None
-
-    @property
-    def branches(self) -> frozenset[str]:
-        """Return the real output branches this owner has owed, including transferred ones."""
-        return frozenset(row.branch_ref for row in self.obligations if row.branch_ref is not None)
-
-    @property
-    def pending(self) -> bool:
-        """Whether a delivery, computation, or publication obligation remains."""
-        return any(
-            row.state in ("pending", "active") or row.delivery_pending or row.publication_pending
-            for row in self.obligations
-        )
+    tasks: tuple[TaskFact, ...] | None = None
+    task_bindings: frozenset[tuple[str, int]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -68,7 +59,8 @@ class WorkOwnership:
 
     @staticmethod
     def _owner(owners: dict[str, OwnerView], owner_ref: str, proposed: OwnerView) -> None:
-        if proposed.disposition and proposed.pending:
+        """Merge a settlement while retaining the newest owner state."""
+        if proposed.disposition and proposed.state.pending:
             raise ValueError("A settled work owner cannot retain pending obligations")
         current = owners.get(owner_ref)
         if current is None:
@@ -78,19 +70,19 @@ class WorkOwnership:
             raise ValueError("Contradictory work owner settlement")
         disposition = current.disposition or proposed.disposition
         newest = proposed if proposed.revision > current.revision else current
-        if disposition and newest.pending:
+        if disposition and newest.state.pending:
             raise ValueError("A settled work owner cannot regain pending obligations")
-        if proposed.revision > current.revision:
-            owners[owner_ref] = OwnerView(proposed.revision, proposed.obligations, disposition)
-        elif proposed.revision == current.revision:
-            if proposed.obligations != current.obligations:
+        if proposed.revision == current.revision:
+            if proposed.state != current.state or (
+                proposed.tasks is not None
+                and current.tasks is not None
+                and (proposed.tasks, proposed.task_bindings) != (current.tasks, current.task_bindings)
+            ):
                 raise ValueError("Contradictory work owner snapshot at the same revision")
-            if proposed.disposition and not current.disposition:
-                owners[owner_ref] = proposed
-        elif proposed.disposition and not current.disposition:
-            # A settlement can overtake an older stream, or itself arrive late.
-            # Its immutable disposition does not replace newer obligation facts.
-            owners[owner_ref] = OwnerView(current.revision, current.obligations, disposition)
+            if current.tasks is None and proposed.tasks is not None:
+                newest = proposed
+        if newest is not current or disposition != current.disposition:
+            owners[owner_ref] = replace(newest, disposition=disposition)
 
     def apply(self, delegation_id: str, event: Mapping, response_id: str | None) -> Provenance | None:
         """Validate a complete event before changing any remembered ownership fact."""
@@ -131,23 +123,32 @@ class WorkOwnership:
                 bindings[proposed.branch_ref] = proposed
             elif proposed.revision == current.revision and proposed != current:
                 raise ValueError("Contradictory work binding at the same revision")
-        self._owner(owners, provenance.owner_ref, OwnerView(provenance.owner_revision, provenance.obligations))
+        own_bindings = {
+            row.branch_ref: row.revision for row in provenance.bindings if row.owner_ref == provenance.owner_ref
+        }
+        if any(row.branch_ref not in own_bindings for row in provenance.tasks or ()):
+            raise ValueError("Work task status lacks a binding to its reporting owner")
+        task_bindings = frozenset((row.branch_ref, own_bindings[row.branch_ref]) for row in provenance.tasks or ())
+        self._owner(
+            owners,
+            provenance.owner_ref,
+            OwnerView(provenance.owner_revision, provenance.state, tasks=provenance.tasks, task_bindings=task_bindings),
+        )
         for settlement in provenance.owner_settlements:
             self._owner(
                 owners,
                 settlement.owner_ref,
-                OwnerView(settlement.owner_revision, settlement.obligations, settlement.disposition),
+                OwnerView(settlement.owner_revision, settlement.state, settlement.disposition),
             )
-        relevant = (provenance.obligations, *(row.obligations for row in provenance.owner_settlements))
-        if any(row.branch_ref is not None and row.branch_ref not in bindings for rows in relevant for row in rows):
-            raise ValueError("A work obligation names an unannounced output branch")
-        own_bindings = {row.branch_ref for row in provenance.bindings if row.owner_ref == provenance.owner_ref}
+        relevant = (provenance.state, *(row.state for row in provenance.owner_settlements))
+        if any(branch not in bindings for state in relevant for branch in state.branches):
+            raise ValueError("A work owner names an unannounced output branch")
         if any(row.branch_ref not in own_bindings for row in provenance.request_sources):
             raise ValueError("Work request sources lack a binding to their reporting owner")
 
         attribution = provenance.item_attribution
-        composite = {owner for owner, view in owners.items() if len(view.branches) > 1}
-        if len({row.branch_ref for row in provenance.obligations if row.branch_ref is not None}) > 1:
+        composite = {owner for owner, view in owners.items() if len(view.state.branches) > 1}
+        if len(provenance.state.branches) > 1:
             composite.add(provenance.owner_ref)
         has_scope = attribution is not None or provenance.source_item
         if (
@@ -215,6 +216,26 @@ class WorkOwnership:
         binding = self.bindings.get(branch_ref)
         return self.transport(binding.owner_ref) if binding is not None else None
 
+    def tasks_for(self, branch_ref: str) -> tuple[TaskFact, ...]:
+        """Return tasks for the branch's current binding revision."""
+        binding = self.bindings.get(branch_ref)
+        owner = self.owners.get(binding.owner_ref) if binding is not None else None
+        if owner is None or (branch_ref, binding.revision) not in owner.task_bindings:
+            return ()
+        return tuple(row for row in owner.tasks or () if row.branch_ref == branch_ref)
+
+    def continuations(self) -> tuple[Binding, ...]:
+        """Read direct continuation links in predecessor order, even when replay arrived out of order."""
+        links = {
+            ref: binding.predecessors
+            for ref, binding in self.bindings.items()
+            if binding.predecessors or binding.predecessor_items
+        }
+        try:
+            return tuple(self.bindings[ref] for ref in TopologicalSorter(links).static_order() if ref in links)
+        except CycleError:
+            return ()
+
     def prune(
         self,
         delegation_ids: Collection[str],
@@ -239,12 +260,12 @@ class WorkOwnership:
             visited.add(owner)
             view = self.owners.get(owner)
             if view is not None:
-                successors = {row.to_owner_ref for row in view.obligations if row.to_owner_ref is not None}
+                successors = set(view.state.successors)
                 kept.update(successors)
                 pending.extend(successors - visited)
         branches = set(branch_refs)
         branches.update(
-            branch for owner in kept if (view := self.owners.get(owner)) is not None for branch in view.branches
+            branch for owner in kept if (view := self.owners.get(owner)) is not None for branch in view.state.branches
         )
         self.owners = {owner: view for owner, view in self.owners.items() if owner in kept}
         self.bindings = {branch: binding for branch, binding in self.bindings.items() if branch in branches}

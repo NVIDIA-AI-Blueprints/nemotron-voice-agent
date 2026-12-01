@@ -9,6 +9,7 @@ import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import httpx
 from openai import AsyncOpenAI
@@ -27,8 +28,16 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import sanitize_response_event
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import OwnerState, decode_provenance
+from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import (
+    BackendEventRelay,
+    sanitize_response_event,
+)
+from nemotron_voice_agent.pipecat.shared.delegation_contract import (
+    WORK_STATUS_EVENT,
+    WORK_STATUS_REVISION,
+    ModelEndpoint,
+)
 from tests.unit.pipecat.core_helpers import chunk, tool_fragment
 from tests.unit.pipecat.delegation_core.helpers import (
     CORE_SETTINGS,
@@ -118,7 +127,7 @@ async def capture_single_flow(kind):
         adapters={**ADAPTERS, "llm": lambda: Source},
     )
     service = ResponsesService(core.session, stateless_session=core.one_shot_session, backend=core)
-    local = LocalResponsesClient(service, close_seconds=core.close_seconds, close_core=core.aclose)
+    local = LocalResponsesClient(service, close_seconds=core.close_seconds, close_core=core.aclose, work_status=True)
     try:
         conversation = (await local.create_conversation({}))["id"]
         assert service.sessions[conversation].backend.max_running == 1
@@ -132,10 +141,19 @@ async def capture_single_flow(kind):
         second = await read_all(await local.create_response({**params, "input": app_outputs(first, '{"tea":"green"}')}))
         history = (await local.list_conversation_items(conversation))["data"]
         events = [*first, *second]
+        public = []
+
+        async def emit_paced(_kind, *, event, **_fields):
+            public.append(event)
+            return True
+
+        relay = BackendEventRelay(SimpleNamespace(emit_paced=emit_paced), None)
+        for event in events:
+            await relay.publish("D1", event)
         return {
             "requests": requests,
             "history": history,
-            "public": [sanitize_response_event(e) for e in events],
+            "public": public,
         }, events
     finally:
         await local.aclose()
@@ -232,7 +250,7 @@ class PublicBoundaryTests(IMCase):
                     len(adapter.runs) == 2
                     and pumps[0].done()
                     and (view := voice.reader.ownership.view("D2")) is not None
-                    and view.pending
+                    and view.state.pending
                 ),
                 "accepted continuation, old terminal, and observed successor responsibility",
             )
@@ -241,17 +259,11 @@ class PublicBoundaryTests(IMCase):
             self.assertEqual(im.ledger.delegations["D1"].state, "answered")
             terminal = frames["D1"][-1]
             self.assertEqual(terminal["type"], "response.completed")
-            proof = terminal[PRIVATE]
-            self.assertTrue(proof["obligations"])
-            self.assertTrue(
-                all(
-                    row["state"] == "settled"
-                    and row["terminal_outcome"] == "answered"
-                    and not (row["delivery_pending"] or row["publication_pending"])
-                    for row in proof["obligations"]
-                )
-            )
-            self.assertEqual(len({row["branch_ref"] for row in proof["obligations"]}), 1)
+            state = decode_provenance(terminal).state
+            self.assertTrue(state.answered)
+            self.assertFalse(state.pending)
+            self.assertEqual(state.branches, (old_work.branch_ref,))
+            self.assertEqual(state.settled, state.branches)
             self.assertNotIn("D1", voice.reader.open)
             self.assertFalse(voice.reader.ownership.is_composite("D1"))
             self.assertEqual(
@@ -260,7 +272,7 @@ class PublicBoundaryTests(IMCase):
             )
             self.assertFalse(any(kind == "delegation.taker" for kind, _ in reader_events))
             self.assertIn("D2", voice.reader.open)
-            self.assertTrue(voice.reader.ownership.view("D2").pending)
+            self.assertTrue(voice.reader.ownership.view("D2").state.pending)
             self.assertFalse(pumps[1].done(), "the successor still owns its independent computation")
             self.assertFalse(any(getattr(item, "answers", False) for item in voice.owed))
             self.assertFalse(any(getattr(item, "kind", None) == LineKind.NOTICE for item in voice.owed))
@@ -304,34 +316,33 @@ class PublicBoundaryTests(IMCase):
             mcp_call,
             mcp_started,
         )
-        from tests.unit.pipecat.frontend_backend_live.test_work_ownership import edge, response_opened, snapshot, tagged
+        from tests.unit.pipecat.frontend_backend_live.test_work_ownership import response_opened, snapshot, tagged
 
         reading = Reading("D1", "D2")
         self.addCleanup(reading.reader.close)
         gateway = ServerDelegation(object())
         gateway.retain_attachments()
         gateway.listen(reading.reader)
-        original = snapshot("D1", "r1", bindings=[Binding("A", "D1", 0)], obligations=[edge("A", owner="D1")])
+        original = snapshot("D1", "r1", bindings=[Binding("A", "D1", 0)])
         attributed = replace(original, item_attribution=Attribution("A", "D1", 0))
         for event in (
             *response_opened(original),
             tagged(mcp_started("fixture", "lookup", "old-call"), attributed),
         ):
             gateway.mailbox.record("D1", event).forwarded = True
-        failure = replace(edge("A", owner="D1", state="settled"), terminal_outcome="failed", stop_outcome="unconfirmed")
+        failure = OwnerState(("A",), settled=("A",), failed=("A",))
         newer = snapshot(
             "D2",
             "r2",
             bindings=[Binding("B", "D2", 0)],
-            obligations=[edge("B", owner="D2")],
-            settlements=(OwnerSettlement("D1", 2, "failed", (failure,)),),
+            settlements=(OwnerSettlement("D1", 2, "failed", failure),),
         )
         for event in response_opened(newer):
             gateway.mailbox.record("D2", event).forwarded = forwarded
         gateway.mailbox.record(
             "D1", tagged(mcp_call("fixture", "lookup", "old-call", output="late backend fact"), attributed)
         )
-        gateway.mailbox.record("D1", tagged(failed("r1"), replace(original, owner_revision=2, obligations=(failure,))))
+        gateway.mailbox.record("D1", tagged(failed("r1"), replace(original, owner_revision=2, state=failure)))
         before = deepcopy([entry.event for entry in gateway.mailbox.entries])
         await gateway.resume_attachment()
         self.assertEqual([entry.event for entry in gateway.mailbox.entries], before)
@@ -358,35 +369,22 @@ class PublicBoundaryTests(IMCase):
             voice.reader.on_delegation_event("D1", event)
         [current] = voice._take()
         self.assertEqual(current.said.speak, "Green tea is available.")
-        content, note = voice._update([current])
+        content, _, note, _, _ = voice._update([current])
         request = voice.layout.relay("\n\n".join(voice.instructions), content, note)
         messages = request.messages(voice.conversation())
         self.assertNotIn(PRIVATE, json.dumps(messages))
         self.assertNotIn("additional_targets", json.dumps(messages))
         self.assertEqual([message["role"] for message in messages], ["system", "user", "user"])
-        system, context, update = (message["content"] for message in messages)
+        system, background, update = (message["content"] for message in messages)
         prompts = PROMPTS.cascade
         result = "Green tea is available."
         self.assertIn("Assist the caller.", system)
+        self.assertIn(prompts.answer_cue, system)
         self.assertNotIn(result, system)
-        self.assertEqual(update, f"{prompts.answer_cue}\n\n{prompts.update_label}{result}")
-        before, after = prompts.writer_notes.newer.strip("\n").split("{requests}")
-        self.assertTrue(context.startswith(before))
-        payload = context.removeprefix(before)
-        requests, end = json.JSONDecoder().raw_decode(payload)
+        self.assertIn(f"<current_update>\n{prompts.update_label}", update)
+        self.assertEqual(json.loads(update.splitlines()[-2]), {"speech": result})
         self.assertEqual(current.said.delegation_id, "D1")
-        self.assertEqual(
-            requests,
-            [
-                {
-                    "branch_ref": current.said.attribution.branch_ref,
-                    "delegation_id": "D1",
-                    "relationship": "same_branch",
-                    "caller_requests": ["Which teas?"],
-                }
-            ],
-        )
-        self.assertEqual(payload[end:], after)
+        self.assertIn('Related caller requests:\n- Request for this update: "Which teas?"', background)
         self.assertFalse(request.calls)
 
     def test_replay_preingestion_does_not_disguise_a_fresh_canonical_request_as_a_duplicate_frame(self):
@@ -398,14 +396,13 @@ class PublicBoundaryTests(IMCase):
             in_progress,
             message,
         )
-        from tests.unit.pipecat.frontend_backend_live.test_work_ownership import edge, response_opened, snapshot, tagged
+        from tests.unit.pipecat.frontend_backend_live.test_work_ownership import response_opened, snapshot, tagged
 
         reading = Reading("transport")
         original = snapshot(
             "old-core",
             "old-response",
             bindings=[Binding("A", "old-core", 0)],
-            obligations=[edge("A", owner="old-core")],
         )
         reading.hand("transport", *response_opened(original))
         reading.hand(
@@ -416,7 +413,7 @@ class PublicBoundaryTests(IMCase):
             ),
             tagged(
                 completed("old-response"),
-                replace(original, owner_revision=2, obligations=(edge("A", owner="old-core", state="settled"),)),
+                replace(original, owner_revision=2, state=OwnerState(("A",), answered=True, settled=("A",))),
             ),
         )
         self.assertIn("transport", reading.reader.ended)
@@ -424,7 +421,6 @@ class PublicBoundaryTests(IMCase):
             "fresh-core",
             "fresh-response",
             bindings=[Binding("B", "fresh-core", 0)],
-            obligations=[edge("B", owner="fresh-core")],
         )
         event = tagged(created("fresh-response"), fresh)
         reading.reader.restore_work_provenance("transport", deepcopy(event))
@@ -474,6 +470,19 @@ class PublicBoundaryTests(IMCase):
                 self.assertEqual(history[2]["output"], '{"tea":"green"}')
                 self.assertEqual(message_text(history[-1]), "Green tea is available.")
                 public = captured["public"]
+                private_status = [event for event in events if event["type"] == WORK_STATUS_EVENT]
+                self.assertTrue(private_status)
+                self.assertTrue(all("sequence_number" not in event for event in private_status))
+                self.assertTrue(all(decode_provenance(event).tasks for event in private_status))
+                self.assertEqual(
+                    [event[WORK_STATUS_REVISION] for event in private_status],
+                    [decode_provenance(event).owner_revision for event in private_status],
+                )
+                self.assertTrue(all(WORK_STATUS_REVISION not in event for event in public))
+                self.assertEqual(
+                    [event["type"] for event in public],
+                    [event["type"] for event in events if event["type"] != WORK_STATUS_EVENT],
+                )
                 terminals = [
                     event
                     for event in public

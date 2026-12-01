@@ -44,6 +44,7 @@ from nemotron_voice_agent.pipecat.shared.delegation_contract import (
     TERMINALS,
     TYPED_RUN,
     WORK_PROVENANCE_KEY,
+    WORK_STATUS_EVENT,
     strip_provenance,
 )
 from nemotron_voice_agent.pipecat.shared.ids import uid
@@ -186,6 +187,8 @@ class BackendEventRelay:
         before_publish: Callable[[], bool] | None = None,
     ) -> bool:
         """Pace delivery and apply the attachment and call guards at the wire boundary."""
+        if event.get("type") == WORK_STATUS_EVENT:
+            return False
         return await self.view.emit_paced(
             "response.event",
             before_publish=before_publish,

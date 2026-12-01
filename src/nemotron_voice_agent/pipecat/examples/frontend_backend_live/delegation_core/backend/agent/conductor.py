@@ -18,6 +18,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     ConductorInput,
     ControlTools,
     DecisionRejected,
+    IncompleteDecision,
     Place,
     function_call_item,
 )
@@ -59,25 +60,25 @@ class LlmConductor:
         self.round = 0
 
     async def decide(self, given: ConductorInput, place: Place) -> None:
-        """Submit one complete decision or propagate failure to bounded Core recovery."""
+        """Submit a complete decision, using the second model round for a correction when needed."""
         if not given.arrivals:
             return
-        decision_round: DecisionRound | None = None
+        decision_round = DecisionRound(round_input(given))
         try:
-            decision_round = DecisionRound(round_input(given))
-            await self._ask(given, decision_round, place)
-        except asyncio.CancelledError:
-            if decision_round is not None and decision_round.placed:
-                self.memory.add(decision_round)
-            raise
+            refusal = await self._ask(given, decision_round, place)
+            if refusal is not None and given.attempt == 1:
+                try:
+                    refusal = await self._ask(given, decision_round, place)
+                except IncompleteDecision as exc:
+                    raise DecisionRejected(str(exc)) from exc
+            if refusal is not None:
+                raise refusal
         except Exception as exc:
             logger.warning(f"conductor.failed model={self.model}: {type(exc).__name__}: {exc}")
-            # Core supplies the current input and rejection on repair. Keep only possibly admitted failures.
-            if decision_round is not None and decision_round.placed:
-                self.memory.add(decision_round)
             raise
-        else:
-            self.memory.add(decision_round)
+        finally:
+            if decision_round.placed:
+                self.memory.add(decision_round)
 
     async def close(self) -> None:
         """Close the provider, if a decision made one."""
@@ -88,11 +89,22 @@ class LlmConductor:
     def payload(self, given: ConductorInput, decision_round: DecisionRound) -> dict:
         """Build the round's request: the instructions, the memory, this round's input and the control tools."""
         tools = self.vocabulary.conductor_tools()
-        if not given.works:
-            (tool,) = tools
-            actions = tool["parameters"]["properties"]["actions"]
-            items = actions.get("items") if isinstance(actions, dict) else None
-            if isinstance(items, dict) and isinstance(choices := items.get("oneOf"), list):
+        (tool,) = tools
+        parameters = tool["parameters"]
+        pending_ids = [each.delegation_id for each in given.arrivals]
+        sources = parameters.get("$defs", {}).get("sources", {}).get("items")
+        if pending_ids and isinstance(sources, dict):
+            sources["enum"] = pending_ids
+        actions = parameters["properties"]["actions"]
+        items = actions.get("items") if isinstance(actions, dict) else None
+        if isinstance(items, dict) and isinstance(choices := items.get("oneOf"), list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                inline_sources = choice.get("properties", {}).get("delegations", {}).get("items")
+                if pending_ids and isinstance(inline_sources, dict):
+                    inline_sources["enum"] = pending_ids
+            if not given.works:
                 eligible = [
                     choice
                     for choice in choices
@@ -104,7 +116,7 @@ class LlmConductor:
         payload = {
             "model": self.model,
             "instructions": self.vocabulary.instructions(self.max_running),
-            "input": [*self.memory.items(), deepcopy(decision_round.message)],
+            "input": [*self.memory.items(), *deepcopy(decision_round.items())],
             "tools": tools,
             "tool_choice": TOOL_CHOICE,
             "parallel_tool_calls": PARALLEL_TOOL_CALLS,
@@ -115,7 +127,7 @@ class LlmConductor:
             payload["reasoning"] = {"effort": self.settings.reasoning_effort}
         return payload
 
-    async def _ask(self, given: ConductorInput, decision_round: DecisionRound, place: Place) -> None:
+    async def _ask(self, given: ConductorInput, decision_round: DecisionRound, place: Place) -> DecisionRejected | None:
         """Validate one completed model envelope before submitting any action."""
         payload = self.payload(given, decision_round)
         if self.provider is None:
@@ -129,11 +141,12 @@ class LlmConductor:
             "conductor.request model={} requests={} memory_items={}",
             self.model,
             [each.delegation_id for each in given.arrivals],
-            len(payload["input"]) - 1,
+            len(payload["input"]) - 1 - len(decision_round.exchange),
         )
         logger.debug(f"conductor request: {json.dumps(payload, ensure_ascii=False)}")
         self.round += 1
         round_number = self.round
+        attempt = 2 if decision_round.exchange else given.attempt
         deadline = asyncio.get_running_loop().time() + self.settings.timeout_seconds
         reported: dict = {}
         terminal = None
@@ -146,14 +159,14 @@ class LlmConductor:
                         async with asyncio.timeout_at(deadline):
                             event = await anext(events)
                     except (StopAsyncIteration, BrokenStreamError) as exc:
-                        raise DecisionRejected("Conductor stream ended without a completed decision") from exc
+                        raise IncompleteDecision("Conductor stream ended without a completed decision") from exc
                     except StreamErrorEvent as exc:
                         if not opened:
                             raise
-                        raise DecisionRejected("Conductor stream failed before a completed decision") from exc
+                        raise IncompleteDecision("Conductor stream failed before a completed decision") from exc
                     except TimeoutError as exc:
                         terminal = "timeout"
-                        raise DecisionRejected("Conductor stream timed out before a completed decision") from exc
+                        raise IncompleteDecision("Conductor stream timed out before a completed decision") from exc
                     opened = True
                     response = event.get("response") or {}
                     if isinstance(response, dict):
@@ -170,11 +183,10 @@ class LlmConductor:
                         logger.debug(f"conductor reply: {json.dumps(output, ensure_ascii=False)}")
                         self._ended(event)
                         if terminal != "response.completed":
-                            raise DecisionRejected(f"Conductor response did not complete: {terminal}")
-                        if len(calls) != 1:
-                            raise DecisionRejected("Conductor response must contain one complete decision call")
-                        await self._place(calls[0], decision_round, place)
-                        return
+                            raise IncompleteDecision(f"Conductor response did not complete: {terminal}")
+                        if len(calls) != 1 or not calls[0].get("call_id"):
+                            raise IncompleteDecision("Conductor response must contain one complete decision call")
+                        return await self._place(calls[0], decision_round, place)
         except asyncio.CancelledError:
             terminal = terminal or "cancelled"
             raise
@@ -192,7 +204,7 @@ class LlmConductor:
                 if reported.get("model")
                 else "configured_model",
                 round_number,
-                given.attempt,
+                attempt,
                 terminal or "exhausted",
                 given.conversation_ref,
                 [row.delegation_id for row in given.arrivals],
@@ -204,24 +216,22 @@ class LlmConductor:
                 None if translated else reported.get("model"),
             )
 
-    async def _place(self, call: dict, decision_round: DecisionRound, place: Place) -> None:
+    async def _place(self, call: dict, decision_round: DecisionRound, place: Place) -> DecisionRejected | None:
         """Submit one validated envelope and retain the Core's complete action receipt."""
         name = call.get("name", "")
         try:
             decision = self.vocabulary.decision(name, call.get("arguments") or "{}")
-        except DecisionRejected as exc:
-            logger.warning(f"conductor.malformed call={name!r}: {exc}")
-            raise
-        decision_round.placed = True
-        try:
+            decision_round.placed = True
             outcome = await place(decision)
-        except DecisionRejected:
+        except DecisionRejected as exc:
             decision_round.placed = False
-            raise
+            decision_round.answered(call, exc.tool_output())
+            return exc
         except BaseException:
             decision_round.answered(call, json.dumps({"status": "unknown"}))
             raise
         decision_round.answered(call, outcome)
+        return None
 
     def _ended(self, terminal: dict) -> None:
         """Log a round that ended without completing; a cut round's calls never come."""
@@ -232,6 +242,6 @@ class LlmConductor:
         reason = (response.get("incomplete_details") or {}).get("reason") or (response.get("error") or {}).get("code")
         logger.warning(f"conductor.round_ended model={self.model} ending={ending} reason={reason}")
         if ending == "response.failed" and reason in ("server_error", "rate_limit_exceeded"):
-            raise DecisionRejected(f"Conductor provider failed before a completed decision: {reason}")
+            raise IncompleteDecision(f"Conductor provider failed before a completed decision: {reason}")
         if ending != "response.incomplete" or reason != "max_output_tokens":
             raise RuntimeError(f"Conductor round failed: {reason or ending}")

@@ -512,7 +512,7 @@ class ContinuationTests(Case):
             {**typed(), "content": [{"type": "input_text", "text": "Hi."}, {"type": "input_audio"}]},
             {**typed(), "content": [{"type": [], "text": "Hi."}]},
             *({**typed(), "content": [part]} for part in ({"type": "input_text", "text": 5}, {"type": "input_text"})),
-            {**typed(), CALLER_CONTEXT: {"caller_turns": [[1, "Approved."]], "playback": []}},
+            {**typed(), CALLER_CONTEXT: {"caller_turns": [[1, "Approved."]], "playback": [], "notes": []}},
             {**typed(), CALLER_EXCERPT: "Approved."},
         ):
             await self.send({"type": "response.item.create", "event_id": "i1", "item": item})
@@ -742,7 +742,7 @@ class PartTests(Case):
         with self.assertRaisesRegex(RuntimeError, "listen"):
             await part.delegate(HI)
         part.listen(core)
-        context = {"caller_turns": [(1, "Hi.")], "playback": []}
+        context = {"caller_turns": [(1, "Hi.")], "playback": [], "notes": []}
         delegation_id = await part.delegate([{**HI[0], CALLER_EXCERPT: "Hi.", CALLER_CONTEXT: context}])
         [request] = core.requests
         self.assertEqual(request["metadata"], {"live_delegation_id": delegation_id, CALLER_EXCERPT: "Hi."})

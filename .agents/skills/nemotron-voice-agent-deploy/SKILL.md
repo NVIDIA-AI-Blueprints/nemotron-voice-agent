@@ -1,9 +1,9 @@
 ---
 name: nemotron-voice-agent-deploy
-description: Deploy and configure Nemotron Voice Agent using root Compose recipe profiles. Use when deploying, troubleshooting authentication and startup, or changing `.env`, prompts, default services, LLM settings, or speaker labels of a running deployment.
-version: "2.4.0"
+description: Deploy and configure Nemotron Voice Agent using root Compose recipe profiles. Use when deploying, troubleshooting authentication and startup, or changing `.env`, prompts, default services, LLM settings, or speaker labels of a running deployment. Not for Pipecat version upgrades or `pipeline.py` changes (use nemotron-voice-agent-upgrade-pipecat), or for building a new voice-agent project (use nemotron-voice-agent-builder).
 license: CC-BY-4.0 AND Apache-2.0
 metadata:
+  version: "2.4.0"
   author: NVIDIA Voice Agent Team <nemotron-voice-agent@nvidia.com>
   tags: [deployment, docker-compose, voice-agent, nemotron]
 ---
@@ -30,7 +30,7 @@ Do not use this skill to change `pipeline.py` or migrate Pipecat versions (use `
 - Preserve existing `.env`. Create it only if missing: `test -f .env || cp .env.example .env`.
 - Use `references/configure.md` for `.env`, catalog, setting, or prompt changes. Do not write host-specific vLLM flags into `.env`.
 - Recipe names: `<example>` = cloud NVCF, `<example>/server` = local NIM on a **workstation** (not DGX Spark, not Jetson Thor), `<example>/single-gpu` = local vLLM + NeMo-Speech.cpp. `generic-assistant/server-perf` is a 4-GPU Blackwell workstation load benchmark with a pinned NVFP4 TP2 LLM profile, not a UI deploy. Older hardware requires a compatible TP2 profile. Refer to `benchmarking_tools/scaling-perf/README.md`. `generic-assistant/dynamo` and `multilingual-assistant/dynamo` are workstation recipes with the LLM on NVIDIA Dynamo and the Server ASR and TTS NIMs. Refer to `references/recipes.md`.
-- Selector modes (`all`, or one `<example>`) are host-native (`uv run`) only. No compose profile.
+- Each Pipecat recipe sets `EXAMPLE_SELECTION` to its own example. To show the example selector in the UI, set `EXAMPLE_SELECTION=all` in `.env` or the shell before `up`. Only the chosen recipe's sidecars start, so the other examples work only when their services are reachable, and `/v1/live` is not served. `generic-assistant/server-perf` always serves `generic-assistant`. Host-native `uv run nva-pipecat` reads `pipecat.selection` in `examples_registry.yaml` instead.
 - Generic, Multilingual, Omni, and Frontend/Backend `/single-gpu` support compatible workstations, DGX Spark, and Jetson Thor. `omni-assistant-subagents/single-gpu` is **not supported on Jetson Thor** (workstation and DGX Spark only). On Thor, that example is cloud-only (`omni-assistant-subagents`). Orin-class Jetson is unsupported (the model does not fit). Do not infer fit from the platform name. Complete memory-fit first. The single-GPU compose files detect product and compute capability. Do not set those by hand.
 
 ## Auth (Do Not Mix)
