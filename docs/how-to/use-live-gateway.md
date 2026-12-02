@@ -4,7 +4,10 @@ The [Frontend/Backend Live example](../../src/nemotron_voice_agent/pipecat/examp
 
 ## When the Routes Are Served
 
-Run a `frontend-backend-live` [deployment profile](../01-getting-started.md) with its default `EXAMPLE_SELECTION` and one Uvicorn worker. Set `LIVE_API_TOKEN` in `.env` before starting the server. On a trusted network, you can serve the routes without a token by setting `LIVE_ENABLED=true`. Set `LIVE_ENABLED=false` to disable the routes.
+The Live routes require a single example selection and one Uvicorn worker. `EXAMPLE_SELECTION=all` does not serve these routes. The repository browser UI does not need the Live gateway.
+
+1. Set `LIVE_API_TOKEN` in `.env`. For token-free use on a trusted network only, leave it unset and set `LIVE_ENABLED=true`. `LIVE_ENABLED=false` disables the routes even if a token is set.
+2. Start a `frontend-backend-live` [deployment profile](../01-getting-started.md#docker-based-deployment) with its default `EXAMPLE_SELECTION=frontend-backend-live` and one worker (`UVICORN_WORKERS=1`). If the profile is already running, rerun its `up -d` command to apply environment changes.
 
 ### Authentication
 
@@ -19,13 +22,29 @@ Use the route that matches your transport or app operation.
 | `WS /v1/live/sessions` | Start a call and exchange audio and events on the primary WebSocket. |
 | `POST /v1/live/sessions` | Start a WebRTC call by sending a Session Description Protocol (SDP) offer. |
 | `WS /v1/live/sessions/{id}/attach` | Send commands and observe new events from an active call on a sideband connection. |
-| `GET /v1/live/sessions/{id}/history` | Inspect the active call's frontend and backend context. |
+| `GET /v1/live/sessions/{id}/history` | Inspect the active call's frontend context and shared backend history. |
 | `GET /v1/live/info` | Discover settings, limits, prompt names, and supported backend model IDs in `backend_models`. |
 | `POST /v1/live/delegate` | Run a stateless backend round with the caller history and tools your app supplies. |
 
 ## Connect a Client
 
-Use HTTPS and `wss://` with TLS, or HTTP and `ws://` when `PIPELINE_TLS=false`.
+Use HTTPS and `wss://` with TLS, or HTTP and `ws://` when `PIPELINE_TLS=false`. The Live gateway is separate from the [Realtime gateway](use-realtime-gateway.md).
+
+### Verify the Gateway
+
+Check the gateway before opening a session. A successful info request confirms routing and authentication, not model readiness.
+
+1. Request the gateway's capabilities. This example assumes TLS and a token. Set `LIVE_API_TOKEN` in your shell to the same value as on the server.
+
+    ```bash
+    curl --fail-with-body --silent --show-error \
+      -H "Authorization: Bearer ${LIVE_API_TOKEN}" \
+      https://localhost:7860/v1/live/info
+    ```
+
+    With the built-in self-signed certificate on your own local instance, add `--insecure`. For a token-free instance, omit the authorization header. Use `http://` only if you disabled TLS. HTTP 200 returns JSON including `backend_models`.
+
+2. Use a model ID from `backend_models` in the client examples below. For a 404 or a token, host, or origin error, refer to [Frontend/Backend Live Troubleshooting](../06-troubleshooting.md#frontendbackend-live).
 
 ### WebSocket
 
@@ -94,7 +113,11 @@ Set `type: responses` and provide `delegation.responses.model`. Put your backend
 
 The backend can provide more than one caller-facing message, including questions and status updates, while a response is still open. Use `response.completed`, `response.failed`, or `response.incomplete` to tell when that response ends. If it ends with app calls to process, follow the continuation procedure below. To choose the adapter or worker limit, refer to [Choose a Backend Adapter](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#choose-a-backend-adapter).
 
-With `core.delegation.result_format: speak_display`, screen-only detail arrives before the spoken answer as an `mcp_call` item named `show`, with the default `server_label` of `delegation_core`. Read the display from its `output`.
+During stateful work, the worker sends questions and status updates through `caller_message`. Worker drafts and harness plans stay private. Stateless Responses requests can still return model `commentary` items.
+
+With `core.delegation.result_format: speak_display`, the worker can include an optional `display` field in `caller_message` or use `show` for a screen-only update. In a final result, `speak` is a brief spoken answer with the requested facts and any question the caller needs to answer. Core sends this text as a `final_answer` message. Supporting detail in `display` arrives as the `output` of a completed `mcp_call` named `show`, with the default `server_label` of `delegation_core`.
+
+Use `null` for `display` when the answer has no useful screen detail. Core can make one tool-free formatting attempt for plain text or invalid JSON and can fall back to a plain-text answer. For harness workers, formatting uses the backend endpoint configured for Live. A client-supplied response format takes precedence.
 
 ### Client Delegation
 
@@ -143,7 +166,7 @@ A custom client can resume the same Responses-mode WebSocket call in server memo
 
 Use valid UTF-8 text of 1 through 128 characters for `operation_id` and `request_id`. An exact retry of a successful claim returns `session.resume.receipt` until that claim's original grace deadline. Only the first successful claim opens an attachment. An unavailable claim returns `resume_unavailable`.
 
-Use `pending.results` and `pending.unclear_calls` in `session.resumed` to check the state of earlier work. Return known tool results with their original call IDs and stable operation IDs. Verify an uncertain action's outcome before issuing it again. A clean close, grace expiry, or server restart ends the reconnect lease. The gateway ends the call if the retained event journal exceeds 512 records or 2 MiB.
+Use `pending.results` and `pending.unclear_calls` in `session.resumed` to check the state of earlier work. Return known tool results with their original call IDs and stable operation IDs. Verify an uncertain action's outcome before issuing it again. A clean close, grace expiry, or server restart ends the reconnect lease. The gateway ends the call if it cannot retain required events within the journal limits of 512 records and 2 MiB. An optional work status update can replace its earlier snapshot only if the update fits.
 
 ### Work That Outlives the Call
 

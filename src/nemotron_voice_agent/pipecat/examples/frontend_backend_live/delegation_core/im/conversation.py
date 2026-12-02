@@ -9,12 +9,26 @@ import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+    ContextBudgetExceeded,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
     WorkerData,
+    WorkRecords,
     input_item,
     is_message,
+    model_items,
 )
 from nemotron_voice_agent.pipecat.shared.ids import approx_tokens
+
+
+class OptionalContext(WorkRecords):
+    """An optional snapshot with a distinct compact representation when required."""
+
+    def __init__(self, item: dict, *, required: dict | None = None):
+        """Keep the model-facing item and its budget fallback together in retained history."""
+        super().__init__(item)
+        self.required = required
 
 
 def starts_a_request(item: dict) -> bool:
@@ -46,7 +60,7 @@ def cut_output(item: dict, limit: int, marker: str) -> dict:
 
 def item_size(item: dict) -> int:
     """Return an item's estimated size in tokens, as the budget counts it: the input item a request sends of it."""
-    return approx_tokens(json.dumps(input_item(item)))
+    return sum(approx_tokens(json.dumps(input_item(part))) for part in model_items((item,)))
 
 
 def window_start(items: Sequence[dict | None], sizes: list[int], budget: int) -> int:
@@ -126,30 +140,54 @@ class TaskHistory:
     def join(self, items: list[dict]) -> None:
         """Add items at the end, in order, a long tool output cut once."""
         for item in items:
-            item = (
-                deepcopy(item)
-                if self.output_chars is None
-                else cut_output(deepcopy(item), self.output_chars, self.marker)
-            )
+            item = self._copy_item(item)
             self.items.append(item)
             self._sizes.append(item_size(item))
+
+    def apply_outputs(self, outputs: Sequence[dict]) -> None:
+        """Append first results and replace provisional results in place by call identity."""
+        pending = {output["call_id"]: output for output in outputs}
+        for index, item in enumerate(self.items):
+            if item.get("type") == "function_call_output" and (update := pending.pop(item.get("call_id"), None)):
+                result = self._copy_item(update)
+                self.items[index], self._sizes[index] = result, item_size(result)
+        self.join(list(pending.values()))
+
+    def _copy_item(self, item: dict) -> dict:
+        item = deepcopy(item)
+        return item if self.output_chars is None else cut_output(item, self.output_chars, self.marker)
 
     def history(self, extra: Sequence[dict] = ()) -> list[dict]:
         """Return the view and required extra items within the budget; refuse if the newest request cannot fit."""
         if self.budget is None:
             return deepcopy([*self.items, *extra])
         available = self.budget - sum(map(item_size, extra))
-        start = window_start(self.items, self._sizes, available)
-        if sum(self._sizes[start:]) > available:
-            raise RuntimeError("Backend context budget exceeded")
-        return deepcopy([*self.items[start:], *extra])
+        items, sizes = self.items, self._sizes
+        start = window_start(items, sizes, available)
+        if start or sum(sizes[start:]) > available:
+            required = [item.required if isinstance(item, OptionalContext) else item for item in items]
+            required_sizes = [
+                size if item is lowered else item_size(lowered) if lowered is not None else 0
+                for item, lowered, size in zip(items, required, sizes, strict=True)
+            ]
+            required_start = window_start(required, required_sizes, available)
+            if required_start < start or sum(sizes[start:]) > available:
+                items, sizes, start = required, required_sizes, required_start
+        if sum(sizes[start:]) > available:
+            raise ContextBudgetExceeded("Backend context budget exceeded")
+        return deepcopy([*(item for item in items[start:] if item is not None), *extra])
 
     def extra_budget(self, required: Sequence[dict] = ()) -> int | None:
         """Return the room left after the newest whole request and any additional required items."""
         if self.budget is None:
             return None
         start = next((index for index in reversed(range(len(self.items))) if starts_a_request(self.items[index])), 0)
-        return self.budget - sum(self._sizes[start:]) - sum(map(item_size, required))
+        current = 0
+        for item, size in zip(self.items[start:], self._sizes[start:], strict=True):
+            if isinstance(item, OptionalContext):
+                size = item_size(item.required) if item.required is not None else 0
+            current += size
+        return self.budget - current - sum(map(item_size, required))
 
     def owed(self, text: str, reported: Mapping[str, dict] | None = None) -> list[dict]:
         """Return an output for each call of the view that has none: its output in ``reported``, else ``text``."""

@@ -10,7 +10,11 @@ from collections.abc import Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import ToolNotExecuted
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+    PlayedResult,
+    ToolCallContext,
+    ToolNotExecuted,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stream import ResponseWriter
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.tools import (
     CallerMessage,
@@ -43,11 +47,76 @@ class TaskPresentation:
         """Return the current applied input revision."""
         return self.task.record.input_revision
 
-    def inherit(self, predecessor: Task) -> None:
-        """Carry the predecessor's applied input and publication receipts into a continuation."""
+    @staticmethod
+    def _publication_ids(record: Task) -> frozenset[str]:
+        return frozenset(
+            item_id
+            for item_id in (
+                record.published_answer_item_id,
+                *(row.get("item_id") for row in record.publications.values() if row["kind"] == "question"),
+            )
+            if item_id is not None
+        )
+
+    def tool_context(self) -> ToolCallContext:
+        """Use the latest applied caller turn and its complete, identifiable playback receipts."""
+        task, session = self.task, self.task.session
+        latest = max(
+            (
+                (order, item_id)
+                for receipt in self.input_receipts.values()
+                for item_id, order in receipt.caller_order
+                if order is not None
+            ),
+            default=None,
+        )
+        evidence = session.caller_evidence(latest[1]) if latest else None
+        caller_sequence = (
+            max((seq for seq, text in evidence["caller_turns"] if text.strip()), default=None) if evidence else None
+        )
+        played = []
+        if evidence is not None and caller_sequence is not None:
+            for receipt in evidence["playback"]:
+                if (
+                    receipt.get("kind") != "result"
+                    or receipt.get("complete_conveyance") is not True
+                    or not receipt.get("recorded_sentence_prefix")
+                ):
+                    continue
+                if not isinstance(sequence := receipt.get("sequence"), int) or sequence >= caller_sequence:
+                    continue
+                for result in receipt.get("results", ()):
+                    record = session.ledger.tasks.get(result.get("task_ref"))
+                    item_id = result.get("item_id")
+                    if record is not None and item_id in self._publication_ids(record):
+                        played.append(PlayedResult(record.id, item_id, sequence))
+        return ToolCallContext(task.task_id, caller_sequence, tuple(played), self._publication_ids(task.record))
+
+    def inherit(self, predecessor: Task, *, preview: bool = False) -> None:
+        """Carry applied receipts and unresolved questions into an exact continuation."""
+        task = self.task
         self.task.record.input_revision = predecessor.input_revision
         self.input_receipts.update(predecessor.input_receipts)
         self.receipts.update(deepcopy(predecessor.publications))
+        for original in predecessor.questions:
+            if not original.open or original.owner_task_id != predecessor.id:
+                continue
+            question = deepcopy(original) if preview else original
+            if question.dispatch == "pending":
+                question.dispatch = "dropped"
+            question.previous_owners = (*question.previous_owners, question.owner_task_id)
+            question.owner_task_id = task.task_id
+            task.record.questions.append(question)
+            if not preview:
+                predecessor.question = None
+                task.trace(
+                    "im.question.transferred",
+                    question_id=question.id,
+                    origin_task_id=predecessor.id,
+                    owner_task_id=task.task_id,
+                    dispatch=question.dispatch,
+                )
+        self.refresh_question_summary()
 
     def is_pending(self, call_id: str) -> bool:
         """Check whether the named caller message still awaits publication."""
@@ -78,7 +147,7 @@ class TaskPresentation:
         for key in closed[:-32]:
             del self.receipts[key]
 
-    def drop(self, call_id: str, reason: str) -> None:
+    def drop(self, call_id: str, reason: str, *, preview: bool = False) -> None:
         """Settle a never-written caller message and its exact question publication together."""
         task = self.task
         row = self.receipts.get(call_id)
@@ -92,17 +161,18 @@ class TaskPresentation:
             )
             if question is not None and question.dispatch == "pending":
                 question.dispatch = "dropped"
-            task.trace(
-                "im.question.publication_dropped", question_id=row["question_id"], call_id=call_id, reason=reason
-            )
-        else:
+            if not preview:
+                task.trace(
+                    "im.question.publication_dropped", question_id=row["question_id"], call_id=call_id, reason=reason
+                )
+        elif not preview:
             task.trace("im.status.publication_dropped", call_id=call_id, reason=reason)
 
-    def drop_all(self, reason: str) -> None:
+    def drop_all(self, reason: str, *, preview: bool = False) -> None:
         """Drop outstanding publications and remove their held writes."""
         task = self.task
         for call_id in self.receipts:
-            self.drop(call_id, reason)
+            self.drop(call_id, reason, preview=preview)
         task.work.prune_discarded_publications()
 
     def close_questions(self, disposition: str) -> None:
@@ -117,8 +187,8 @@ class TaskPresentation:
                 input_ref=question.input_ref,
             )
 
-    def landed_input(self, items: Sequence[dict]) -> None:
-        """Only actual caller-message application creates answer evidence."""
+    def landed_input(self, items: Sequence[dict], *, preview: bool = False) -> None:
+        """Record caller input evidence, with preview limited to a detached task draft."""
         task = self.task
         if not any(item.get("role") == "user" for item in items):
             return
@@ -139,18 +209,30 @@ class TaskPresentation:
             for _, order in self.input_receipts[identity].caller_order
         ):
             task.record.unresolved_input_order = 0
-        task.trace(
-            "im.input.landed",
-            input_ref=identity,
-            input_revision=self.input_revision,
-            source_message_ids=list(self.input_receipts[identity].source_message_ids),
-        )
+        if not preview:
+            task.trace(
+                "im.input.landed",
+                input_ref=identity,
+                input_revision=self.input_revision,
+                source_message_ids=list(self.input_receipts[identity].source_message_ids),
+            )
         # Preserve evidence referenced by retained questions; expired unreferenced receipts fail explicitly.
         required = {q.input_ref for q in self.owned_questions() if q.input_ref}
         for key in list(self.input_receipts)[:-64]:
             if key not in required:
                 del self.input_receipts[key]
-        self.drop_all("newer_input")
+        self.drop_all("newer_input", preview=preview)
+
+    @staticmethod
+    def reply_sources(question: Question, receipt: InputReceipt) -> tuple[str, ...]:
+        """Find applied sources newer than the question in both task and caller order."""
+        if receipt.revision <= question.input_revision:
+            return ()
+        return tuple(
+            message_id
+            for message_id, order in receipt.caller_order
+            if order is not None and order > question.input_caller_order
+        )
 
     def resolve_questions(self, invocation: Invocation) -> str:
         """Validate every selected disposition before changing any canonical question."""
@@ -174,13 +256,8 @@ class TaskPresentation:
                     (
                         row
                         for row in candidates
-                        if row.revision > question.input_revision
-                        and any(
-                            order is not None
-                            and order > question.input_caller_order
-                            and (exact is not None or message_id == reference)
-                            for message_id, order in row.caller_order
-                        )
+                        if (sources := self.reply_sources(question, row))
+                        and (exact is not None or reference in sources)
                     ),
                     None,
                 )
@@ -236,7 +313,6 @@ class TaskPresentation:
                     owner_task_id=task.task_id,
                     publication_revision=revision,
                     publication_call_id=call_id,
-                    created_input_revision=revision,
                     input_caller_order=max(
                         (
                             order
@@ -269,7 +345,7 @@ class TaskPresentation:
         self.receipts[call_id] = publication
         if record is not None:
             try:
-                if task.view is not None:
+                if task.conversation.started:
                     task.backend_state()
             except RuntimeError:
                 del self.receipts[call_id]
@@ -301,6 +377,8 @@ class TaskPresentation:
             if not eligible:
                 self.drop(call_id, "publication_ineligible")
                 return
+            if given.display is not None:
+                task.session.result_format.publish_display(writer, given.display, task.session.settings.display_label)
             item = writer.message(given.message, "final_answer", source_item=source_id is not None)
             self.written_calls.add(call_id)
             publication.update(state="written", response_id=writer.id, item_id=item["id"])

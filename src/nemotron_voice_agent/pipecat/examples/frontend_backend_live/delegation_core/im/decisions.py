@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -16,6 +16,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     CallerMessage,
     Cancel,
     CompleteDecision,
+    ContextBudgetExceeded,
     DecisionAction,
     DecisionRejected,
     Pause,
@@ -26,6 +27,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     WorkTarget,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import InputScope
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.run import Batch
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import (
     BeforeStartFailure,
     ForNewerRequest,
@@ -37,10 +39,8 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.shared.ids import approx_tokens, uid
 
 if TYPE_CHECKING:
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.ownership import Edge
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.run import TaskRun, WorkRun
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import IMSession
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Provenance
 
 
 class WorkerCapacityUnavailable(DecisionRejected):
@@ -94,7 +94,6 @@ class _DecisionPlan:
     identity: str
     sources: tuple[str, ...]
     actions: tuple[_PlannedAction, ...]
-    prepared_inputs: dict[str, dict[str, Edge]]
     releasing: tuple[TaskRun, ...]
     status_sources: frozenset[str]
 
@@ -146,13 +145,37 @@ class DecisionExecutor:
         session = self.session
         if not decision.actions:
             raise DecisionRejected("A complete decision must contain actions")
+        if any(
+            not action.delegations or len(set(action.delegations)) != len(action.delegations)
+            for action in decision.actions
+        ):
+            raise DecisionRejected("Action sources must be a nonempty unique selection")
         selected_sources = {source for action in decision.actions for source in action.delegations}
-        if not selected_sources or not selected_sources.issubset(queued):
-            raise DecisionRejected("Every action must name only its bound pending caller sources")
+        if not selected_sources.issubset(queued):
+            stale = sorted(selected_sources.difference(queued))
+            raise DecisionRejected(
+                f"Use only current pending request IDs {json.dumps(queued)} in action delegations. "
+                f"Remove these non-pending IDs: {json.dumps(stale)}. "
+                "Use source_message_id in caller_lines to select individual messages."
+            )
+        mistaken_targets = {
+            target.work_id
+            for action in decision.actions
+            if isinstance(action, Cancel) and action.scope is None
+            for target in action.targets
+            if target.work_id in queued and target.work_id not in session.ledger.works
+        }
+        if mistaken_targets:
+            raise DecisionRejected(
+                f"Targeted stops require existing Work IDs. These are pending request IDs: "
+                f"{json.dumps(sorted(mistaken_targets))}. To stop all work, including earlier queued requests, "
+                "use scope: all with the stop request as its source and omit targets."
+            )
         decision, pending_stops = self._resolve_all_stops(decision, queued)
         pending_targets = [target for targets in pending_stops.values() for target in targets]
         if len(set(pending_targets)) != len(pending_targets):
             raise DecisionRejected("A queued request can be stopped only once in a decision")
+        selected_sources = {source for action in decision.actions for source in action.delegations}
         if overlap := selected_sources.intersection(pending_targets):
             raise DecisionRejected(
                 f"A stopped queued request cannot also be used as an action source: {', '.join(sorted(overlap))}. "
@@ -165,18 +188,14 @@ class DecisionExecutor:
             raise DecisionRejected(
                 "A complete decision must cover every bound pending caller source; missing: "
                 + ", ".join(sorted(missing_sources))
+                + "."
             )
         clarifications = []
         for action in decision.actions:
-            if not action.delegations or len(set(action.delegations)) != len(action.delegations):
-                raise DecisionRejected("Action sources must be a nonempty unique selection")
             if not isinstance(action, (Start, Steer, Cancel, Pause, Resume, CallerMessage)):
                 raise DecisionRejected("Unsupported decision action")
-            if isinstance(action, CallerMessage) and action.kind == "status":
-                if decision.model_authored and not action.targets:
-                    raise DecisionRejected("Operational status selects work targets for Core to report")
-                if not session.ledger.works:
-                    raise DecisionRejected("Operational status requires open or retained ended work records")
+            if isinstance(action, CallerMessage) and action.kind == "status" and not session.ledger.works:
+                raise DecisionRejected("Operational status requires open or retained ended work records")
             extra = session.clarification_input(action.clarifications)
             if extra is None:
                 raise DecisionRejected("Every action must bind only live, unique routing clarification identities")
@@ -209,8 +228,6 @@ class DecisionExecutor:
                 if not action.targets and index not in pending_stops:
                     raise DecisionRejected("A control action requires selected targets")
                 action_targets = set()
-                if len({target.work_id for target in action.targets}) != len(action.targets):
-                    raise DecisionRejected("Select each Work once, listing its exact task IDs together")
                 for target in action.targets:
                     work = session.ledger.works.get(target.work_id)
                     tasks = (
@@ -275,7 +292,6 @@ class DecisionExecutor:
         """Budget all input before admitting work, allowing repair when every target is unavailable."""
         session = self.session
         decision, sources, pending_stops = validated.decision, validated.sources, validated.pending_stops
-        input_scopes = self._plan_scopes(decision, validated.clarifications)
         continued = [self._continued_targets(action) for action in decision.actions]
         if all(continued):
             rejection = {
@@ -300,6 +316,7 @@ class DecisionExecutor:
             }
             session.observe("im.decision.rejected", **rejection)
             raise RoutingTargetUnavailable(json.dumps(rejection))
+        input_scopes = self._plan_scopes(decision, validated.clarifications, refused=refusals.keys())
         releasing = {
             task
             for work in session.works.values()
@@ -331,48 +348,65 @@ class DecisionExecutor:
             if isinstance(action, CallerMessage) and action.kind == "status" and not action.targets
             for source in action.delegations
         )
-        prepared_inputs = self._plan_inputs(actions, sources)
-        return _DecisionPlan(identity, sources, tuple(actions), prepared_inputs, tuple(releasing), status_sources)
+        try:
+            self._check_worker_inputs(actions, sources)
+        except ContextBudgetExceeded as error:
+            raise DecisionRejected(str(error)) from error
+        return _DecisionPlan(identity, sources, tuple(actions), tuple(releasing), status_sources)
 
-    def _plan_inputs(self, actions: list[_PlannedAction], sources: tuple[str, ...]) -> dict[str, dict[str, Edge]]:
+    def _check_worker_inputs(self, actions: list[_PlannedAction], sources: tuple[str, ...]) -> None:
+        """Check required caller and worker input for the entire decision before registering any action."""
         session = self.session
         staged = []
-        allocations = []
+        starts = []
+        continuations = []
         for entry in actions:
             action = entry.action
-            if entry.refusal is not None:
+            if entry.refusal is not None or not isinstance(action, (Start, Steer, Pause, Resume)):
                 continue
             if isinstance(action, Start):
-                allocations.append(action.delegations)
-            if not isinstance(action, (Steer, Pause, Resume)):
+                starts.append((entry, action.tasks, self._scopes_for(entry, range(len(action.tasks)))))
                 continue
-            try:
-                targets = (
-                    self._targets(action, stopping=False)
-                    if isinstance(action, Steer)
-                    else self._lifecycle_targets(action)
-                )
-            except ValueError:
-                continue
-            if isinstance(action, Steer) and any(
-                task is None or task.ended for _, _, _, tasks in targets for task in tasks
-            ):
-                allocations.append(action.delegations)
-            live = [
-                (work, [task for task in tasks if task is not None and not task.ended]) for _, _, work, tasks in targets
-            ]
-            live = [(work, tasks) for work, tasks in live if tasks]
-            if live:
-                extra = entry.extra
-                if isinstance(action, (Pause, Resume)):
-                    extra = (*extra, self._lifecycle_fact(entry.control.id, action))
-                staged.append(StagedInput(entry.control, action, live, extra, entry.scopes))
-        projected = session.ownership.project_allocations(allocations) if staged else {}
-        for entry in staged:
-            session.ownership.validate_budget(
-                entry.action.delegations, entry.targets, extra=entry.extra, projected=projected
-            )
-        return self._prepare_inputs(staged, sources, projected)
+            extra = entry.extra
+            if isinstance(action, Steer):
+                ended, live = self._split_steer_targets(self._targets(action, stopping=False))
+                if ended:
+                    continuations.append((entry, self._continuation_specs(ended), self._scopes_for(entry, ended)))
+            else:
+                live = [(work, tasks) for _, _, work, tasks in self._lifecycle_targets(action)]
+                extra = (*extra, self._lifecycle_fact(entry.control.id, action))
+            staged.append(StagedInput(entry.control, action, live, extra, entry.scopes))
+
+        for offset, (entry, specs, scopes) in enumerate((*continuations, *starts)):
+            session.check_work_input(entry.action.delegations, specs, entry.extra, scopes, offset=offset)
+        queued = defaultdict(list)
+        for selected, row in self._input_rows(staged, sources):
+            raw = session.placement_items(selected, row["extra"])
+            batch = Batch(list(selected), raw, None, scopes=tuple(row["scopes"]))
+            task = row["task"]
+            if task.awaiting_start:
+                updates = queued[row["work"]]
+                updates.append((task, batch))
+                if row["host"]:
+                    updates.append((task, Batch([], row["host"], None, caller_input=False)))
+            else:
+                task.check_steering_input(batch, row["host"])
+        if not queued:
+            return
+        stopping = {
+            task
+            for entry in actions
+            if entry.refusal is None and isinstance(entry.action, Cancel)
+            for _, _, _, tasks in self._targets(entry.action, stopping=True)
+            for task in tasks
+            if task is not None and not task.ended
+        }
+        for work, updates in queued.items():
+            work.check_startup_updates(updates, stopping=stopping)
+
+    @staticmethod
+    def _scopes_for(entry: _PlannedAction, keys: Iterable[str | int]) -> tuple[tuple[InputScope, ...], ...]:
+        return tuple((entry.scopes[key],) if key in entry.scopes else () for key in keys)
 
     def _register(self, plan: _DecisionPlan) -> None:
         """Install every source obligation before taking inputs or starting worker effects."""
@@ -418,7 +452,7 @@ class DecisionExecutor:
             execution.release_waits.extend(session.spawn(task.confirm_stop()) for task in plan.releasing)
             self._release_resources(accepted, execution)
             self._apply_worker_actions(accepted, execution)
-            self._flush_inputs(execution.inputs, plan.sources, plan.prepared_inputs)
+            self._flush_inputs(execution.inputs, plan.sources)
             for entry in accepted:
                 if isinstance(action := entry.action, CallerMessage):
                     try:
@@ -470,17 +504,20 @@ class DecisionExecutor:
                     self._settle(entry.control, "unknown", error_type=type(error).__name__)
 
     def _plan_scopes(
-        self, decision: CompleteDecision, clarifications: tuple[tuple[dict, ...], ...]
+        self, decision: CompleteDecision, clarifications: tuple[tuple[dict, ...], ...], *, refused: Collection[int]
     ) -> list[dict[str | int, InputScope]]:
         """Bind normalized worker input before taking any source or issuing a lifecycle effect."""
         session, actions = self.session, decision.actions
         plans: list[dict[str | int, InputScope]] = [{} for _ in actions]
         model_parallel = decision.model_authored and session.backend.max_running > 1
         sources = [
-            set(action.delegations).union(session.clarification_sources(action.clarifications)) for action in actions
+            set()
+            if index in refused
+            else set(action.delegations).union(session.clarification_sources(action.clarifications))
+            for index, action in enumerate(actions)
         ]
         for index, action in enumerate(actions):
-            if not isinstance(action, (Start, Steer, Pause, Resume)):
+            if index in refused or not isinstance(action, (Start, Steer, Pause, Resume)):
                 continue
             if not model_parallel and not (
                 isinstance(action, Start)
@@ -540,16 +577,13 @@ class DecisionExecutor:
         if model_parallel:
             assigned: list[InputScope] = []
             for action, plan in zip(actions, plans, strict=True):
-                if not isinstance(action, Start):
+                if not isinstance(action, (Start, Steer)):
                     continue
-                for index, spec in enumerate(action.tasks):
-                    scope = plan.get(index)
-                    if spec.continues is not None or scope is None:
-                        continue
+                for scope in plan.values():
                     if any(scope.conflicts(previous) for previous in assigned):
                         raise DecisionRejected(
                             "A whole caller line or source was assigned to a worker while another worker uses it. "
-                            "Select each worker's excerpt and put shared facts in their briefs."
+                            "Select each worker's excerpt and put shared facts in the task briefs or updates."
                         )
                     assigned.append(scope)
         return plans
@@ -689,8 +723,8 @@ class DecisionExecutor:
         return session.fence_unresolved_inputs(unresolved)
 
     def _start(self, entry: _PlannedAction, action: Start, execution: _DecisionExecution) -> None:
-        control, scopes = entry.control, entry.scopes
-        worker_scopes = tuple((scopes[index],) if index in scopes else () for index in range(len(action.tasks)))
+        control = entry.control
+        worker_scopes = self._scopes_for(entry, range(len(action.tasks)))
         work = self._allocate_work(
             action.delegations, action.tasks, entry.extra, execution, worker_scopes=worker_scopes
         )
@@ -815,7 +849,7 @@ class DecisionExecutor:
 
     def _selected_tasks(self, action):
         """Resolve exact target membership without changing lifecycle, source, or lineage state."""
-        selected = []
+        selected = {}
         for target in action.targets:
             record = self.session.ledger.works.get(target.work_id)
             if record is None:
@@ -824,13 +858,13 @@ class DecisionExecutor:
             known = {task.id: task for task in record.tasks}
             if not ids or any(task_id not in known for task_id in ids):
                 raise ValueError(f"Unknown or empty task selection for {target.work_id}")
-            selected.append((target.work_id, ids, tuple(known[task_id] for task_id in ids)))
-        return selected
+            selected.setdefault(target.work_id, {}).update((task_id, known[task_id]) for task_id in ids)
+        return [(work_id, tuple(tasks), tuple(tasks.values())) for work_id, tasks in selected.items()]
 
     def _resolve_all_stops(
         self, decision: CompleteDecision, queued: tuple[str, ...]
     ) -> tuple[CompleteDecision, dict[int, tuple[str, ...]]]:
-        """Select current tasks and queued requests older than the stop instruction."""
+        """Resolve stop-all targets and remove starts entirely covered by a newer stop."""
         actions = list(decision.actions)
         pending = {}
         for index, action in enumerate(actions):
@@ -858,6 +892,18 @@ class DecisionExecutor:
                 if task_ids:
                     targets.append(WorkTarget(work.id, task_ids))
             actions[index] = replace(action, targets=tuple(targets))
+        if superseded := {source for sources in pending.values() for source in sources}:
+            kept = [
+                (index, action)
+                for index, action in enumerate(actions)
+                if not (
+                    isinstance(action, Start)
+                    and not action.clarifications
+                    and superseded.issuperset(action.delegations)
+                )
+            ]
+            actions = [action for _, action in kept]
+            pending = {index: pending[old_index] for index, (old_index, _) in enumerate(kept) if old_index in pending}
         return replace(decision, actions=tuple(actions)), pending
 
     def _targets(self, action, *, stopping: bool):
@@ -955,9 +1001,12 @@ class DecisionExecutor:
 
     @staticmethod
     def _input_rows(plan: list[StagedInput], source_order: tuple[str, ...]):
-        """Merge accepted portions once per task, with sources in canonical caller order."""
+        """Merge portions once per task in placement order, with sources in caller order."""
         rows = {}
-        for entry in plan:
+        ordered = (
+            entry for action_type in (Pause, Steer, Resume) for entry in plan if isinstance(entry.action, action_type)
+        )
+        for entry in ordered:
             host_fact = entry.extra[-1] if isinstance(entry.action, (Pause, Resume)) else None
             caller_extra = entry.extra[:-1] if host_fact is not None else entry.extra
             for work, tasks in entry.targets:
@@ -992,25 +1041,7 @@ class DecisionExecutor:
         for row in rows.values():
             yield tuple(source for source in source_order if source in row["sources"]), row
 
-    def _prepare_inputs(
-        self, plan: list[StagedInput], source_order: tuple[str, ...], projected: dict[str, Provenance]
-    ) -> dict[str, dict[str, Edge]]:
-        """Budget exact merged bindings before committing any staged action."""
-        prepared_rows = {}
-        for sources, row in self._input_rows(plan, source_order):
-            work, task = row["work"], row["task"]
-            prepared = self.session.ownership.validate_budget(
-                sources,
-                [(work, [task])],
-                extra=(*row["extra"], *row["host"], *(scope.item for scope in row["scopes"])),
-                projected=projected,
-            )
-            prepared_rows[task.task_id] = {edge.source: edge for edge in prepared[work.id]}
-        return prepared_rows
-
-    def _flush_inputs(
-        self, inputs: list[StagedInput], source_order: tuple[str, ...], prepared_inputs: dict[str, dict[str, Edge]]
-    ) -> None:
+    def _flush_inputs(self, inputs: list[StagedInput], source_order: tuple[str, ...]) -> None:
         """Install admitted reservations and retain queued input even if the backend wake fails."""
         session = self.session
         for sources, row in self._input_rows(inputs, source_order):
@@ -1027,8 +1058,8 @@ class DecisionExecutor:
                     ),
                     None,
                 )
-                edges = tuple(prepared_inputs[task.task_id][source] for source in sources)
-                refs = session.ownership.reserve(sources, [(work, [task])], {work.id: edges})[work.id]
+                edges = session.ownership.reserve(sources, task)
+                refs = tuple(edge.ref for edge in edges)
                 work.steer(
                     list(sources),
                     None,
@@ -1082,10 +1113,8 @@ class DecisionExecutor:
             elif not retained:
                 control.receipt["input_delivery"] = "incomplete"
 
-    def _steer(self, entry: _PlannedAction, action: Steer, execution: _DecisionExecution) -> None:
-        session = self.session
-        targets = self._targets(action, stopping=False)
-        control, extra = entry.control, entry.extra
+    @staticmethod
+    def _split_steer_targets(targets):
         ended = [
             task_id
             for _, ids, _, tasks in targets
@@ -1095,13 +1124,25 @@ class DecisionExecutor:
         live = [
             (work, [task for task in tasks if task is not None and not task.ended]) for _, _, work, tasks in targets
         ]
-        live = [(work, tasks) for work, tasks in live if tasks]
+        return ended, [(work, tasks) for work, tasks in live if tasks]
+
+    def _continuation_specs(self, ended: list[str]) -> tuple[TaskSpec, ...]:
+        return tuple(TaskSpec(self.session.ledger.tasks[task_id].brief or "", task_id) for task_id in ended)
+
+    def _steer(self, entry: _PlannedAction, action: Steer, execution: _DecisionExecution) -> None:
+        session = self.session
+        targets = self._targets(action, stopping=False)
+        control, extra = entry.control, entry.extra
+        ended, live = self._split_steer_targets(targets)
         successors = None
         if ended:
-            specs = tuple(TaskSpec(session.ledger.tasks[task_id].brief or "", task_id) for task_id in ended)
-            scopes = entry.scopes
-            worker_scopes = tuple((scopes[task_id],) if task_id in scopes else () for task_id in ended)
-            successors = self._allocate_work(action.delegations, specs, extra, execution, worker_scopes=worker_scopes)
+            successors = self._allocate_work(
+                action.delegations,
+                self._continuation_specs(ended),
+                extra,
+                execution,
+                worker_scopes=self._scopes_for(entry, ended),
+            )
         control.delivery = {task.task_id: "pending" for _, tasks in live for task in tasks}
         if successors is not None:
             control.delivery.update({task.task_id: "pending" for task in successors.tasks})

@@ -52,14 +52,13 @@ def playback_only(labeled):
     return line(label, json.dumps(receipt, ensure_ascii=False))
 
 
-def present(log, speech, outcome=Outcome.HANDED, *, prefix=None):
+def present(log, speech, outcome=None, *, prefix=None, started=False):
     speech.outcome = outcome
-    speech.audio_started = outcome in (Outcome.PLAYING, Outcome.HEARD, Outcome.CUT)
+    speech.audio_started = started or outcome in (Outcome.HEARD, Outcome.CUT)
     speech.heard = speech.text if outcome is Outcome.HEARD and prefix is None else prefix or ""
     log.presented(
         speech,
         {
-            "complete_conveyance": outcome is Outcome.HEARD and speech.text == speech.heard,
             "context_work_refs": speech.work_refs,
             "results": speech.publication_items,
         },
@@ -248,7 +247,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         await log.delegate(completed)
         self.assertEqual(carried(log), [])
         # The queued receipt was consumed; later physical completion is a new correlated observation.
-        present(log, exchange, Outcome.PLAYING)
+        present(log, exchange, started=True)
         playing = json.loads(carried(log)[0].partition(": ")[2])
         self.assertEqual((playing["playback_state"], playing["recorded_sentence_prefix"]), ("playing", ""))
         self.assertTrue(playing["audio_started"])
@@ -276,7 +275,6 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("task_ref", disposition)
         log.caller("Yes.")
-        log.replace_agent(99, "Unrelated speech.")
         self.assertEqual(log.entries[0].text, disposition)
         await log.delegate(completed)
         self.assertEqual(carried(log), [], "omission evidence is consumed only by a handoff that carried it")

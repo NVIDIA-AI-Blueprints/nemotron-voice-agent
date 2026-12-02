@@ -178,7 +178,7 @@ function AgentTaskCard({ task }: Readonly<{ task: AgentTask }>) {
           {task.attachmentName && <p><strong>Attachment:</strong> {task.attachmentName}</p>}
           {task.query && <p><strong>Query:</strong> {task.query}</p>}
           {task.stage && <p><strong>Stage:</strong> {task.stage}</p>}
-          {task.detail && <p>{task.detail}</p>}
+          {task.detail && <p className="agent-task-detail">{task.detail}</p>}
           {task.workers && task.workers.length > 0 && (
             <ul className="agent-task-workers" aria-label="Backend jobs">
               {task.workers.map((worker) => (
@@ -377,8 +377,10 @@ export function ConversationPanel() {
               stringField(message, "reasoning") ||
               `${previous?.reasoning || ""}${stringField(message, "reasoning_delta")}`,
             response:
-              stringField(message, "response") ||
-              `${previous?.response || ""}${stringField(message, "response_delta")}`,
+              message.response === null
+                ? ""
+                : stringField(message, "response") ||
+                  `${previous?.response || ""}${stringField(message, "response_delta")}`,
             attachmentName: attachmentNameFromMessage(message) || previous?.attachmentName || "",
             createdAt: previous?.createdAt || now,
             updatedAt: now,

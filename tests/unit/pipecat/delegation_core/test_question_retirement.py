@@ -80,8 +80,6 @@ class QuestionRetirementTests(helpers.IMCase):
             port.Start(("D1",), (port.TaskSpec("coffee"), port.TaskSpec("movie"))),
             stop_coffee,
             port.Steer(("D3",), (target,)),
-            port.Steer(("D3",), (target,)),
-            port.Start(("D4",), (port.TaskSpec("coffee", "W1.1"),)),
             port.Start(("D4",), (port.TaskSpec("coffee", "W1.1"),)),
             port.Cancel(("D5",), (target,)),
         )
@@ -157,7 +155,18 @@ class QuestionRetirementTests(helpers.IMCase):
         successor_task = successors[0].task
         self.assertEqual(task.record.successor_task_id, successor_task.task_id)
         state = json.loads(successor_task.backend_state()[0]["content"][0]["text"])["private_backend_state"]
-        received = {row["call_id"]: row for row in state["publications"]}
+        self.assertEqual(
+            state["questions"],
+            [
+                {
+                    "question_id": question.id,
+                    "text": question.text,
+                    "dispatch": "dropped",
+                    "reply_input_refs": [f"{successor_task.task_id}.I{successor_task.input_revision}"],
+                }
+            ],
+        )
+        received = successor_task.presentation.receipts
         self.assertEqual(received["held_status"]["state"], "dropped")
         self.assertEqual(received["held_status"]["task_id"], task.task_id)
         self.assertEqual(received[question.publication_call_id]["state"], "dropped")

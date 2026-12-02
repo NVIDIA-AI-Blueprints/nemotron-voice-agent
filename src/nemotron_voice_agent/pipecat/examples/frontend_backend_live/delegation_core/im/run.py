@@ -11,8 +11,8 @@ import time
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Sequence
-from copy import deepcopy
-from dataclasses import dataclass, field
+from copy import copy, deepcopy
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -20,38 +20,49 @@ from loguru import logger
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
     BackendRun,
     BoundaryInput,
+    ContextBudgetExceeded,
+    ContextualToolSource,
     Delivery,
     Outcome,
     RefusalDetails,
+    ResultFormatter,
     Route,
     Steering,
+    SteeringPreflight,
     StopOutcome,
     TaskContext,
     TaskSummary,
+    ToolSource,
     WorkSummary,
     allowed_tools,
     listed,
     message_phase,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.access import read_only_sources
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.access import (
+    BoundToolSource,
+    read_only_sources,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import (
-    TaskHistory,
-    cut_output,
-    item_size,
+    OptionalContext,
     with_ids,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import (
+    BackendTask,
     InputScope,
+    records_parts,
     routing_context,
     scoped_items,
     settings_for,
     task_request,
-    user_message,
     with_parts,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import (
     CallReports,
     ControlCalls,
+    WorkerUpdate,
+    plain_result_fallback,
+    repaired_result,
+    result_repair_input,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import (
     AtBackstop,
@@ -62,18 +73,24 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     ResponseWriter,
     output_message,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.task_conversation import (
+    TaskConversation,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.task_lifecycle import TaskLifecycle
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.task_presentation import (
     TaskPresentation,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.tools import (
+    WORK_LIFECYCLE_TOOLS,
     WorkTools,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.worker_control import (
     WorkerControl,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+    WorkerAnswer,
     WorkerData,
+    WorkRecords,
     call_arguments,
     message_text,
 )
@@ -175,6 +192,7 @@ class Waiting:
 
     batch: Batch
     record: SteeringRecord
+    prepared: tuple[dict, ...] | None = None
 
 
 @dataclass(eq=False)
@@ -188,23 +206,8 @@ class Parked:
     input_revision: int
     response_ended: bool = False
     window_opened: bool = False
+    late_result_consumed: bool = False
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
-
-
-def request_text(items: list[dict]) -> str:
-    """Return the newest words of a request's user messages, as the work records show them."""
-    texts = []
-    for item in items:
-        content = item.get("content") if item.get("role") == "user" else None
-        if isinstance(content, str):
-            texts.append(content)
-        elif isinstance(content, list):
-            texts.extend(
-                text
-                for part in content
-                if isinstance(part, dict) and isinstance(text := part.get("text"), str) and text
-            )
-    return " ".join(texts)[-RECORD_TEXT_CHARS:]
 
 
 class TaskRun:
@@ -220,26 +223,8 @@ class TaskRun:
         self.business_access = "read_only" if record.verifies is not None else "full"
         self._read_only_tools: frozenset[str] = frozenset()
         self.continues = record.continues or work.record.continues
-        self.execution_owners = {self.task_id}
-        references = [reference for reference in (self.continues, record.verifies) if reference is not None]
-        while references:
-            reference = references.pop()
-            if reference in self.execution_owners:
-                continue
-            predecessor = self.session.ledger.tasks.get(reference)
-            if predecessor is None:
-                continue
-            self.execution_owners.add(reference)
-            references.extend(
-                identity for identity in (predecessor.continues, predecessor.verifies) if identity is not None
-            )
         self.history_mode = record.history_mode
-        self.uncertain_inputs: list[tuple[dict, WorkerData]] = []
-        self._metadata_text = ""
-        self._metadata_revision = 0
-        self.thread_items: list[dict] = []
-        self.ancestor_size = 0
-        self._execution_fact_ids: set[str] = set()
+        self.conversation = TaskConversation(self)
         self.initial_requested = deepcopy(work.requested)
         self.initial_scopes: tuple[InputScope, ...] = ()
         self.pending_scopes: list[InputScope] = []
@@ -250,7 +235,6 @@ class TaskRun:
         self.run: BackendRun | None = None
         self.completed_rounds = 0
         self._round_identity: dict | None = None
-        self.view: TaskHistory | None = None
         self.pending: list[dict] = []
         self.steering: deque[Waiting] = deque()
         self.taken: dict[str, Waiting] = {}
@@ -269,8 +253,10 @@ class TaskRun:
         self.attempt: list[dict] = []
         self.last_terminal: dict | None = None
         self.answered = False
+        self._result_repair: asyncio.Task[dict | None] | None = None
         self.held = False
         self.completed = False
+        self._deferred_input = False
         self.failure: Failure | None = None
         self.grant: asyncio.Future | None = None
         self.outputs_in: asyncio.Future | None = None
@@ -292,11 +278,11 @@ class TaskRun:
             label,
             resolve=self.presentation.resolve_questions,
             set_state=self.lifecycle.set_work_state,
+            display_enabled=bool(self.displays),
         )
         self._readers: dict[str, Callable[[dict], None]] = {
             "response.created": self._attempt_opened,
             "response.output_item.done": self._item_done,
-            "response.completed": self._round_completed,
             "response.failed": self._attempt_failed,
             "response.incomplete": self._attempt_failed,
         }
@@ -309,6 +295,17 @@ class TaskRun:
     def report_state(self, state: str) -> None:
         """Trace the task's visible lifecycle state."""
         self.trace("im.task.state", source_delegation_id=self.request_ids[0], brief=self.brief, state=state)
+        self.session.ownership.publish_task_state(self)
+
+    @property
+    def execution_state(self) -> str:
+        """Report physical stop evidence alongside the task's ordinary execution state."""
+        stop = self.record.stop
+        if stop.state == "stop_requested":
+            return "stopping"
+        if stop.state == "unconfirmed" and not stop.quiescent_later:
+            return "stop_unconfirmed"
+        return self.record.state
 
     def move(self, state: str) -> None:
         """Update the task record and report a changed state."""
@@ -325,10 +322,13 @@ class TaskRun:
             await self._slot()
             self.run = self.work.task_started(self)
             while True:
-                await self._read_events()
+                repair = await self._read_events()
                 while any(self.app_placement_pending(call) for call in self.app_calls.values()):
                     await self.wait_for_placement()
                 if self.lifecycle.stop_reason is not None:
+                    break
+                if repair is not None:
+                    await self._repair_answer(*repair)
                     break
                 if not self.lifecycle.suspension_active:
                     if not self.app_calls:
@@ -348,7 +348,7 @@ class TaskRun:
                     break
                 await self.run.resume()
             if self.lifecycle.stop_reason is None:
-                self.completed = self.answered or bool(self.app_calls)
+                self.completed = self.answered or bool(self.app_calls) or (self._deferred_input and bool(self.steering))
                 self.failure = None if self.completed else NO_ANSWER
         except asyncio.CancelledError:
             if self.lifecycle.stop_reason is None:
@@ -398,24 +398,29 @@ class TaskRun:
         self.move("running")
         self.work.execution_changed()
 
-    async def _read_events(self) -> None:
+    async def _read_events(self) -> tuple[dict, int] | None:
+        """Read to the end of the invocation before retrying the result format."""
         self.answered = False
+        repair = None
         events = self.run.events()
         try:
             async for raw in events:
-                reader = self._readers.get(raw.get("type", ""))
-                if reader is not None:
+                kind = raw.get("type", "")
+                if kind == "response.completed":
+                    repair = self._round_completed(raw)
+                elif (reader := self._readers.get(kind)) is not None:
                     reader(raw)
                 # The round's calls were refused while the conductor decides: read on once it has.
                 if self.held:
                     self.held = False
                     await self.session.dispatch_placement(require_attachment=not self.after_call)
                     if self.lifecycle.stop_reason is not None:
-                        return
+                        return None
         finally:
             close = getattr(events, "aclose", None)
             if close is not None:
                 await close()
+        return repair
 
     def _gated(self) -> bool:
         """Refuse the round's app calls after the call or at the commit gate; return whether it refused them.
@@ -499,44 +504,99 @@ class TaskRun:
             self.outputs_in.set_result(None)
         self.wake.set()
 
+    def steering_items(
+        self, batch: Batch, steering_id: str | None = None, *, include_other_work: bool = True
+    ) -> list[dict]:
+        """Render an update and the source evidence the task needs to resolve an open question."""
+        items = list(self.work.steering_items(batch, self, include_other_work=include_other_work))
+        questions = [q for q in self.presentation.owned_questions() if q.open]
+        if batch.caller_input and questions:
+            sources = [item["id"] for item in batch.items if item.get("role") == "user" and item.get("id")]
+            if sources:
+                pending = "\n".join(f"{q.id} — {q.text}" for q in questions)
+                source_note = WorkRecords(
+                    type="message",
+                    role="developer",
+                    content=[
+                        {
+                            "type": "input_text",
+                            "text": f"Open questions\n{pending}\n\nCaller reply references\n" + "\n".join(sources),
+                        }
+                    ],
+                )
+                if steering_id is not None:
+                    source_note["id"] = f"{self.task_id}.{steering_id}.sources"
+                items.append(source_note)
+        return items
+
+    def check_steering_input(self, batch: Batch, host_items: Sequence[dict]) -> None:
+        """Fit the input before waking an existing worker invocation."""
+        items = [*self.steering_items(batch, include_other_work=False), *host_items]
+        self._check_steering_items(items, self.unapplied())
+
+    @property
+    def awaiting_start(self) -> bool:
+        """Whether updates enter the first request instead of an existing invocation."""
+        return not self.conversation.started and self.control_run is None
+
+    def _startup_draft(self, work: WorkRun) -> TaskRun:
+        task = TaskRun(work, deepcopy(replace(self.record)))
+        task.record.move("running")
+        task.initial_requested = list(self.initial_requested)
+        task.initial_scopes = self.initial_scopes
+        task.pending = list(self.pending)
+        task.pending_scopes = list(self.pending_scopes)
+        task.request_ids = list(self.request_ids)
+        task.scope_applied = self.scope_applied
+        return task
+
+    def add_before_start(self, batch: Batch) -> None:
+        """Retain a correction in the first request for a worker still waiting to start."""
+        if batch.scopes:
+            self.history_mode = self.record.history_mode = "focused"
+        if self.history_mode == "focused" or self.work.started_at is not None:
+            self.pending.extend(deepcopy(batch.items))
+            self.pending_scopes.extend(batch.scopes)
+        else:
+            self.initial_requested.extend(deepcopy(batch.items))
+        self.request_ids.extend(source for source in batch.delegations if source not in self.request_ids)
+
+    def record_initial_input(self, *, preview: bool = False) -> None:
+        """Record the caller sources carried in the first model request."""
+        initial = self.initial_requested if self.history_mode == "focused" else self.work.input
+        self.presentation.landed_input([*initial, *self.pending], preview=preview)
+
+    def _check_steering_items(self, items: Sequence[dict], waiting: Sequence[Waiting]) -> None:
+        run = self.control_run or self.run
+        if self.conversation.started and isinstance(run, SteeringPreflight):
+            pending = [
+                item
+                for row in waiting
+                for item in (row.prepared or self.steering_items(row.batch, include_other_work=False))
+            ]
+            run.check_steering_input([*pending, *items])
+        else:
+            self.conversation.check_input_fit(items)
+
     def take_steering(self) -> Steering:
         """Take the oldest input with the same source references for business and control calls."""
         waiting = self.steering[0]
-        items = list(self.work.steering_items(waiting.batch, self))
-        if waiting.batch.caller_input and any(q.open for q in self.presentation.owned_questions()):
-            sources = [item["id"] for item in waiting.batch.items if item.get("role") == "user" and item.get("id")]
-            if sources:
-                items.append(
-                    {
-                        "type": "message",
-                        "role": "developer",
-                        "id": f"{self.task_id}.{waiting.record.id}.sources",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": json.dumps(
-                                    {
-                                        "private_backend_data": {
-                                            "source_message_ids": sources,
-                                            "proves_delivery": False,
-                                            "caller_order": [
-                                                (identity, self.session.caller_order(identity)) for identity in sources
-                                            ],
-                                        }
-                                    }
-                                ),
-                            }
-                        ],
-                    }
-                )
+        items = self.steering_items(waiting.batch, waiting.record.id)
+        if self.history_mode == "shared" and waiting.batch.delegations and not waiting.batch.scopes:
+            try:
+                self._check_steering_items(items, [*self.taken.values(), *list(self.steering)[1:]])
+            except ContextBudgetExceeded:
+                items = self.steering_items(waiting.batch, waiting.record.id, include_other_work=False)
         self.steering.popleft()
         waiting.record.move("taken")
         steering = Steering(waiting.record.id, tuple(items))
+        waiting.prepared = steering.items
         self.taken[steering.id] = waiting
         return steering
 
     def _requeue_steering(self, waiting: Waiting) -> None:
         """Restore a batch to its original position even if the adapter returns batches out of order."""
+        waiting.prepared = None
         index = bisect_left(self.steering, waiting.record.enqueue_order, key=lambda queued: queued.record.enqueue_order)
         self.steering.insert(index, waiting)
 
@@ -562,16 +622,8 @@ class TaskRun:
         receipt = {"steering_id": steering.id, "source_delegation_ids": list(batch.delegations)}
         if control_only:
             receipt["control_only"] = True
-        self.remember_uncertain_input(receipt, {"steering_id": steering.id, "items": steering.items})
+        self.conversation.remember_uncertain_input(receipt, {"steering_id": steering.id, "items": steering.items})
         self.session.ownership.delivery_unknown(self, batch)
-
-    def remember_uncertain_input(self, receipt: dict, details: dict) -> None:
-        """Keep the delivery receipt separate from the message and tool content it describes."""
-        data = WorkerData(
-            user_message(json.dumps({"uncertain_input_evidence": details}, ensure_ascii=False)),
-            id=f"{self.task_id}.uncertain.{len(self.uncertain_inputs) + 1}",
-        )
-        self.uncertain_inputs.append((receipt, data))
 
     def end(self) -> None:
         """End the task: its record moves to how it ended."""
@@ -683,7 +735,7 @@ class TaskRun:
                 metadata.update(model=model, model_source="provider_event")
         return metadata
 
-    def _round_completed(self, raw: dict) -> None:
+    def _round_completed(self, raw: dict) -> tuple[dict, int] | None:
         items, self.attempt, self.last_terminal = self.attempt, [], None
         self.trace_round_usage(raw)
         usage = (raw.get("response") or {}).get("usage")
@@ -696,11 +748,14 @@ class TaskRun:
         answer = finals[-1] if finals else None
         if answer is not None and not answer.get("id"):
             answer["id"] = uid("msg")
-        self.view.join(items)
-        self.thread_items.extend(deepcopy(items))
-        for message in messages:
-            if message is not answer:
-                self.session.commentary(self, message)
+        history = []
+        for item in items:
+            if item is answer:
+                item = WorkerAnswer(item)
+            elif item.get("type") == "message":
+                item = self.session.commentary(self, item)
+            history.append(item)
+        self.conversation.join(history)
         self.call_order = [call.get("call_id", "") for call in calls]
         self.app_calls = {}
         for call in calls:
@@ -714,16 +769,76 @@ class TaskRun:
             and self.lifecycle.stop_reason is None
         )
         if answer is not None:
-            self._answer(answer)
+            text, revision = message_text(answer), self.input_revision
+            paired = self.session.result_format.pairs_output(self.request_settings.options)
+            update = self.session.result_format.update(text, paired=paired)
+            if update is None:
+                if isinstance(self.session.backend, ResultFormatter) and self.texts.result_repair_note:
+                    return answer, revision
+                update = plain_result_fallback(text)
+            self._answer(answer, update, revision)
+        return None
 
-    def _answer(self, message: dict) -> None:
-        """Mark the round answered, keep its text on the task's record, and have the Work write ``message``."""
+    async def _repair_answer(self, message: dict, revision: int) -> None:
+        text = message_text(message)
+        update = await self._retry_result(text)
+        if self.lifecycle.suspension_active:
+            await self.lifecycle.await_resumption()
+            if self.stop_reason is None:
+                await self._slot()
+        if self.stop_reason is None:
+            self._answer(message, update if update is not None else plain_result_fallback(text), revision)
+
+    def _answer(self, message: dict, update: WorkerUpdate | None, revision: int) -> None:
+        """Record the speech and publish the two parts of the worker's result."""
+        if update is None:
+            self.trace("im.answer.invalid_format")
+            return
         self.answered = True
-        self.record.answer = message_text(message)
+        self.record.answer = update.speak
         self.record.answer_item_id = message["id"]
+        self.record.published_answer_item_id = None
         self.record.answer_publication = "pending"
         self.trace("im.answer.ready")
-        self.work.answer(self, message)
+        self.work.answer(self, update, revision=revision)
+
+    async def _retry_result(self, text: str) -> WorkerUpdate | None:
+        """Try the display format once via the backend, using only the finished answer."""
+        backend, note = self.session.backend, self.texts.result_repair_note
+        if (
+            not isinstance(backend, ResultFormatter)
+            or not text.strip()
+            or not self.permits_output(allow_detached=True)
+            or self.steering
+            or self.taken
+            or self.work.unheard()
+        ):
+            return None
+        model = self.request().get("model")
+        self.trace("backend.result_repair.started", requested_model=model)
+        self._result_repair = asyncio.create_task(
+            backend.format_result(model, result_repair_input(note, text)), name=f"format-result-{self.task_id}"
+        )
+        try:
+            (response,) = await asyncio.gather(self._result_repair, return_exceptions=True)
+        finally:
+            self._result_repair = None
+        if isinstance(response, BaseException):
+            self.trace("backend.result_repair.finished", error_type=type(response).__name__, used=False)
+            return None
+        update = repaired_result(response, text) if response is not None else None
+        self.trace(
+            "backend.result_repair.finished",
+            used=update is not None,
+            model=response.get("model") if response else None,
+            usage=response.get("usage") if response else None,
+        )
+        return update
+
+    def interrupt_result_repair(self) -> None:
+        """Cut the tool-free formatting attempt."""
+        if self._result_repair is not None:
+            self._result_repair.cancel()
 
     @property
     def texts(self) -> Texts:
@@ -739,208 +854,49 @@ class TaskRun:
             request.update(tools=[], tool_choice="auto")
         return request
 
+    @property
+    def request_settings(self) -> BackendTask:
+        """Return the settings used by this task's model request."""
+        if self.start_settings is not None:
+            return settings_for(self.start_settings, self.session.defaults)
+        return self.work.settings
+
     def history(self, extra: Sequence[dict] = ()) -> list[dict]:
-        """Return task history, private state and required extras within the same budget, without applying input."""
-        return self.view.history((*self.backend_state(extra), *extra))
+        """Return the next model request's budgeted history."""
+        return self.conversation.history(extra)
+
+    def check_history_fit(
+        self, extra: Sequence[dict], *, pending_calls: Sequence[dict] = (), unconfirmed_calls: Sequence[str] = ()
+    ) -> None:
+        """Validate a continuation's input without updating the model view."""
+        self.conversation.check_history_fit(extra, pending_calls=pending_calls, unconfirmed_calls=unconfirmed_calls)
+
+    def defer_unapplied_input(self) -> None:
+        """Leave certainly unsent input with Core after a successful invocation."""
+        self._deferred_input = True
 
     def refresh_history(self, *, unconfirmed_calls: Sequence[str] = ()) -> None:
-        """Refresh exact inherited facts without replacing this task's own history or admitting new caller input."""
-        if self.view is None:
-            return
-        unconfirmed = set(unconfirmed_calls) & self.session.ledger.actions.keys()
-        if any(self.session.ledger.actions[call_id].task not in self.execution_owners for call_id in unconfirmed):
-            raise ValueError("Execution facts must name only recorded calls of this exact task thread")
-        prefix = self.view.items[: self.view.base]
-        own = self.view.own()
-        ancestor = self.session.retained_thread(self.continues)
-        if ancestor is not None:
-            if self.history_mode == "focused":
-                prefix = [*ancestor, *prefix[self.ancestor_size :]]
-            self.thread_items[: self.ancestor_size] = deepcopy(ancestor)
-            self.ancestor_size = len(ancestor)
-
-        def reconcile(items: list[dict]) -> list[dict]:
-            refreshed = []
-            for item in items:
-                if item.get("type") == "function_call_output":
-                    action = self.session.ledger.actions.get(item.get("call_id"))
-                    if action is not None:
-                        output = (
-                            action.late_output
-                            if action.late_outcome is not None
-                            else action.output
-                            if action.state in ("done", "failed")
-                            else None
-                        )
-                        if output is not None:
-                            item = {**item, "output": output}
-                refreshed.append(item)
-            return refreshed
-
-        view = TaskHistory(reconcile(prefix), self.view.budget, self.view.output_chars, self.view.marker)
-        view.join(reconcile(own))
-        self.view = view
-        self.thread_items = reconcile(self.thread_items)
-        calls = {item.get("call_id") for item in view.items if item.get("type") == "function_call"}
-        outputs = {item.get("call_id") for item in view.items if item.get("type") == "function_call_output"}
-        represented = calls & outputs
-        self._execution_fact_ids = unconfirmed | {
-            action.id
-            for action in self.session.ledger.actions.values()
-            if action.task in self.execution_owners
-            and action.runner != "im"
-            and (action.id not in represented or not action.ended)
-        }
-        self.history()
-
-    def _execution_facts(self) -> list[dict]:
-        """Read current exact execution receipts that ordinary native history cannot establish."""
-        facts = []
-        for action in self.session.ledger.actions.values():
-            if action.task not in self.execution_owners or action.runner == "im":
-                continue
-            if action.id not in self._execution_fact_ids and action.late_outcome is None:
-                continue
-            recorded = action.execution_fact()
-            output = recorded["output"]
-            fact = {key: recorded[key] for key in ("call_id", "task_id", "name", "arguments", "outcome", "has_result")}
-            fact["output"] = None
-            if action.late_outcome is not None:
-                fact["late_evidence"] = True
-            if fact["has_result"] and output is not None:
-                trimmed = cut_output(
-                    {"type": "function_call_output", "output": output},
-                    self.session.settings.tool_output_chars,
-                    self.texts.cut_output,
-                )["output"]
-                fact.update(output=trimmed, output_truncated=trimmed != output)
-            facts.append(fact)
-        return facts
+        """Refresh the model's view after a native invocation settles."""
+        self.conversation.refresh_history(unconfirmed_calls=unconfirmed_calls)
 
     def backend_state(self, extra: Sequence[dict] = ()) -> tuple[dict, ...]:
-        """Fresh host state for adapters; it grants no input application or business authority."""
-        budget = self.view.extra_budget(extra) if self.view is not None else self.context_budget
-        return self.backend_state_for_budget(budget)
-
-    def backend_state_for_budget(self, budget: int | None) -> tuple[dict, ...]:
-        """Render canonical task evidence for a backend request with this budget."""
-        questions = self.presentation.owned_questions()
-        executions = self._execution_facts()
-        if not self.session.work_tools and not executions:
-            return ()
-        if (
-            self.brief
-            or questions
-            or self.uncertain_inputs
-            or self.presentation.receipts
-            or self.presentation.input_revision > 1
-            or executions
-            or self.lifecycle.suspension_active
-            or self.business_access != "full"
-        ):
-            evidence = {
-                "private_backend_state": {
-                    "task_id": self.task_id,
-                    "business_access": self.business_access,
-                    "verification_of": self.record.verifies,
-                    "execution_state": self.record.state,
-                    "pause_requested": self.lifecycle.want_paused,
-                    "pause_confirmation": self.lifecycle.pause_outcome,
-                    "initial_assignment": self.brief,
-                    "continues": self.continues,
-                    "questions": [
-                        {
-                            "question_id": q.id,
-                            "text": q.text,
-                            "creator_task_id": q.creator_task_id,
-                            "owner_task_id": q.owner_task_id,
-                            "previous_owners": q.previous_owners,
-                            "created_input_revision": q.created_input_revision,
-                            "dispatch": q.dispatch,
-                            "resolution": q.resolution,
-                            "input_revision": q.input_revision,
-                            "input_ref": q.input_ref,
-                            "response_id": q.response_id,
-                            "item_id": q.item_id,
-                            "publication_call_id": q.publication_call_id,
-                        }
-                        for q in questions
-                        if q.open
-                    ],
-                    "recent_resolutions": [
-                        {"question_id": q.id, "disposition": q.resolution, "input_ref": q.input_ref}
-                        for q in questions
-                        if not q.open
-                    ][-16:],
-                    "publications": list(self.presentation.receipts.values()),
-                    "uncertain_inputs": [receipt for receipt, _ in self.uncertain_inputs],
-                    "applied_inputs": [
-                        {
-                            "input_ref": row.id,
-                            "revision": row.revision,
-                            "source_message_ids": row.source_message_ids,
-                            "caller_order": row.caller_order,
-                        }
-                        for row in self.presentation.input_receipts.values()
-                    ],
-                }
-            }
-            if executions:
-                evidence["private_backend_state"]["execution_facts"] = executions
-            details = tuple(data for _, data in self.uncertain_inputs)
-            if budget is not None:
-                budget -= sum(map(item_size, details))
-            item = self._fit_backend_state(evidence, budget)
-            encoded = item["content"][0]["text"]
-            if encoded != self._metadata_text:
-                self._metadata_text = encoded
-                self._metadata_revision += 1
-            item["id"] = f"{self.task_id}.state.{self._metadata_revision}"
-            return (item, *details)
-        return ()
-
-    @staticmethod
-    def _fit_backend_state(evidence: dict, budget: int | None) -> dict:
-        """Make room by omitting historical rows from the view without changing their canonical receipts."""
-        content = {"type": "input_text"}
-        item = {"type": "message", "role": "developer", "content": [content]}
-
-        def fits() -> bool:
-            content["text"] = json.dumps(evidence)
-            return budget is None or item_size(item) <= budget
-
-        if fits():
-            return item
-        state = evidence["private_backend_state"]
-        publications = state["publications"]
-        inputs = state["applied_inputs"]
-        resolutions = state["recent_resolutions"]
-        latest = inputs[-1:]
-        referenced = {row["input_ref"] for row in resolutions}
-        for rows, optional in (
-            (publications, [row for row in publications if row["state"] != "pending"]),
-            (inputs, [row for row in inputs[:-1] if row["input_ref"] not in referenced]),
-        ):
-            for row in optional:
-                rows.remove(row)
-                if fits():
-                    return item
-        while resolutions:
-            ref = resolutions.pop(0)["input_ref"]
-            if not any(row["input_ref"] == ref for row in [*latest, *resolutions]):
-                inputs[:] = [row for row in inputs if row["input_ref"] != ref]
-            if fits():
-                return item
-        raise RuntimeError("Backend context budget exceeded")
+        """Return current host evidence for the model request."""
+        return self.conversation.backend_state(extra)
 
     def tools(self) -> WorkTools:
         """Return the IM's work tools for this task."""
         return self.work_tools
 
-    def tool_sources(self, sources: Sequence) -> tuple:
-        """A verification execution can use only host-declared read-only source capabilities."""
+    def tool_sources(self, sources: Sequence[ToolSource]) -> tuple[ToolSource, ...]:
+        """Bind opted-in application sources and limit verification to trusted read-only tools."""
+        sources = tuple(
+            BoundToolSource(source, self.presentation.tool_context)
+            if isinstance(source, ContextualToolSource)
+            else source
+            for source in sources
+        )
         selected, self._read_only_tools = read_only_sources(sources)
-        return tuple(sources) if self.business_access == "full" else selected
+        return sources if self.business_access == "full" else selected
 
     def route(self, call: dict) -> Route:
         """Return who runs ``call``, decided once per call, when the adapter or the round reader first asks."""
@@ -1107,16 +1063,14 @@ class TaskRun:
         output when no request arrived since.
         """
         texts, name = self.session.texts, call.get("name", "")
-        settings = (
-            settings_for(self.start_settings, self.session.defaults)
-            if self.start_settings is not None
-            else self.work.settings
-        )
+        settings = self.request_settings
         declared = [tool for tool in settings.tools if tool.get("type") == "function" and tool.get("name") == name]
         if self.ended or self.lifecycle.stop_reason is not None or self.lifecycle.own_cancel:
             return "stopped", texts.stopped_output
         if self.lifecycle.suspension_active and name not in self.work_tools.names:
             return "paused", texts.paused_output
+        if name in WORK_LIFECYCLE_TOOLS and name not in self.work_tools.names:
+            return ("clash", texts.clash_output) if declared else ("unlisted", texts.unlisted_output)
         if self.business_access != "full" and name not in self.work_tools.names and name not in self._read_only_tools:
             return "unlisted", texts.unlisted_output
         if declared and name in self.work_tools.names:
@@ -1253,34 +1207,14 @@ class TaskRun:
         return CONTROL_REPORTS if name in self.work_tools.names else ITEM_REPORTS
 
     def progress(self, text: str) -> None:
-        """Report activity that is not model text: a progress note, never history."""
+        """Report a caller-facing status authored by the backend runtime."""
         if text.strip():
             self.record.progress = text
             self.session.progress(self, text)
 
     def take_boundary_input(self) -> BoundaryInput:
         """Join the outputs to the history and hand over waiting steering: a safe point."""
-        order = {call_id: index for index, call_id in enumerate(self.call_order)}
-        represented = {item.get("call_id") for item in self.view.items if item.get("type") == "function_call"}
-        outputs = sorted(
-            (item for identity, item in self.outputs.items() if identity in represented),
-            key=lambda item: order.get(item.get("call_id"), len(order)),
-        )
-        self.outputs = {identity: item for identity, item in self.outputs.items() if identity not in represented}
-        # A native tool can finish before its containing model round commits. Keep its real receipt as host
-        # evidence until the matching call is actually in this provider history; never insert an orphan output.
-        self._execution_fact_ids.update(self.outputs)
-        if outputs:
-            self.view.join(outputs)
-            self.thread_items.extend(deepcopy(outputs))
-        represented_outputs = {
-            item.get("call_id") for item in self.view.items if item.get("type") == "function_call_output"
-        }
-        represented_calls = {item.get("call_id") for item in self.view.items if item.get("type") == "function_call"}
-        if self.control.items and represented_calls.issubset(represented_outputs) and self.control.run is None:
-            self.view.join(self.control.items)
-            self.thread_items.extend(deepcopy(self.control.items))
-            self.control.items.clear()
+        outputs = self.conversation.take_outputs()
         steering = None
         if (
             self.steering
@@ -1301,12 +1235,11 @@ class TaskRun:
             return
         waiting.record.move(delivery)
         if delivery == "applied":
-            self.view.join(list(steering.items))
+            self.conversation.join(list(steering.items), thread_items=waiting.batch.worker_items())
             if waiting.batch.caller_input:
                 self.presentation.landed_input(waiting.batch.items)
                 self.request_ids.extend(d for d in waiting.batch.delegations if d not in self.request_ids)
             self.scope_applied |= bool(waiting.batch.scopes)
-            self.thread_items.extend(deepcopy(waiting.batch.worker_items()))
             self._applied_ownership(waiting.batch)
         elif delivery == "unknown":
             self._remember_uncertain_steering(steering, waiting.batch)
@@ -1351,9 +1284,7 @@ class TaskRun:
 
     def visible_tools(self) -> list[dict]:
         """Retain complete caller-visible call/output pairs, preserving identities and order."""
-        if self.view is None:
-            return []
-        items = self.view.own()
+        items = self.conversation.own()
         names = self.displays | {"caller_message"}
         actions = self.session.ledger.actions
         calls = {
@@ -1375,7 +1306,6 @@ class TaskRun:
         answer = record.retained_answer
         end = record.ended_at if record.ended_at is not None else time.monotonic()
         seconds = end - record.started_at if record.started_at is not None else 0.0
-        results, omitted = self.session.task_results(self.task_id)
         return TaskSummary(
             record.id,
             record.state,
@@ -1400,8 +1330,7 @@ class TaskRun:
             ),
             stop="stopped" if self.record.stop.quiescent_later else self.record.stop.state,
             answer_publication=self.record.answer_publication,
-            tool_results=results,
-            tool_results_omitted=omitted,
+            tool_results=self.session.task_results(self.task_id),
             continues=record.continues,
             successor_task_id=record.successor_task_id,
             successor_work_id=record.successor_work_id,
@@ -1519,7 +1448,11 @@ class WorkRun:
         self.done = asyncio.Event()
         self.start_barrier: asyncio.Future[None] | None = None
         self._backstop: asyncio.TimerHandle | None = None
-        self.branch_ref = session.ownership.register(self)
+        self.branch_ref = uid("branch")
+        self.predecessor_refs: set[str] = set()
+        self.predecessor_items: tuple[str, ...] = ()
+        self.binding_revision = 0
+        self.shared_response = False
 
     @property
     def carrier(self) -> str:
@@ -1560,7 +1493,6 @@ class WorkRun:
         )
         if self.record.state != state:
             self.record.move(state)
-            self.session.ownership.publication_changed(self)
 
     def parked(self) -> set[Parked]:
         """Return its responses that ended with the app's calls and wait for their outputs."""
@@ -1580,7 +1512,7 @@ class WorkRun:
                 carrier.state == "waiting_client" and self.session.book.writer(self.carrier) is not None
             ):
                 carrier.move("running")
-            self.input = self.session.work_input(self)
+            self.input = deepcopy(self.requested)
             self.start_response()
             limit = self.session.settings.work_timeout_seconds
             if limit is not None:
@@ -1591,34 +1523,39 @@ class WorkRun:
         task.record.started_at = time.monotonic()
         if task.start_settings is None:
             task.start_settings = self.request()
-        initial = task.initial_requested if task.history_mode == "focused" else self.requested
-        task.presentation.landed_input([*initial, *task.pending])
+        task.record_initial_input()
         self.session.ownership.initial_applied(task)
-        task.view = self.session.history_for(self, task)
-        task.refresh_history()
+        self.session.start_task_history(task)
         return task.run if task.run is not None else self.session.backend.start(task)
 
     def request(self) -> dict:
         """Return the settings of the next model call of any of its tasks, the instructions composed."""
-        return task_request(self.settings, *self.session.instruction_notes())
+        return task_request(self.settings, *self.session.instruction_notes(self.settings))
 
-    def steering_items(self, batch: Batch, task: TaskRun | None = None) -> list[dict]:
-        """Return a batch's requests as a task takes them: the records block and the closing line in the newest one.
-
-        The records list the batch's requests under this Work, which they join.
-        """
+    def steering_items(self, batch: Batch, task: TaskRun, *, include_other_work: bool) -> list[dict]:
+        """Return the batch's caller input and a separate snapshot of relevant work."""
         if not batch.delegations:
             return batch.worker_items()
-        if task is not None and (task.history_mode == "focused" or batch.scopes):
-            records = json.dumps(
-                self.record_line(batch.delegations, task, scoped=bool(batch.scopes)), ensure_ascii=False
-            )
+        if task.history_mode == "focused" or batch.scopes:
+            records = json.dumps(self.record_line(task), ensure_ascii=False)
             return with_parts(
                 batch.worker_items(),
                 self.session.texts.records_block.format(records=records),
                 self.session.texts.closing_line,
             )
-        return with_parts(batch.items, *self.session.records_parts(joining={self.id: batch.delegations}))
+        parts = records_parts(
+            self.session.texts.records_block,
+            self.session.texts.closing_line,
+            [self.record_line()],
+        )
+        if not include_other_work:
+            return with_parts(batch.items, *parts)
+        full = self.session.records_parts()
+        if not full or full == parts:
+            return with_parts(batch.items, *parts)
+        items = with_parts(batch.items, *full)
+        items[-1] = OptionalContext(items[-1], required=with_parts([], *parts)[0])
+        return items
 
     def write(
         self,
@@ -1638,13 +1575,13 @@ class WorkRun:
         if writer is None or self.held:
             if not self.unheard():
                 self.held.append(emission)
-                self.session.ownership.publication_changed(self)
+                self.session.ownership.output_held(self)
             else:
                 emission.discard("no_listener")
             return
         if not self._emit(emission, writer):
             self.held.append(emission)
-            self.session.ownership.publication_changed(self)
+            self.session.ownership.output_held(self)
 
     def _emit(self, emission: HeldEmission, writer: ResponseWriter) -> bool:
         if emission.discarded:
@@ -1690,20 +1627,16 @@ class WorkRun:
 
     def prune_discarded_publications(self) -> None:
         """Remove settled caller messages without changing the order of other held output."""
-        remaining = [emission for emission in self.held if not emission.discarded]
-        if len(remaining) != len(self.held):
-            self.held = remaining
-            self.session.ownership.publication_changed(self)
+        self.held = [emission for emission in self.held if not emission.discarded]
 
     def drop_held(self, reason: str) -> None:
         """Preserve never-written receipts when an entire held queue loses its owner."""
-        if self.held:
-            for emission in self.held:
-                emission.discard(reason)
-            self.held.clear()
-            self.session.ownership.publication_changed(self)
+        for emission in self.held:
+            emission.discard(reason)
+        self.held.clear()
 
-    def _flush(self) -> None:
+    def flush_held_output(self) -> None:
+        """Drain this Work's queued publications while its current response is writable."""
         while self.held:
             writer = self.session.book.running(self.carrier)
             if writer is None:
@@ -1711,17 +1644,14 @@ class WorkRun:
             if not self._emit(self.held[0], writer):
                 return
             self.held.pop(0)
-            self.session.ownership.publication_changed(self)
 
-    def answer(self, task: TaskRun, message: dict) -> None:
-        """Write a task's answer as its own ``final_answer`` item, at once or held; it is never merged with another."""
+    def answer(self, task: TaskRun, update: WorkerUpdate, *, revision: int) -> None:
+        """Write a task's screen detail and speech together when its result is eligible."""
         result = task.record.result
         if result.state == "none":
             result.move("final")
         if task.stop_reason is None:
-            text = message_text(message)
-
-            revision = task.input_revision
+            text = update.speak
 
             def written(writer: ResponseWriter) -> None:
                 if (
@@ -1734,7 +1664,12 @@ class WorkRun:
                     task.trace("im.answer.superseded")
                     return
                 self.session.notes.drop(self.carrier, branch_ref=self.branch_ref)
+                if update.display and update.display.strip():
+                    self.session.result_format.publish_display(
+                        writer, update.display, self.session.settings.display_label
+                    )
                 item = writer.message(text, "final_answer")
+                task.record.published_answer_item_id = item["id"]
                 task.record.answer_publication = "written"
                 task.trace("im.answer.written", item_id=item["id"], response_id=writer.id)
                 if result.state == "final":
@@ -1867,13 +1802,9 @@ class WorkRun:
         scopes: tuple[InputScope, ...] = (),
     ) -> None:
         """Join these requests to the Work's open tasks, or to one; a running task takes them at its next safe point."""
-        items = [
-            *deepcopy(list(extra)),
-            *[item for delegation in delegations for item in self.session.request_items(delegation)],
-        ]
         batch = Batch(
             list(delegations),
-            items,
+            self.session.placement_items(delegations, extra),
             brings,
             placement_refs=placement_refs,
             call_generation=self.session.call_generation,
@@ -1892,34 +1823,63 @@ class WorkRun:
         batch = Batch([], items, None, call_generation=self.session.call_generation)
         self._steer(batch, [task for task in owners if not task.ended and task.stop_reason is None])
 
+    def check_startup_updates(self, updates: Sequence[tuple[TaskRun, Batch]], *, stopping: set[TaskRun]) -> None:
+        """Fit the complete projected first input for queued workers before admitting any update."""
+        draft = copy(self)
+        draft.record = replace(self.record)
+        draft.record.move("running")
+        draft.held = []
+        draft.requested = list(self.requested)
+        targets = dict.fromkeys(task for task, _ in updates)
+        tasks = {task: task._startup_draft(draft) for task in targets}
+        for task, batch in updates:
+            draft._add_before_start(batch, [tasks[task]])
+            if batch.scopes:
+                draft._retain_scoped_input(batch)
+        if len(draft.requested) != len(self.requested):
+            for task in self.open_tasks():
+                if (
+                    task not in tasks
+                    and task not in stopping
+                    and task.awaiting_start
+                    and task.stop_reason is None
+                    and task.history_mode == "shared"
+                ):
+                    tasks[task] = task._startup_draft(draft)
+        draft.input = draft.requested if draft.started_at is None else self.input
+        for task in tasks.values():
+            task.record_initial_input(preview=True)
+            self.session.start_task_history(task)
+
+    def _add_before_start(self, batch: Batch, targets: Sequence[TaskRun]) -> None:
+        if self.started_at is None and not batch.scopes:
+            self.requested.extend(batch.items)
+        for target in targets:
+            target.add_before_start(batch)
+
+    def _retain_scoped_input(self, batch: Batch) -> None:
+        existing = {item.get("id") for item in self.requested}
+        self.requested.extend(item for item in batch.items if not item.get("id") or item["id"] not in existing)
+
     def _steer(self, batch: Batch, targets: list[TaskRun]) -> None:
         """Join ``batch`` to ``targets``, or to the Work's input before the Work starts."""
         if batch.scopes:
             for target in targets:
-                if target.view is None:
+                if not target.conversation.started:
                     target.history_mode = target.record.history_mode = "focused"
         if self.started_at is None and not any(t.control_run for t in targets):
-            if not batch.scopes:
-                self.requested.extend(batch.items)
-            for target in targets:
-                if target.history_mode == "focused":
-                    target.pending.extend(deepcopy(batch.items))
-                    target.pending_scopes.extend(batch.scopes)
-                else:
-                    target.initial_requested.extend(deepcopy(batch.items))
-                target.request_ids.extend(d for d in batch.delegations if d not in target.request_ids)
+            self._add_before_start(batch, targets)
             self.land(batch)
             return
         self.batches.append(batch)
         for target in targets:
-            if target.view is None and target.control_run is None:
-                target.pending.extend(batch.items)
-                target.pending_scopes.extend(batch.scopes)
-                target.request_ids.extend(d for d in batch.delegations if d not in target.request_ids)
+            if target.awaiting_start:
+                target.add_before_start(batch)
                 self.land(batch)
             else:
                 record = self.session.ledger.new_steering(target.task_id)
                 target.steering.append(Waiting(batch, record))
+                target.interrupt_result_repair()
                 if target.control_run is not None:
                     target.control_run.steer()
                 elif target.running:
@@ -1934,25 +1894,18 @@ class WorkRun:
         if batch in self.batches:
             self.batches.remove(batch)
         if batch.scopes:
-            existing = {item.get("id") for item in self.requested}
-            self.requested.extend(item for item in batch.items if not item.get("id") or item["id"] not in existing)
+            self._retain_scoped_input(batch)
         for taker in batch.delegations:
             if taker not in self.requests:
                 self.requests.append(taker)
-                self.session.ownership.input_joined(self)
             self._take_over(taker)
         if batch.brings is not None:
             self.take_settings(batch.brings)
 
     def take_over_at_start(self, takers: list[str]) -> None:
-        """Let the newer requests of a queued Work take it over in turn, each bringing its input."""
+        """Let the newer requests of a queued Work take its response over in turn."""
         for taker in takers:
             self.requests.append(taker)
-            self.session.ownership.input_joined(self)
-            self.requested.extend(self.session.request_items(taker))
-            for task in self.tasks:
-                task.initial_requested.extend(self.session.request_items(taker))
-                task.request_ids.append(taker)
             self._take_over(taker)
 
     def _take_over(self, taker: str) -> None:
@@ -1976,26 +1929,7 @@ class WorkRun:
         if self.session.book.writer(self.carrier) is None and not self.unheard() and not other_parked:
             self.deferred.append(taker)
             return
-        self._hand_over(taker)
-
-    def _hand_over(self, taker: str) -> None:
-        """Hand the Work to ``taker``: its response starts, and the carrier's open one ends with the handover line."""
-        if self.session.ownership.hand_over(self, taker):
-            return
-        book, ledger, older = self.session.book, self.session.ledger, self.carrier
-        book.start(taker, previous=older)
-        if book.writer(older) is not None:
-            book.start(older)
-            line = self.session.texts.handover_line.format(delegation=taker)
-            self.session.notes.drop(older)
-            book.end_after_calls(
-                older, "response.completed", last=lambda writer: writer.message(line, "commentary", source_item=True)
-            )
-        ledger.delegations[older].move("handed_over")
-        self.record.carrier = taker
-        if self.started_at is not None:
-            ledger.delegations[taker].move("running")
-        self.session.observe("backend.handed_over", delegation_id=older, taker=taker, work_id=self.id)
+        self.session.ownership.hand_over(self, taker)
 
     def stop_soon(self, reason: StopReason, task: TaskRun | None = None) -> None:
         """Ask the stop door at once (nothing more is written, calls are refused); confirm it in the background."""
@@ -2026,7 +1960,7 @@ class WorkRun:
                 self.session.unpark(each, stop_state=self.stop_reason.work_state)
             for taker in self.deferred[:]:
                 self.deferred.remove(taker)
-                self._hand_over(taker)
+                self.session.ownership.hand_over(self, taker)
             self.flush()
             if not self.open_tasks():
                 self._finish()
@@ -2043,7 +1977,7 @@ class WorkRun:
         """
         if self.ended:
             return
-        self.session.ownership.expire(parked)
+        self.session.retain_expired_app_frame(parked)
         if not self.deferred:
             if all(work is self for work in self.session.ownership.members(self.carrier)) and self.held:
                 self.drop_held("expired")
@@ -2052,7 +1986,7 @@ class WorkRun:
         self.session.unpark(parked)
         for taker in self.deferred[:]:
             self.deferred.remove(taker)
-            self._hand_over(taker)
+            self.session.ownership.hand_over(self, taker)
         self.flush()
         waiting = dict.fromkeys(task for task, _ in parked.calls.values())
         stuck = [task for task in waiting if task.request_stop(AtDeadline())]
@@ -2130,17 +2064,13 @@ class WorkRun:
             items += [item for task in self.tasks for item in task.visible_tools()]
             for task in self.tasks:
                 if task.record.state == "answered" and (answer := task.record.retained_answer):
-                    items.append(output_message(task.record.answer_item_id or uid("msg"), answer, "final_answer"))
+                    items.append(
+                        WorkerAnswer(output_message(task.record.answer_item_id or uid("msg"), answer, "final_answer"))
+                    )
             return items + untaken
         items = list(self.requested)
         for task in self.tasks:
-            if task.view is not None:
-                task.view.join(task.view.owed(self.session.texts.owed_output, task.outputs))
-                items.extend(
-                    item
-                    for item in task.record.without_superseded_answer(task.view.own())
-                    if not isinstance(item, WorkerData)
-                )
+            items.extend(task.conversation.close())
         return items + untaken
 
     def summary(self) -> WorkSummary:
@@ -2154,31 +2084,27 @@ class WorkRun:
         seconds = end - self.record.queued_at
         return WorkSummary(self.id, self.record.state, self.carrier, requests, tasks, seconds, self.record.after_call)
 
-    def record_line(self, joining: Sequence[str] = (), task: TaskRun | None = None, *, scoped: bool = False) -> dict:
-        """Return the Work as the records block shows it to the backend: one JSON object.
-
-        A Work that outlives the call says so, and shows the start of each task's answer. ``joining`` names requests
-        that join it with the steer being read, listed after its own.
-        """
+    def record_line(self, task: TaskRun | None = None) -> dict:
+        """Return operational state for the worker separately from its conversation."""
         tasks = [task] if task is not None else self.tasks
         steps = [line for task in tasks for line in task.record_steps()]
         notes = [task.record.progress for task in tasks if task.record.progress]
-        questions = [
-            {"question_id": q.id, "text": q.text, "dispatch": q.dispatch, "owner_task_id": q.owner_task_id}
-            for task in tasks
-            for q in task.presentation.owned_questions()
-            if q.open
-        ]
-        answers = [answer for task in tasks if (answer := task.record_answer())]
-        line: dict[str, Any] = {"work": self.id, "state": self.record.state, "steps": steps}
-        if task is None or not (scoped or task.initial_scopes or task.pending_scopes or task.scope_applied):
-            request_ids = task.request_ids if task is not None else self.requests
-            line["requests"] = [
-                request_text(self.session.request_items(d)) for d in dict.fromkeys([*request_ids, *joining])
+        questions = (
+            [
+                {"text": q.text, "dispatch": q.dispatch}
+                for task in tasks
+                for q in task.presentation.owned_questions()
+                if q.open
             ]
+            if task is None
+            else []
+        )
+        answers = [answer for task in tasks if (answer := task.record_answer())]
+        line: dict[str, Any] = {"state": task.record.state if task is not None else self.record.state}
+        if steps:
+            line["steps"] = steps
         stops = [
             {
-                "task_id": task.task_id,
                 "initial_result": task.record.stop.state,
                 "quiescent_later": task.record.stop.quiescent_later,
             }

@@ -350,14 +350,20 @@ class NativeRefusalFlowTests(helpers.IMCase):
 
                 client.new_session = replacement
                 # A normal terminal racing our session-scoped cancellation cannot prove the cancel was consumed.
+                stopping = None
                 try:
                     native.end(1, stop="end_turn", usage={"totalTokens": 100})
                     await until(opening.is_set)
                     if stop:
                         self.assertTrue(run.task.request_stop(ForNewerRequest()))
-                        self.assertEqual(await run.task.confirm_stop(), "stopped")
+                        stopping = asyncio.create_task(run.task.confirm_stop())
+                        await until(lambda run=run: run.released)
+                        self.assertFalse(stopping.done())
+                        self.assertEqual(self.host.runtime.places, 1)
                 finally:
                     release.set()
+                if stopping is not None:
+                    self.assertEqual(await stopping, "stopped")
                 await asyncio.wait_for(asyncio.gather(*reads), 2)
                 await until(lambda: self.host.runtime.places == 0)
                 self.assertEqual([delivery for _, delivery in self.settlements], ["not_applied"])

@@ -4,7 +4,9 @@ The [Frontend/Backend Live example](../../src/nemotron_voice_agent/pipecat/examp
 
 ## Deploy Hermes
 
-1. Install [Hermes](https://github.com/nousresearch/hermes-agent) with the `acp` and `mcp` extras in its own environment. Run `hermes acp --check` and look for `Hermes ACP check OK`.
+1. Install [Hermes v2026.9.24 (0.21.5)](https://github.com/NousResearch/hermes-agent/releases/tag/v2026.9.24)
+   with the `acp` and `mcp` extras in its own environment. The Hermes adapter uses ACP `messageId` to
+   identify model replies. Run `hermes acp --check` and look for `Hermes ACP check OK`.
 2. Give the voice agent a dedicated Hermes home through `HERMES_HOME`. Hermes defaults to `~/.hermes`. Hermes reads its model credentials from that home's `.env`. Set the model in `config.yaml` to the `backend.model` value from Live's `GET /v1/live/info`.
 3. Set `SOUL.md` in that home to a short identity such as “You work behind a voice assistant. Follow the project instructions and give callers concise, factual updates.” Hermes adds this identity alongside the instructions for each job.
 
@@ -85,9 +87,15 @@ config:
 
 ## Verify the Connection
 
-Use a Live session in [Responses mode](use-live-gateway.md#delegation-modes) and run a delegation that calls one of your app's function tools. Verify that the tool receives the request and that Live delivers the result. For WebSocket, check the Hermes log for `configured working directory does not exist` if the agent ignores the job instructions. Choose an ACP build that reports failures and cancellations as protocol outcomes so Live can distinguish them from answers. [Troubleshooting](../06-troubleshooting.md#frontendbackend-live)
+Run a [Responses delegation](use-live-gateway.md#server-delegation) that calls an app function. Verify that the client receives the tool call and a final answer based on its result.
+
+For WebSocket, check the Hermes log for `configured working directory does not exist` if the agent ignores the job instructions. [Troubleshooting](../06-troubleshooting.md#frontendbackend-live)
+
+The Hermes v2026.9.24 ACP server can report an executor failure as `end_turn`. If Hermes has already streamed reply text with a `messageId`, Live can treat that partial text as a completed answer. For production, use a build that reports failures and cancellations as distinct protocol outcomes. In staging, simulate a model runtime failure after reply streaming begins and verify that Live reports failure without presenting the partial reply as complete. [Hermes failure handling](https://github.com/NousResearch/hermes-agent/blob/v2026.9.24/acp_adapter/server.py#L783-L796)
 
 `core.backend.harness.max_running` defaults to 3 workers per call. The Hermes adapter defaults to 4 concurrent turns per process, including turns waiting for a tool result. Set `max_running: 1` for a single worker. Keep `max_running` within `turns_per_process`. Refer to [harness settings](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/backend/harness/settings.py) for timeouts and other defaults.
+
+If a stop reaches `stop_timeout_seconds` while a native session is opening, Live reports the stop as unconfirmed. The harness holds the reserved runtime slot through session startup and cleanup.
 
 The repository UI bot uses its own `ui_bot.core` settings. To use the harness there too, set `ui_bot.core.backend.adapter: harness` and configure `ui_bot.core.backend.harness.bridge` with a port separate from Live's. Run one UI bot session at a time with that bridge.
 

@@ -33,7 +33,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import (
     Prompts,
-    catalog_migration_hint,
+    catalog_hint,
     load_prompts,
 )
 
@@ -96,7 +96,7 @@ def core_settings(data: Mapping[str, Any]) -> CoreSettings:
     try:
         return CoreSettings.parse(data, prompts.core)
     except ValueError as error:
-        hint = catalog_migration_hint(prompts.path)
+        hint = catalog_hint(prompts.path)
         if not hint:
             raise
         raise ValueError(f"{error}{hint}") from None
@@ -201,7 +201,7 @@ def ui_bot_instructions(prompts: Prompts, channel: str) -> Callable[[str], str]:
 def core_client(core: DelegationCore) -> LocalResponsesClient:
     """Return the in-process client with the Core's close budget and shutdown callback."""
     service = ResponsesService(core.session, stateless_session=core.one_shot_session, backend=core)
-    return LocalResponsesClient(service, close_seconds=core.close_seconds, close_core=core.aclose)
+    return LocalResponsesClient(service, close_seconds=core.close_seconds, close_core=core.aclose, work_status=True)
 
 
 @once

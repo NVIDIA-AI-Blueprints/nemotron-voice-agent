@@ -45,11 +45,13 @@ _Revision = Annotated[StrictInt, Field(ge=0)]
 
 @dataclass(frozen=True)
 class Binding(_WireRecord):
-    """A Work's stable output branch and its current owner revision."""
+    """An output branch, its current owner revision, and any inherited playback scope."""
 
     branch_ref: _Ref
     owner_ref: _Ref
     revision: _Revision
+    predecessors: _Rows[_Ref] = ()
+    predecessor_items: _Rows[_Ref] = ()
 
 
 @dataclass(frozen=True)
@@ -61,30 +63,37 @@ class BranchSources(_WireRecord):
 
 
 @dataclass(frozen=True)
-class Obligation(_WireRecord):
-    """One real input-placement or publication obligation of a response owner."""
+class TaskFact(_WireRecord):
+    """The execution state of one task within a currently owned branch."""
 
-    obligation_ref: _Ref
-    branch_ref: _Ref | None
-    state: Literal["pending", "active", "settled", "transferred"]
-    delivery_pending: StrictBool
-    publication_pending: StrictBool
-    terminal_outcome: Literal["answered", "failed", "cancelled"] | None
-    stop_outcome: Literal["stopped", "unconfirmed"] | None
-    to_owner_ref: _Ref | None
-
-
-def _validate_obligation(value: Obligation) -> Obligation:
-    if value.state == "settled" and (
-        value.delivery_pending or value.publication_pending or value.terminal_outcome is None
-    ):
-        raise ValueError("A settled work obligation cannot retain pending delivery or publication")
-    if value.state == "transferred" and value.to_owner_ref is None:
-        raise ValueError("A transferred work obligation must name its destination")
-    return value
+    task_ref: _Ref
+    branch_ref: _Ref
+    brief: StrictStr | None
+    state: Literal[
+        "queued",
+        "running",
+        "waiting_client",
+        "pausing",
+        "paused",
+        "stopping",
+        "stop_unconfirmed",
+        "answered",
+        "failed",
+        "cancelled",
+    ]
 
 
-_ObligationRow = Annotated[_WireRow[Obligation], AfterValidator(_validate_obligation)]
+@dataclass(frozen=True)
+class OwnerState(_WireRecord):
+    """Resolved Core facts for presenting a response and its branches."""
+
+    branches: _Rows[_Ref] = ()
+    pending: StrictBool = False
+    transferred: StrictBool = False
+    answered: StrictBool = False
+    settled: _Rows[_Ref] = ()
+    failed: _Rows[_Ref] = ()
+    successors: _Rows[_Ref] = ()
 
 
 @dataclass(frozen=True)
@@ -105,7 +114,7 @@ class OwnerSettlement(_WireRecord):
     owner_ref: _Ref
     owner_revision: _Revision
     disposition: Literal["answered", "failed", "cancelled", "handed_over"]
-    obligations: _Rows[_ObligationRow]
+    state: _WireRow[OwnerState]
 
 
 @dataclass(frozen=True)
@@ -117,13 +126,14 @@ class Provenance(_WireRecord):
     owner_ref: _Ref
     owner_revision: _Revision
     bindings: _Rows[_WireRow[Binding]]
-    obligations: _Rows[_ObligationRow]
+    state: _WireRow[OwnerState]
     item_attribution: _WireRow[Attribution] | None = None
     owner_settlements: _Rows[_WireRow[OwnerSettlement]] = ()
-    version: StrictInt = 1
+    version: StrictInt = 2
     request_sources: _Rows[_WireRow[BranchSources]] = ()
     source_item: StrictBool = False
     routing_question: StrictBool = False
+    tasks: _Rows[_WireRow[TaskFact]] | None = None
 
 
 _PROVENANCE = TypeAdapter(_WireRow[Provenance])
@@ -134,6 +144,20 @@ def _distinct(values) -> None:
     values = tuple(values)
     if len(values) != len(set(values)):
         raise ValueError("Duplicate private work-provenance identity")
+
+
+def _validate_state(state: OwnerState) -> None:
+    for rows in (state.branches, state.settled, state.failed, state.successors):
+        _distinct(rows)
+    branches, settled = set(state.branches), set(state.settled)
+    if not (settled | set(state.failed)) <= branches:
+        raise ValueError("Owner outcomes must name branches owned by that response")
+    if sum((state.pending, state.transferred, state.answered)) > 1:
+        raise ValueError("Conflicting private owner states")
+    if state.answered and (not branches or settled != branches or state.failed):
+        raise ValueError("An answered owner must have settled every branch successfully")
+    if state.transferred and (not branches or not state.successors or settled):
+        raise ValueError("A transferred owner must name its successor and transferred branches")
 
 
 def decode_provenance(event: Mapping[str, object]) -> Provenance | None:
@@ -147,18 +171,25 @@ def decode_provenance(event: Mapping[str, object]) -> Provenance | None:
     if not isinstance(raw, dict) or not raw.keys() >= _REQUIRED_WIRE_FIELDS:
         raise ValueError("Missing required private work-provenance fields")
     value = _PROVENANCE.validate_python(raw)
-    if value.version != 1:
+    if value.version != 2:
         raise ValueError("Unsupported private work-provenance version")
     if value.source_item and value.item_attribution is not None:
         raise ValueError("A source-level item cannot also claim a Work branch")
     if value.routing_question and not value.source_item:
         raise ValueError("A routing question must be a source-level item")
     _distinct(binding.branch_ref for binding in value.bindings)
-    _distinct(obligation.obligation_ref for obligation in value.obligations)
+    for binding in value.bindings:
+        _distinct(binding.predecessors)
+        _distinct(binding.predecessor_items)
+        if binding.branch_ref in binding.predecessors:
+            raise ValueError("An output branch cannot be its own predecessor")
+    _validate_state(value.state)
     _distinct(settlement.owner_ref for settlement in value.owner_settlements)
     _distinct(branch.branch_ref for branch in value.request_sources)
+    if value.tasks is not None:
+        _distinct(task.task_ref for task in value.tasks)
     for settlement in value.owner_settlements:
-        _distinct(obligation.obligation_ref for obligation in settlement.obligations)
+        _validate_state(settlement.state)
     for branch in value.request_sources:
         _distinct(branch.source_refs)
     return value
@@ -176,6 +207,12 @@ def encode_provenance(value: Provenance) -> dict:
         result.pop("source_item")
     if result["routing_question"] is False:
         result.pop("routing_question")
+    if result["tasks"] is None:
+        result.pop("tasks")
+    for binding in result["bindings"]:
+        for key in ("predecessors", "predecessor_items"):
+            if not binding[key]:
+                binding.pop(key)
     attribution = result["item_attribution"]
     if attribution is not None:
         if attribution["focused"] is False:
