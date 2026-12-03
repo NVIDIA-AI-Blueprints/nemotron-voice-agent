@@ -2,6 +2,8 @@
 
 The Pipecat server runs the same pipeline for the Bluebird Cafe UI bot and Live API sessions. It uses automatic speech recognition (ASR), a talker large language model (LLM), and text-to-speech (TTS). The talker replies, delegates, or waits. The backend does the delegated work. The frontend uses recent conversation to word backend replies and speaks when the caller is idle.
 
+![Frontend/Backend Live flow for the Bluebird Cafe example: ASR feeds the talker LLM, which speaks through TTS and delegates work through the request ledger to the backend LLM and the cafe tools](images/frontend-backend-live-flow.gif)
+
 Open the repository UI to ask about the cafe menu, update a cart, or place an order. Each task card in the **Conversation** tab tracks one delegated request and shows the status of any jobs that request starts. If routing fails without assigning any jobs, the card's **Stage** field shows **Couldn't start**. The **Backend tools** section of the **Tools** tab lists the functions configured for the browser example. To connect your own app over WebRTC or WebSocket and supply its prompts and tools, follow the [Live Gateway guide](../../../../../docs/how-to/use-live-gateway.md).
 
 Ask to place an order to start checkout. The café demo keeps orders in memory. The assistant interprets the spoken summary and caller's reply to check that the caller heard and approved the current items, options, quantities, and total. The café tool checks that a result from the current cart view or checkout preview finished playing before a later caller turn. A checkout preview supersedes earlier cart views, and cart changes invalidate prior playback evidence.
