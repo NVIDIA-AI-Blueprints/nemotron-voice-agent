@@ -1,6 +1,6 @@
 ---
 name: nemotron-voice-agent-builder
-description: Create, refine, or fix NVIDIA voice agents (Cascaded or Omni) with Pipecat or LiveKit. Use when building, scaffolding, or iterating on a real-time voice-agent pipeline, including speech (ASR/TTS) customization and cloud or local deployment. Not for offline/batch speech-to-text, text-only chat or RAG, or generic Docker or CUDA work unrelated to a voice agent.
+description: Create, refine, or fix NVIDIA voice agents (Cascaded or Omni) with Pipecat or LiveKit. Use when building, scaffolding, or iterating on a real-time voice-agent pipeline, including speech (ASR/TTS) and LLM reasoning customization and cloud or local deployment. Deployment runs host preflight checks for the voice agent, such as GPU, memory, and platform detection, Docker and Compose readiness, and NIM model profiles. Not for offline/batch speech-to-text, text-only chat or RAG, or Docker or CUDA work unrelated to a voice agent.
 license: CC-BY-4.0 AND Apache-2.0
 metadata:
   version: "2.4.0"

@@ -70,7 +70,9 @@ TTS runs one of these ways, and the repo wires the right one per profile:
 
 `batch_size` is the main TTS throughput knob (`NIM_TAGS_SELECTOR`):
 
-#### Magpie TTS Multilingual 1.10.0
+#### Magpie TTS Multilingual
+
+The following memory values were measured on Magpie TTS Multilingual NIM 1.10.0. The Compose default is version 1.11.0.
 
 | `batch_size` | GPU memory | Host memory |
 | --- | --- | --- |

@@ -30,10 +30,11 @@ The blueprint provides reference pipelines for building and evaluating voice age
 
 Highlights from the [2.4.0 changelog](CHANGELOG.md#v2-4-0) include the following:
 
-- **v2.4.0**
+- **[December 2026] v2.4.0**
   - Generic Assistant on LiveKit Agents with Cloud, Server, Single GPU, and optional SIP phone call profiles.
   - Frontend/Backend Live example and `/v1/live` gateway for responsive voice interaction with delegated backend work.
-  - Nemotron 3.5 Transcribe ASR on Server and Single GPU recipes, and NVIDIA Dynamo recipes.
+  - Nemotron 3.5 Transcribe ASR on Server and Single GPU recipes.
+  - NVIDIA Dynamo recipes for the Generic and Multilingual Assistants.
   - Nemotron 3.5 Super VL on NVIDIA Cloud.
 
 <details>
