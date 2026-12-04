@@ -162,7 +162,7 @@ class QuestionRetirementTests(helpers.IMCase):
                     "question_id": question.id,
                     "text": question.text,
                     "dispatch": "dropped",
-                    "reply_input_refs": [f"{successor_task.task_id}.I{successor_task.input_revision}"],
+                    "possible_answers_from": f"{successor_task.task_id}.I{successor_task.input_revision}",
                 }
             ],
         )

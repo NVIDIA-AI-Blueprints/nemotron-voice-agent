@@ -128,19 +128,18 @@ class ResponseOwnership:
         """Give a genuinely new Work its own output branch; retain unfinished input-edge identity."""
         ref = work.branch_ref
         predecessor_tasks = {task.id for task in predecessors if task is not None}
+        complete = set()
         if predecessor_tasks and len(predecessor_tasks) == len(predecessors):
             # A branch link carries all of its playback, including any sibling task's answer.
-            complete = {
-                branch.id: branch_ref
-                for branch_ref, branch in self.branches.items()
-                if all(task.task_id in predecessor_tasks for task in branch.tasks)
-            }
-            work.predecessor_refs.update(complete.values())
-            work.predecessor_items = tuple(
-                task.published_answer_item_id
-                for task in predecessors
-                if task is not None and task.work not in complete and task.published_answer_item_id is not None
-            )
+            for branch_ref, branch in self.branches.items():
+                if all(task.task_id in predecessor_tasks for task in branch.tasks):
+                    complete.add(branch.id)
+                    work.predecessor_refs.add(branch_ref)
+        work.predecessor_items = tuple(
+            task.published_answer_item_id
+            for task in predecessors
+            if task is not None and task.work not in complete and task.published_answer_item_id is not None
+        )
         self.branches[ref] = work
         task_ids = tuple(task.task_id for task in work.tasks)
         for _, edge in self._obligations():
@@ -148,7 +147,6 @@ class ResponseOwnership:
                 continue
             work.shared_response = True
             work.record.carrier = edge.source
-            self._inherit_branch(work, edge.branch)
             edge.branch, edge.continuation_of = ref, None
         for source in work.requests:
             previous = next(
@@ -176,7 +174,6 @@ class ResponseOwnership:
                     previous.pending.remove(predecessor)
                     self._edge(source, ref, task_ids)
                     continue
-                self._inherit_branch(work, previous.branch)
                 previous.branch, previous.pending = ref, set(task_ids)
                 if previous.state == "transferred":
                     previous.to_owner, previous.transferred_revision = work.carrier, work.binding_revision
@@ -187,10 +184,6 @@ class ResponseOwnership:
             edge.branch == ref for edge in self.owner(work.carrier).edges.values()
         ):
             self._edge(work.carrier, ref, ()).state = "active"
-
-    def _inherit_branch(self, work: WorkRun, ref: str) -> None:
-        if ref != work.branch_ref:
-            work.predecessor_refs.add(ref)
 
     def _edge(self, source: str, branch: str, tasks: Sequence[str]) -> Edge:
         edge = Edge(uid("placement"), source, branch, set(tasks))

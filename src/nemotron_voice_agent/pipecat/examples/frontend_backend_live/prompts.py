@@ -12,11 +12,53 @@ from pathlib import Path
 from string import Formatter
 from typing import Any
 
-from pydantic import StrictStr, ValidationError, field_validator
+from pydantic import StrictStr, ValidationError, ValidationInfo, field_validator
 
 from nemotron_voice_agent.core.catalog import load_yaml_file
 from nemotron_voice_agent.pipecat.runtime.utils import resolve_prompt_catalog_path
 from nemotron_voice_agent.pipecat.shared.strict_settings import StrictSettings, placed
+
+
+def _check_format(template: str, name: str, /, **values: str | int) -> str:
+    try:
+        template.format(**values)
+    except (ValueError, KeyError, IndexError, AttributeError) as exc:
+        placeholders = " and ".join(f"{{{key}}}" for key in values)
+        raise ValueError(f"{name} must format with {placeholders}") from exc
+    return template
+
+
+def _has_plain_field(template: str, name: str, *, allow_string_format: bool = False) -> bool:
+    fields = [
+        (field, spec, conversion) for _, field, spec, conversion in Formatter().parse(template) if field is not None
+    ]
+    specs = ("", "s") if allow_string_format else ("",)
+    conversions = (None, "s") if allow_string_format else (None,)
+    return bool(fields) and all(
+        field == name and spec in specs and conversion in conversions for field, spec, conversion in fields
+    )
+
+
+_WRITER_NOTE_FIELDS = {
+    "told": "told",
+    "newer": "requests",
+    "heard_task_label": "task",
+    "pending": "work",
+    "unfinished": "text",
+    "outcome": "text",
+}
+
+_WORK_TEXT_VALUES = {
+    "item": {"number": 1, "state": "state", "request": "request", "update": "update"},
+    "progress_item": {"number": 1, "state": "state", "update": "update"},
+    "running": {"seconds": 1},
+    "ended": {"steps": "steps"},
+    "ended_call": {"name": "name", "status": "status"},
+    "steps": {"steps": "steps"},
+    "update": {"progress": "progress"},
+    "request_group": {"request": "request"},
+    "work_item": {"number": 1},
+}
 
 
 class FixedLines(StrictSettings):
@@ -40,10 +82,10 @@ class WriterNotes(StrictSettings):
 
     told: StrictStr
     newer: StrictStr
-    heard_label: StrictStr = "What the caller already heard:\n"
     heard_task_label: StrictStr | None = None
     pending: StrictStr = "<pending_work>\nStill working:\n{work}\n</pending_work>"
     unfinished: StrictStr
+    earlier_results: StrictStr
     outcome: StrictStr = "Outcome of the caller's request:\n{text}"
     amounts: StrictStr | None = None
     ready_cue: StrictStr | None = None
@@ -52,24 +94,32 @@ class WriterNotes(StrictSettings):
     outcome_cue: StrictStr | None = None
     task_cue: StrictStr | None = None
 
-    @field_validator("heard_task_label")
+    @field_validator(*_WRITER_NOTE_FIELDS)
     @classmethod
-    def check_heard_task_label(cls, template: str | None) -> str | None:
-        """Check the playback label with the name supplied by the frontend."""
+    def check_template(cls, template: str | None, info: ValidationInfo) -> str | None:
+        """Check each dynamic note with its frontend placeholder."""
         if template is not None:
-            try:
-                template.format(task="task")
-            except (ValueError, KeyError, IndexError, AttributeError) as exc:
-                raise ValueError("heard_task_label must format with {task}") from exc
+            field = _WRITER_NOTE_FIELDS[info.field_name]
+            _check_format(template, info.field_name, **{field: field})
         return template
+
+    @field_validator("earlier_results")
+    @classmethod
+    def check_earlier_results(cls, template: str) -> str:
+        """Keep the full earlier result available to the Writer."""
+        error = "earlier_results must format with {results} without modifying the result"
+        try:
+            if _has_plain_field(template, "results", allow_string_format=True):
+                return template
+        except ValueError as exc:
+            raise ValueError(error) from exc
+        raise ValueError(error)
 
 
 class CallHints(StrictSettings):
     """Descriptions of the frontend model calls' JSON output fields."""
 
     talker: StrictStr
-    answer: StrictStr
-    progress: StrictStr
     lead_in: StrictStr
 
 
@@ -96,6 +146,12 @@ class WorkTexts(StrictSettings):
     ready_results: StrictStr = "Ready to tell"
     work_item: StrictStr = "Work item {number}"
 
+    @field_validator(*_WORK_TEXT_VALUES)
+    @classmethod
+    def check_template(cls, template: str, info: ValidationInfo) -> str:
+        """Check the work summary templates with the values supplied at runtime."""
+        return _check_format(template, info.field_name, **_WORK_TEXT_VALUES[info.field_name])
+
 
 class TranscriptText(StrictSettings):
     """The words of a delegation's input: the transcript since the last request, one labeled line per entry."""
@@ -120,6 +176,8 @@ class PromptSet(StrictSettings):
     commentary: StrictStr
     answer: StrictStr
     progress: StrictStr
+    speech_hold_note: StrictStr | None = None
+    speech_check_in: StrictStr | None = None
     work_in_progress: StrictStr
     no_work_in_progress: StrictStr
     answer_ready_label: StrictStr
@@ -144,8 +202,7 @@ class PromptSet(StrictSettings):
     writer_frame_after: StrictStr
     runtime_label: StrictStr
     decision_cue: StrictStr
-    json_rules: StrictStr
-    writer_batch_rules: StrictStr
+    writer_rules: StrictStr
     routing_json_rules: StrictStr
     tool_frame_before: StrictStr | None = None
     tool_routing: StrictStr | None = None
@@ -153,47 +210,23 @@ class PromptSet(StrictSettings):
     tools: RoutingTools = RoutingTools()
     empty_turn_note: StrictStr
 
-    @field_validator("writer_batch_rules")
-    @classmethod
-    def check_writer_batch_rules(cls, template: str) -> str:
-        """Check that the batch rules can include the reply's field names."""
-        try:
-            fields = {
-                (name, spec, conversion)
-                for _, name, spec, conversion in Formatter().parse(template)
-                if name is not None
-            }
-            if fields != {("keys", "", None)}:
-                raise ValueError("missing {keys}")
-        except ValueError as exc:
-            raise ValueError("writer_batch_rules must format with {keys}") from exc
-        return template
-
     @field_validator("notice_update")
     @classmethod
     def check_notice_update(cls, template: str) -> str:
         """Check the template with the same fields supplied by the frontend."""
-        try:
-            template.format(request="request", text="text")
-        except (ValueError, KeyError, IndexError, AttributeError) as exc:
-            raise ValueError("notice_update must format with {request} and {text}") from exc
-        return template
+        return _check_format(template, "notice_update", request="request", text="text")
+
+    @field_validator("work_in_progress")
+    @classmethod
+    def check_work_in_progress(cls, template: str) -> str:
+        """Check the heading used to wrap a work summary."""
+        return _check_format(template, "work_in_progress", items="items")
 
     def reconnect_note(self) -> str:
         """Require supplied uncertainty context only when a frontend claims reconnect capability."""
         note = self.attachment_note
         try:
-            fields = [
-                (field, spec, conversion)
-                for _, field, spec, conversion in Formatter().parse(note or "")
-                if field is not None
-            ]
-            if (
-                not note
-                or not note.strip()
-                or not fields
-                or any(field != "text" or spec or conversion for field, spec, conversion in fields)
-            ):
+            if not note or not _has_plain_field(note, "text"):
                 raise ValueError("reconnect context requires plain {text} placeholders")
         except (ValueError, KeyError, IndexError, AttributeError) as exc:
             raise ValueError("Reconnect requires a usable Cascade.attachment_note containing {text}") from exc
@@ -288,6 +321,24 @@ def load_prompts() -> Prompts:
     path = resolve_prompt_catalog_path(__file__)
     groups = load_yaml_file(path, required=True).get("agent_prompts")
     groups = groups if isinstance(groups, Mapping) else {}
+    cascade = groups.get("Cascade")
+    retired = {
+        "json_rules",
+        "writer_batch_rules",
+        "call_hints.answer",
+        "call_hints.progress",
+        "writer_notes.heard_label",
+    }
+    if isinstance(cascade, Mapping):
+        missing = {"writer_notes.earlier_results"} - cascade.keys()
+        if "json_rules" in cascade and "writer_rules" not in cascade:
+            missing.add("writer_rules")
+        if missing or retired.intersection(cascade):
+            active = {key: entry for key, entry in cascade.items() if key not in retired}
+            if missing:
+                shipped = load_yaml_file(Path(__file__).with_name("prompts.yaml"), required=True)
+                active.update({key: shipped["agent_prompts"]["Cascade"][key] for key in missing})
+            groups = {**groups, "Cascade": active}
     return _loaded(path, groups)
 
 

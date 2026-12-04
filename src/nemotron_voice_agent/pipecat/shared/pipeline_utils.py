@@ -42,6 +42,9 @@ SMART_TURN_FALLBACK_SECS = 1.0
 PIPELINE_AUDIO_IN_SAMPLE_RATE = 16000
 PIPELINE_AUDIO_OUT_SAMPLE_RATE = 22050
 
+# SmallWebRTC needs a whole number of samples per 10 ms chunk.
+WEBRTC_AUDIO_OUT_SAMPLE_RATE = 24_000
+
 
 def build_pipeline_params(**kwargs) -> PipelineParams:
     """Build PipelineParams with Magpie-safe audio sample rates."""
@@ -381,7 +384,7 @@ async def create_transport(runner_args: RunnerArguments):
                 audio_in_enabled=True,
                 audio_in_sample_rate=PIPELINE_AUDIO_IN_SAMPLE_RATE,
                 audio_out_enabled=True,
-                audio_out_sample_rate=PIPELINE_AUDIO_OUT_SAMPLE_RATE,
+                audio_out_sample_rate=WEBRTC_AUDIO_OUT_SAMPLE_RATE,
                 audio_out_10ms_chunks=parse_env_int("AUDIO_OUT_10MS_CHUNKS", 5),
             ),
             webrtc_connection=runner_args.webrtc_connection,

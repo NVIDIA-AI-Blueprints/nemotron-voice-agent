@@ -196,6 +196,7 @@ class WorkerDoor(Door):
         self.task, self.mailbox, self.limit = task, mailbox, tool_timeout_seconds
         self.invocation: object | None = None
         self.invocation_active = invocation_active
+        self.invocation_ended: Callable[[], Awaitable[None]] | None = None
         self._call_invocations: dict[str, object | None] = {}
         self._call_tasks: dict[str, asyncio.Task] = {}
         self.app_functions, self.owners, self.served = self._compose(task, sources)
@@ -364,10 +365,19 @@ class WorkerDoor(Door):
             return reply
         self.mailbox.put_nowait(CallRunning(call))
         source = owners.get(name)
+        invocation_ended = self.invocation_ended
         task.tool_started(call, source.label if source is not None else UNKNOWN_LABEL)
         output, outcome, reply = await self._run(source, call, task)
         task.tool_outcome(call["call_id"], output, outcome)
+        end_turn = task.waiting_for_reply()
+        if end_turn:
+            self.stop_admissions(task.texts.stopped_output)
         self.mailbox.put_nowait(CallSettled(call["call_id"]))
+        if end_turn and invocation_ended is not None:
+            try:
+                await invocation_ended()
+            except TimeoutError:
+                return task.texts.stopped_output
         return reply
 
     def placement_pending(self, call: dict) -> bool:

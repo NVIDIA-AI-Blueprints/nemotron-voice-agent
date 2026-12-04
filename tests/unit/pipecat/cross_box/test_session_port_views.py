@@ -9,8 +9,9 @@ import asyncio
 import base64
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from pipecat.frames.frames import ErrorFrame, TranscriptionFrame, UserStartedSpeakingFrame
+from pipecat.frames.frames import ErrorFrame, OutputAudioRawFrame, TranscriptionFrame, UserStartedSpeakingFrame
 from pipecat.observers.base_observer import FramePushed
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
@@ -21,11 +22,13 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.bridge 
     LiveEventObserver,
     LiveWebSocketSilence,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.pipeline_host import WebSocketEdges
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.serializer import LiveFrameSerializer
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import (
     BackendTask,
     settings_for,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import AudioWriteGap
 from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import PrimarySocketView
 from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
 from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import request_settings
@@ -76,15 +79,57 @@ class ViewTests(SessionCase):
     async def test_reply_audio_goes_to_the_primary_only_as_it_came(self):
         await self.start()
         port = self.adapter.session
-        await port.send_output_audio(b"")
-        await port.send_output_audio(bytes(range(256)) * 4)
+        self.assertTrue(await port.send_output_audio(b""))
+        self.assertTrue(await port.send_output_audio(bytes(range(256)) * 4))
+        audio = [event for event in self.primary.events if event["type"] == "session.output_audio.delta"]
         await port.emit(ADAPTER_SENDS[0], delta="Hi ", start_ms=0, end_ms=120)
         await self.sideband.wait_for(ADAPTER_SENDS[0])
         await self.primary.wait_for(ADAPTER_SENDS[0])
         self.assertEqual(self.sideband.kinds(), [ADAPTER_SENDS[0]])
-        audio = [event for event in self.primary.events if event["type"] == "session.output_audio.delta"]
         self.assertEqual([set(event) for event in audio], [{"type", "delta"}])
         self.assertEqual(base64.b64decode(audio[0]["delta"]), bytes(range(256)) * 4)
+
+    async def test_a_failed_gateway_write_reaches_playback(self):
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                await self.start()
+                await self.primary.wait_for("session.started")
+                port = self.adapter.session
+                _, (output, _) = WebSocketEdges().ends(port, None, 16000)
+                rate = port.socket.format.rate
+                output._sample_rate = rate
+                frame = OutputAudioRawFrame(audio=bytes(rate // 5), sample_rate=rate, num_channels=1)
+                connection = self.session.socket.connection
+                writer = self.session.fanout.subscribers[connection]
+                entered, fail = asyncio.Event(), asyncio.Event()
+
+                async def failed_send(message, entered=entered, fail=fail):
+                    self.assertEqual(message["type"], "session.output_audio.delta")
+                    entered.set()
+                    await fail.wait()
+                    raise ConnectionError("The socket send failed")
+
+                with (
+                    patch.object(writer, "send", failed_send),
+                    patch.object(output, "push_frame", new_callable=AsyncMock) as report,
+                ):
+                    call = asyncio.create_task(output.write_audio_frame(frame))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        self.assertFalse(call.done())
+                        if detached:
+                            await self.session.unsubscribe(connection)
+                        else:
+                            fail.set()
+                        self.assertFalse(await asyncio.wait_for(call, 2))
+                        self.assertIsInstance(report.await_args.args[0], AudioWriteGap)
+                    finally:
+                        fail.set()
+                        await asyncio.gather(call, return_exceptions=True)
+                    if detached:
+                        report.reset_mock()
+                        self.assertFalse(await output.write_audio_frame(frame))
+                        self.assertIsInstance(report.await_args.args[0], AudioWriteGap)
 
     async def test_a_failed_reply_audio_send_closes_the_session(self):
         await self.start(transport="webrtc")  # WebRTC carries reply audio on its media track: no event can carry it

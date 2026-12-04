@@ -36,7 +36,7 @@ FRONTEND_LABELS = {
     "Cascade.progress": "Progress guidance",
     "Cascade.routing_question": "Routing question guidance",
     "Cascade.source_outcome": "Request outcome guidance",
-    "Cascade.json_rules": "JSON reply rules",
+    "Cascade.writer_rules": "Spoken reply format",
     "Cascade.routing_json_rules": "JSON routing output rules",
     "Cascade.tool_rules": "Tool call rules",
 }
@@ -44,7 +44,7 @@ FRONTEND_LABELS = {
 
 def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], channel: str) -> list[dict[str, Any]]:
     """Read the shared instruction builders in the same order used by the Talker and Writer."""
-    layout = Layout(prompts, prompts.json_rules, preset_routing="when configured")
+    layout = Layout(prompts, preset_routing="when configured")
     layout.routing_texts = RoutingTexts.named(prompts, *routing_entries)
     instructions = [PromptPart("service", ""), PromptPart("active", ""), PromptPart(f"Channel.{channel}", "")]
 
@@ -67,12 +67,11 @@ def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], cha
     history = {"label": "Conversation history"}
     answered = [
         *parts(layout.answer_parts(instructions, with_context=True)),
-        {"key": "Cascade.writer_batch_rules", "label": "Per-result JSON reply rules, for multiple ready results"},
         {"key": "Cascade.writer_notes.amounts", "label": "Amount wording for ready results"},
         history,
         {"label": "Background work and relevant context, when present"},
+        {"label": "Earlier unfinished wording, when available"},
         {"label": "Ready results, when available"},
-        {"label": "Unplayed part of an earlier answer, when available"},
         {"key": "Lines.intro", "label": "Startup greeting instruction, when greeting"},
     ]
     groups = [

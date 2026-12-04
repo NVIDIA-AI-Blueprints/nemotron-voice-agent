@@ -34,6 +34,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TOOL_SOURCES,
     CafeTools,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
 from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import Sleep
 from tests.unit.pipecat.delegation_core.helpers import (
@@ -46,6 +47,7 @@ from tests.unit.pipecat.delegation_core.helpers import (
     Hang,
     IMCase,
     RecordingTools,
+    ScriptedConductor,
     ScriptedProvider,
     a_request,
     a_round,
@@ -424,6 +426,232 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ThroughTheImTests(IMCase):
+    async def test_a_blocking_question_fences_later_calls_and_keeps_an_already_started_result(self):
+        for control in (None, "steer", "taken", "pause"):
+            with self.subTest(control=control):
+                await self._blocking_question_with_overlapping_calls(control)
+
+    async def _blocking_question_with_overlapping_calls(self, control):
+        started, finish = asyncio.Event(), asyncio.Event()
+        executed = []
+        written = len(self.traced("im.question.written"))
+
+        class InFlight(RecordingTools):
+            async def execute(self, call_id, name, arguments):
+                executed.append(call_id)
+                started.set()
+                await finish.wait()
+                return "Retain this result"
+
+        tools = InFlight(["lookup"])
+        rounds = a_round(
+            call_events("lookup", {}, call_id="in_flight"),
+            call_events("caller_message", {**ASKED, "wait_for_reply": True}, call_id="blocking", index=1),
+            call_events("lookup", {}, call_id="too_late", index=2),
+        )
+        provider = ScriptedProvider(rounds, text_round("A large coffee."))
+        im = self.session(adapter(provider, tools=[tools]))
+        admitted = im.admit(ask("Add a coffee."), delegation_id="D1")
+        await asyncio.wait_for(started.wait(), 2)
+        await self.until(
+            lambda: "too_late" in im.ledger.actions and im.ledger.actions["too_late"].state == "not_run",
+            "blocking question fence",
+        )
+        self.assertEqual(len(self.traced("im.question.written")), written)
+        newer = None
+        if control in {"steer", "taken"}:
+            newer = im.admit(ask("Make it large."), delegation_id="D2")
+            await self.until(lambda: len(im.ledger.steerings) == 1, "newer input reached the task")
+            if control == "taken":
+                task = im.works["W1"].tasks[0]
+                taken = task.take_boundary_input().steering
+                self.assertEqual(list(task.taken), [taken.id])
+                self.assertFalse(task.steering)
+        elif control == "pause":
+            task = im.works["W1"].tasks[0]
+            task.request_pause()
+        finish.set()
+        if control == "pause":
+            self.assertEqual(await task.wait_paused(), "stopped")
+            self.assertEqual(task.record.state, "paused")
+            self.assertEqual(len(self.traced("im.question.written")), written)
+            task.request_resume()
+        events = await read_all(admitted.stream, timeout=2)
+        self.assertEqual(im.ledger.actions["in_flight"].state, "done")
+        self.assertEqual(executed, ["in_flight"])
+        self.assertEqual(answers(events), [] if newer is not None else [QUESTION])
+        self.assertEqual(im.ledger.tasks["W1.1"].state, "answered")
+        if control == "taken":
+            self.assertEqual(im.ledger.steerings[taken.id].state, "unknown")
+            self.assertEqual((await read_all(newer.stream, timeout=2))[-1]["type"], "response.failed")
+        elif newer is not None:
+            self.assertEqual(answers(await read_all(newer.stream, timeout=2)), ["A large coffee."])
+            self.assertIn("Make it large.", json.dumps(provider.payloads[-1]["input"]))
+            self.assertEqual(len(self.traced("im.question.written")), written)
+        self.assertEqual(len(provider.payloads), 2 if control == "steer" else 1)
+
+    async def test_a_blocking_question_ends_the_round_and_stays_open_for_the_reply(self):
+        for previously_asked, use_wait in ((False, True), (True, True), (True, False)):
+            with self.subTest(previously_asked=previously_asked, use_wait=use_wait):
+                question = {"kind": "question", "message": "What size?"}
+                interim = [call_round("caller_message", question, "interim")] if previously_asked else []
+                blocking = (
+                    call_round("caller_message", {**question, "wait_for_reply": True}, "blocking")
+                    if use_wait
+                    else text_round(question["message"])
+                )
+                provider = ScriptedProvider(*interim, blocking, text_round("A large coffee."))
+                im = self.session(adapter(provider))
+                previous = await self.request(im, "Add a coffee.", "D1")
+                record = im.ledger.tasks["W1.1"]
+                [asked] = record.questions
+                self.assertEqual((record.state, asked.open, asked.dispatch), ("answered", True, "written"))
+                self.assertEqual((answers(previous), len(provider.payloads)), (["What size?"], 1 + len(interim)))
+                renewed = await self.request(im, "Large, please.", "D2")
+                self.assertIn(asked.id, json.dumps(provider.payloads[-1]["input"]))
+                self.assertEqual(answers(renewed), ["A large coffee."])
+
+    async def test_repeated_question_reissue_refusals_give_the_worker_a_reply_round(self):
+        for other_work in (False, True):
+            with self.subTest(other_work=other_work):
+                refused = [
+                    call_events("caller_message", {**ASKED, "question_id": f"unknown-{n}"}, call_id=f"ask-{n}")
+                    for n in (1, 2)
+                ]
+                second_round = [refused[1]]
+                if other_work:
+                    second_round.append(call_events("lookup", {}, call_id="lookup", index=1))
+                provider = ScriptedProvider(a_round(refused[0]), a_round(*second_round), text_round(QUESTION))
+                tools = RecordingTools(["lookup"])
+                im = self.session(adapter(provider, tools=[tools]))
+                events = await self.request(im, "Add a coffee.", "D1")
+                self.assertEqual(answers(events), [QUESTION])
+                first, second, reply = provider.payloads
+                self.assertTrue(first["tools"] and second["tools"])
+                self.assertEqual(bool(reply["tools"]), other_work)
+                if other_work:
+                    self.assertIn("lookup", outputs_sent(reply))
+                else:
+                    self.assertEqual(reply["tool_choice"], "none")
+                for call_id, payload in (("ask-1", second), ("ask-2", reply)):
+                    failure = next(
+                        row["output"]
+                        for row in payload["input"]
+                        if row.get("call_id") == call_id and row["type"] == "function_call_output"
+                    )
+                    self.assertIn("Omit question_id for a new question", failure)
+
+    async def test_repeated_status_only_rounds_reuse_publication_and_reach_a_reply(self):
+        status = {"kind": "status", "message": "Checking the menu."}
+        for next_call in (None, "lookup", "question"):
+            with self.subTest(next_call=next_call):
+                last_round = [call_events("caller_message", status, call_id="third")]
+                if next_call == "lookup":
+                    last_round.append(call_events("lookup", {}, call_id="lookup", index=1))
+                elif next_call == "question":
+                    last_round.append(
+                        call_events("caller_message", {**ASKED, "wait_for_reply": True}, call_id="question", index=1)
+                    )
+                provider = ScriptedProvider(
+                    call_round("caller_message", status, "first"),
+                    call_round("caller_message", status, "second"),
+                    a_round(*last_round),
+                    text_round("Here is the menu."),
+                )
+                im = self.session(adapter(provider, tools=[RecordingTools(["lookup"])]))
+                previous = len(self.traced("im.status.written"))
+                events = await self.request(im, "Check the menu.", "D1")
+                self.assertEqual(answers(events, phase="commentary"), [status["message"]])
+                self.assertEqual(len(self.traced("im.status.written")), previous + 1)
+                if next_call == "question":
+                    self.assertEqual((answers(events), len(provider.payloads)), ([QUESTION], 3))
+                    continue
+                self.assertEqual(answers(events), ["Here is the menu."])
+                first, second, third, reply = provider.payloads
+                self.assertTrue(all(payload["tools"] for payload in (first, second, third)))
+                self.assertEqual(bool(reply["tools"]), next_call == "lookup")
+                if next_call is None:
+                    self.assertEqual(reply["tool_choice"], "none")
+                else:
+                    self.assertIn("lookup", outputs_sent(reply))
+                receipts = {
+                    item["call_id"]: json.loads(item["output"])
+                    for item in reply["input"]
+                    if item.get("type") == "function_call_output" and item["call_id"] in ("first", "second", "third")
+                }
+                self.assertEqual(
+                    receipts,
+                    dict.fromkeys(
+                        ("first", "second", "third"), {"kind": "status", "question_id": None, "publication": "written"}
+                    ),
+                )
+
+    async def test_repeated_questions_reach_a_reply_when_the_publication_does_not_change(self):
+        question = {**ASKED, "display": "Available coffee choices."}
+        answer = "The café also has decaf."
+        for display in (question["display"], "Updated coffee choices."):
+            with self.subTest(display=display):
+                provider = ScriptedProvider(
+                    call_round("caller_message", question, "first"),
+                    call_round("caller_message", question, "second"),
+                    call_round("caller_message", {**question, "display": display}, "third"),
+                    text_round(json.dumps({"speak": answer, "display": None})),
+                )
+                im = self.session(adapter(provider), result_format=SpeakDisplay())
+                events = await self.request(im, "Check the menu.", "D1")
+                self.assertEqual(answers(events), [QUESTION, answer])
+                [asked] = im.ledger.tasks["W1.1"].questions
+                *rounds, reply = provider.payloads
+                changed = display != question["display"]
+                self.assertTrue(all(payload["tools"] for payload in rounds))
+                self.assertEqual(bool(reply["tools"]), changed)
+                if not changed:
+                    self.assertEqual(reply["tool_choice"], "none")
+                self.assertEqual(
+                    [item["output"] for item in items_of(events, "mcp_call")],
+                    [question["display"], display] if changed else [question["display"]],
+                )
+                receipts = [
+                    json.loads(item["output"])
+                    for item in reply["input"]
+                    if item.get("type") == "function_call_output"
+                    and item.get("call_id") in ("first", "second", "third")
+                ]
+                self.assertEqual(len(receipts), 3)
+                self.assertEqual(
+                    {(row["question_id"], row["publication"]) for row in receipts}, {(asked.id, "written")}
+                )
+
+    async def test_steering_batches_share_one_budget_before_the_next_provider_call(self):
+        for size, both_fit in ((300, True), (1260, False)):
+            with self.subTest(size=size):
+                started, release = asyncio.Event(), asyncio.Event()
+
+                class BlockedLookup(RecordingTools):
+                    async def execute(self, call_id, name, arguments, started=started, release=release):
+                        started.set()
+                        await release.wait()
+                        return "Okay."
+
+                provider = ScriptedProvider(call_round("lookup", {}, "held"), text_round("Done."))
+                im = self.session(adapter(provider, tools=[BlockedLookup()]), context_tokens=575)
+                original = im.admit(ask("Initial lookup."), delegation_id="D1")
+                await asyncio.wait_for(started.wait(), 2)
+                first_text = "First correction " + "A" * size
+                second_text = "Second correction " + "B" * size
+                first = im.admit(ask(first_text), delegation_id="D2")
+                await self.until(lambda im=im: len(im.ledger.steerings) == 1, "first correction placed")
+                second = im.admit(ask(second_text), delegation_id="D3")
+                await self.until(lambda im=im: "D3" not in im.arrivals, "second correction decided")
+                release.set()
+                await asyncio.gather(*(read_all(row.stream) for row in (original, first, second)))
+
+                expected = ["applied", "applied"] if both_fit else ["applied"]
+                self.assertEqual([row.state for row in im.ledger.steerings.values()], expected)
+                history = json.dumps(provider.payloads[-1]["input"])
+                self.assertIn(first_text, history)
+                self.assertEqual(second_text in history, both_fit)
+
     async def test_pending_control_waits_for_the_caller_to_reattach(self):
         provider = ScriptedProvider(
             call_round("get_menu", {}, "call_menu"),
@@ -505,6 +733,63 @@ class ThroughTheImTests(IMCase):
         self.assertEqual(sum(item == result[0] for item in resumed), 1)
         self.assertIn(correction, json.dumps(resumed))
         self.assertIn(resume, json.dumps(resumed))
+
+    async def test_resume_continues_the_same_worker_after_a_final_arrives_during_pause(self):
+        for resume in (port.Resume, port.Steer):
+            with self.subTest(resume=resume.__name__):
+                await self._resume_with_pending_final(resume)
+
+    async def _resume_with_pending_final(self, resume):
+        finish, terminal, deciding = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        earlier, current = "The appointment is at nine.", "The appointment is now at noon."
+        correction = "Resume and check the later appointment."
+
+        class EndingProvider(ScriptedProvider):
+            async def _events(self, payload):
+                first = self.opened == 0
+                async for event in super()._events(payload):
+                    if first and event["type"] == "response.completed":
+                        terminal.set()
+                    yield event
+
+        async def plan(given, place):
+            sources = tuple(arrival.delegation_id for arrival in given.arrivals)
+            if sources == ("D1",):
+                await place(port.Start(sources))
+            elif sources == ("D2",):
+                deciding.set()
+                await terminal.wait()
+                await place(port.Pause(sources, (port.WorkTarget("W1"),)))
+            else:
+                await place(resume(sources, (port.WorkTarget("W1"),)))
+
+        control = (
+            [call_round("set_work_state", {"state": "running"}, "resume"), text_round("Resuming.")]
+            if resume is port.Steer
+            else []
+        )
+        *items, completed = text_round(earlier)
+        provider = EndingProvider([*items, finish, completed], *control, text_round(current))
+        backend = adapter(provider)
+        backend.conductor = lambda: ScriptedConductor(plan)
+        im = self.session(backend)
+        first = im.admit(ask("Check the appointment."), delegation_id="D1").stream
+        await self.until(lambda: provider.opened == 1, "worker provider opened")
+        (task,) = im.works["W1"].tasks
+        pause = im.admit(ask("Pause the lookup."), delegation_id="D2").stream
+        await asyncio.wait_for(deciding.wait(), 2)
+        finish.set()
+        await self.until(lambda: task.record.state == "paused", "work paused")
+        self.assertIn(earlier, str(task.conversation.own()))
+
+        resumed = im.admit(ask(correction), delegation_id="D3").stream
+        responses = await asyncio.gather(*(read_all(stream, timeout=2) for stream in (first, pause, resumed)))
+        self.assertEqual(responses[-1][-1]["type"], "response.completed")
+        self.assertIn(current, answers(responses[-1]))
+        self.assertNotIn(earlier, [text for response in responses for text in answers(response)])
+        self.assertIn(correction, json.dumps(provider.payloads[-1]["input"]))
+        self.assertEqual(tuple(im.ledger.tasks), ("W1.1",))
+        self.assertEqual(provider.opened, len(control) + 2)
 
     async def test_pause_at_app_placement_waits_for_explicit_resume(self):
         lookup_pending, finish_lookup = asyncio.Event(), asyncio.Event()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BeforeValidator, ConfigDict, Field, StrictBool, StrictInt, StrictStr, TypeAdapter
@@ -105,6 +106,7 @@ class Attribution(_WireRecord):
     binding_revision: _Revision
     focused: StrictBool = False
     task_ref: _Ref | None = None
+    individual_playback: StrictBool = False
 
 
 @dataclass(frozen=True)
@@ -181,13 +183,17 @@ def decode_provenance(event: Mapping[str, object]) -> Provenance | None:
     for binding in value.bindings:
         _distinct(binding.predecessors)
         _distinct(binding.predecessor_items)
-        if binding.branch_ref in binding.predecessors:
-            raise ValueError("An output branch cannot be its own predecessor")
+    try:
+        TopologicalSorter({binding.branch_ref: binding.predecessors for binding in value.bindings}).prepare()
+    except CycleError as error:
+        raise ValueError("Private work-provenance predecessors contain a cycle") from error
     _validate_state(value.state)
     _distinct(settlement.owner_ref for settlement in value.owner_settlements)
     _distinct(branch.branch_ref for branch in value.request_sources)
     if value.tasks is not None:
         _distinct(task.task_ref for task in value.tasks)
+        if not {task.branch_ref for task in value.tasks} <= set(value.state.branches):
+            raise ValueError("Task facts must name branches owned by that response")
     for settlement in value.owner_settlements:
         _validate_state(settlement.state)
     for branch in value.request_sources:
@@ -219,5 +225,7 @@ def encode_provenance(value: Provenance) -> dict:
             attribution.pop("focused")
         if attribution["task_ref"] is None:
             attribution.pop("task_ref")
+        if attribution["individual_playback"] is False:
+            attribution.pop("individual_playback")
     decode_provenance({WORK_PROVENANCE_KEY: result})
     return result

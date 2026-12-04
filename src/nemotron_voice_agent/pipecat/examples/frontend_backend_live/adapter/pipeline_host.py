@@ -25,7 +25,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.output import playback_output
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_bool, parse_env_int
 from nemotron_voice_agent.pipecat.shared.audio_recorder import AudioDump, create_audio_recorder
-from nemotron_voice_agent.pipecat.shared.pipeline_utils import build_pipeline_params
+from nemotron_voice_agent.pipecat.shared.pipeline_utils import WEBRTC_AUDIO_OUT_SAMPLE_RATE, build_pipeline_params
 
 if TYPE_CHECKING:
     from pipecat.processors.frame_processor import FrameProcessor
@@ -38,7 +38,6 @@ TRACING_SWITCH = "ENABLE_TRACING"
 AUDIO_OUT_CHUNKS_SETTING = "AUDIO_OUT_10MS_CHUNKS"
 WEBRTC_AUDIO_OUT_CHUNKS = 5
 WEBSOCKET_AUDIO_OUT_CHUNKS = 10
-WEBRTC_AUDIO_OUT_RATE = 24_000
 
 
 class MediaEdges(Protocol):
@@ -56,7 +55,7 @@ class WebRtcEdges:
     def ends(
         self, session: SessionPort, connection: MediaConnection | None, audio_in_rate: int
     ) -> tuple[list[FrameProcessor], list[FrameProcessor]]:
-        """Return Pipecat's WebRTC input, and its output at :data:`WEBRTC_AUDIO_OUT_RATE`."""
+        """Return Pipecat's WebRTC input and output."""
         from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
         webrtc = SmallWebRTCTransport(
@@ -65,7 +64,7 @@ class WebRtcEdges:
                 audio_in_enabled=True,
                 audio_in_sample_rate=audio_in_rate,
                 audio_out_enabled=True,
-                audio_out_sample_rate=WEBRTC_AUDIO_OUT_RATE,
+                audio_out_sample_rate=WEBRTC_AUDIO_OUT_SAMPLE_RATE,
                 audio_out_10ms_chunks=parse_env_int(AUDIO_OUT_CHUNKS_SETTING, WEBRTC_AUDIO_OUT_CHUNKS),
             ),
         )

@@ -116,8 +116,10 @@ class HeardLog:
 
     def presented(self, line: Line, evidence: dict, *, replaces: int | None = None) -> None:
         """Journal the line's playback disposition and publication identities for the next delegation."""
-        if line.outcome is Outcome.HEARD:
-            state = "complete" if line.fully_played else "partial"
+        if line.fully_played:
+            state = "complete"
+        elif line.outcome is Outcome.HEARD:
+            state = "partial"
         else:
             state = _PLAYBACK_LABELS.get(line.playback_state, line.playback_state)
         text = line.text
@@ -209,11 +211,7 @@ class HeardLog:
             "playback_state": entry.presentation or "unknown",
             "audio_started": entry.audio_started,
             "recorded_sentence_prefix": entry.heard_prefix,
-            "complete_conveyance": (
-                entry.presentation == "complete"
-                and entry.generated_text is not None
-                and entry.heard_prefix == entry.generated_text
-            ),
+            "complete_conveyance": entry.presentation == "complete",
             "delegation_ids": list(entry.delegation_ids),
             "work_refs": list(entry.work_refs),
             "results": list(entry.results),

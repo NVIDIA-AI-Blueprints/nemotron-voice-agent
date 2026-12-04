@@ -803,7 +803,12 @@ class AgentTests(IMCase):
         for capacity in (1, 3):
             with self.subTest(capacity=capacity):
                 conductor = ScriptedProvider(decisions(start("D1")), decisions(steer("W1", "D2")))
-                rounds = [call_round("get_menu", {}, "call_menu")]
+                rounds = [
+                    call_round(
+                        "caller_message", {"kind": "question", "message": "Should I check decaf?"}, "open_question"
+                    ),
+                    call_round("get_menu", {}, "call_menu"),
+                ]
                 release_control = asyncio.Event()
                 if capacity == 1:
                     rounds.append(gated(release_control, text_round("Still waiting for the menu.")))
@@ -827,11 +832,23 @@ class AgentTests(IMCase):
                     im.admit(ask(updated), delegation_id="D2")
                     await self.until(lambda im=im: not im.waits_for_decision, "placed caller update")
                     if capacity == 1:
-                        await self.until(lambda workers=workers: len(workers.payloads) == 2, "isolated control round")
+                        await self.until(lambda workers=workers: len(workers.payloads) == 3, "isolated control round")
                 if capacity == 1:
                     tool_names = {tool["name"] for tool in workers.payloads[-1]["tools"]}
                     assert tool_names == {"cancel_work", "set_work_state", "caller_message", "resolve_questions"}
-                    self.assertIn(updated, texts_of(workers.payloads[-1]))
+                    history = texts_of(workers.payloads[-1])
+                    self.assertIn(updated, history)
+                    state = next(
+                        json.loads(text)["private_backend_state"]
+                        for text in history
+                        if text.startswith('{"private_backend_state":')
+                    )
+                    self.assertEqual(state["questions"][0]["possible_answers_from"], "W1.1.I2")
+                    self.assertEqual(
+                        state["applied_inputs"],
+                        [{"input_ref": "W1.1.I2", "caller_evidence": [{"caller_words": updated}]}],
+                    )
+                    self.assertEqual(list(im.ledger.tasks["W1.1"].input_receipts), ["W1.1.I1", "W1.1.I2"])
                     self.assertFalse(conductor.payloads)
                     (context,) = start_control.call_args.args
                     call = call_item(
@@ -843,13 +860,21 @@ class AgentTests(IMCase):
                     [placeholder] = context.take_boundary_input().outputs
                     actual = await context.tools().execute("control_status", call["name"], call["arguments"])
                     context.tool_outcome("control_status", actual, "done")
-                    [output] = [item for item in context.history() if item.get("type") == "function_call_output"]
+                    [published] = [item for item in im.book.writer("D2").output if item["type"] == "message"]
+                    self.assertEqual(
+                        (published["phase"], item_text(published["content"])), ("final_answer", "Still waiting.")
+                    )
+                    [output] = [
+                        item
+                        for item in context.history()
+                        if item.get("type") == "function_call_output" and item.get("call_id") == "control_status"
+                    ]
                     self.assertEqual(output, {**placeholder, "output": actual})
                     self.assertIn(placeholder, context.evidence()["items"])
                     release_control.set()
                 else:
                     await self.turns()
-                    self.assertEqual(len(workers.payloads), 1)
+                    self.assertEqual(len(workers.payloads), 2)
                     self.assertEqual(len(conductor.payloads), 2)
 
                 outputs = app_outputs(first, output='{"decaf": true}')
@@ -867,6 +892,28 @@ class AgentTests(IMCase):
                         [(row["call_id"], row["reason"]) for row in self.traced("tools.refused")],
                         [("blocked_pause", "unlisted"), ("blocked_cancel", "unlisted")],
                     )
+
+    async def test_typed_control_reply_during_pause_is_a_final_answer(self):
+        status, answer = "The menu lookup is paused.", "The menu has decaf."
+        conductor = ScriptedProvider(decisions(start("D1")))
+        workers = ScriptedProvider(
+            call_round("get_menu", {}, "call_menu"),
+            call_round("caller_message", {"kind": "status", "message": status}, "control_status"),
+            text_round(status),
+            text_round(answer),
+        )
+        im = self.session(self.agent(conductor, workers, settings=SETTINGS.model_copy(update={"max_running": 1})))
+        first = await read(im.admit(ask("Find a coffee."), delegation_id="D1", settings={"tools": [MENU]}).stream)
+        (task,) = im.works["W1"].tasks
+        task.request_pause()
+        self.assertEqual(await task.wait_paused(), "stopped")
+
+        inputs = [*app_outputs(first, output='{"decaf": true}'), *ask("Is this still paused?")]
+        resumed = im.admit_client_request(inputs, delegation_id="D1")
+        await self.until(lambda: len(workers.payloads) == 3 and task.control.run is None, "the typed control reply")
+        self.assertTrue(any(row.get("control_only") for row in self.traced("tools.started")))
+        task.request_resume()
+        self.assertEqual(answers(await read(resumed.stream)), [status, answer])
 
     async def test_usage_correlation_is_stable_across_attachments_and_does_not_log_kept_authority(self):
         lines = self.enterContext(logged("DEBUG"))

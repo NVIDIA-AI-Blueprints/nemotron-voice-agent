@@ -503,23 +503,38 @@ class FanInTests(IMCase):
         self.assertEqual([run.task.task_id for run in adapter.runs], ["W1.1", "W2.1", "W3.1"])
 
     async def test_partial_continuation_links_only_the_selected_answer_from_a_settled_work(self):
-        im, _ = self.scripted_session(
-            [answer("Flight found.")],
-            [answer("Table found.")],
-            [answer("Different flight found.")],
-            conductor=planned(
-                Start(("D1",), (TaskSpec("Find a flight."), TaskSpec("Find a table."))),
-                Start(("D2",), (TaskSpec("Find a different time.", continues="W1.1"),)),
-            ),
-            max_running=2,
-        )
-        first = await self.request(im, "Find a flight and a table.", "D1")
-        self.assertCountEqual(texts(first), ("Flight found.", "Table found."))
-        selected = im.ledger.tasks["W1.1"].published_answer_item_id
-        self.assertIsNotNone(selected)
-        second = await self.request(im, "Find a different flight time.", "D2")
-        [binding] = decode_provenance(second[-1]).bindings
-        self.assertEqual((binding.predecessors, binding.predecessor_items), ((), (selected,)))
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                flight = TaskSpec("Find a flight.")
+                table = TaskSpec("Find a table.")
+                revised = TaskSpec("Find a different time.", continues="W1.1")
+                first_tasks = (flight,) if mixed else (flight, table)
+                next_tasks = (revised, table) if mixed else (revised,)
+                initial = [[answer("Flight found.")]]
+                if not mixed:
+                    initial.append([answer("Table found.")])
+                later = [[answer("Different flight found.")]]
+                if mixed:
+                    later.append([answer("Table found.")])
+                im, _ = self.scripted_session(
+                    *initial,
+                    *later,
+                    conductor=planned(Start(("D1",), first_tasks), Start(("D2",), next_tasks)),
+                    max_running=2,
+                )
+                earlier = await self.request(im, "Find a flight and a table." if not mixed else "Find a flight.", "D1")
+                selected = im.ledger.tasks["W1.1"].published_answer_item_id
+                self.assertIsNotNone(selected)
+                if not mixed:
+                    [old_binding] = decode_provenance(earlier[-1]).bindings
+                    pending = im.ownership._edge("D2", old_binding.branch_ref, ("W1.1",))
+                second = await self.request(
+                    im, "Find a different flight time and a table." if mixed else "Find a different flight time.", "D2"
+                )
+                [binding] = decode_provenance(second[-1]).bindings
+                self.assertEqual((binding.predecessors, binding.predecessor_items), ((), (selected,)))
+                if not mixed:
+                    self.assertEqual(pending.branch, binding.branch_ref)
 
     async def test_worker_parses_its_answer_using_the_request_that_produced_it(self):
         paired = json.dumps({"speak": "Tea is ready.", "display": None})
