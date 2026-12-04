@@ -1,6 +1,6 @@
 # Nemotron Voice Agent
 
-[![License](https://img.shields.io/badge/License-Apache%202.0%20%7C%20CC--BY--4.0-blue)](LICENSE) [![NVIDIA AI Blueprint](https://img.shields.io/badge/NVIDIA-AI%20Blueprint-76B900?logo=nvidia&logoColor=white)](https://build.nvidia.com/) [![Built with Pipecat](https://img.shields.io/badge/Built%20with-Pipecat-4B32C3)](https://github.com/pipecat-ai/pipecat) [![Deploy on Brev](https://img.shields.io/badge/Deploy%20on-Brev-76B900?logo=nvidia&logoColor=white)](https://brev.nvidia.com/launchable/deploy?launchableID=env-3GGgfIXCnso410yatOZD24ufRJ2)
+[![License](https://img.shields.io/badge/License-Apache%202.0%20%7C%20CC--BY--4.0-blue)](LICENSE) [![NVIDIA AI Blueprint](https://img.shields.io/badge/NVIDIA-AI%20Blueprint-76B900?logo=nvidia&logoColor=white)](https://build.nvidia.com/) [![Built with Pipecat](https://img.shields.io/badge/Built%20with-Pipecat-4B32C3)](https://github.com/pipecat-ai/pipecat) [![Built with LiveKit](https://img.shields.io/badge/Built%20with-LiveKit-1FD5F9)](https://github.com/livekit/agents) [![Deploy on Brev](https://img.shields.io/badge/Deploy%20on-Brev-76B900?logo=nvidia&logoColor=white)](https://brev.nvidia.com/launchable/deploy?launchableID=env-3GGgfIXCnso410yatOZD24ufRJ2)
 
 **[Why](#-why-this-blueprint)** • **[Quick Start](#-quick-start)** • **[Examples](#-examples)** • **[Documentation](#-documentation)** • **[News](#-news)** • **[Roadmap](#-roadmap)**
 
