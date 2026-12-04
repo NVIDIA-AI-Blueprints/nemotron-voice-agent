@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from loguru import logger
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.utils.context.llm_context_summarization import LLMContextSummarizationUtil
 
 import nemotron_voice_agent.pipecat.runtime.config_store as config_store
 import nemotron_voice_agent.pipecat.runtime.utils as utils
@@ -389,7 +390,6 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
             config=TALKER_CONFIG,
             prompts=prompts.cascade,
             lines=prompts.lines,
-            json_rules=prompts.cascade.json_rules,
             empty_turn_note=prompts.cascade.empty_turn_note,
             delegation=adapter.delegation,
             item_text=message_text,
@@ -448,10 +448,21 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_context_meter_counts_the_talkers_context(self):
         adapter = self.adapter(reports_events=True)
         self.assertEqual(adapter.context_window_tokens(), TALKER_CONFIG.memory.context_tokens)
-        adapter.voice.context = LLMContext([{"role": "user", "content": "hi"}])
+        voice = adapter.voice
+        previous = {"role": "user", "content": "What is on the menu?"}
+        reply = {"role": "assistant", "content": "We have coffee and tea."}
+        voice.decided[id(previous)] = previous
+        voice.context.set_messages([previous, reply, {"role": "user", "content": "hi"}])
         small = adapter.context_tokens()
-        adapter.voice.context = LLMContext([{"role": "user", "content": "hi " * 500}])
-        self.assertGreater(adapter.context_tokens(), small + 300)
+        caller = {"role": "user", "content": "hi " * 500}
+        history = [previous, reply, caller]
+        voice.context.set_messages(history)
+        count = adapter.context_tokens()
+        self.assertGreater(count, small + 300)
+        self.assertEqual(voice.context.get_messages(), history)
+        self.assertNotIn(id(caller), voice.noted)
+        request = voice._routing([caller]).request
+        self.assertEqual(count, LLMContextSummarizationUtil.estimate_context_tokens(LLMContext(request.messages(()))))
         adapter.voice = None
         self.assertIsNone(await adapter.history())
         self.assertEqual((adapter.context_tokens(), adapter.context_window_tokens()), (None, None))

@@ -21,6 +21,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import
 from nemotron_voice_agent.pipecat.shared.delegation_contract import (
     APP_RESULT_WINDOW,
     TERMINALS,
+    WORK_PROVENANCE_KEY,
     WORK_STATUS_EVENT,
     AppResultState,
     is_progress,
@@ -29,7 +30,7 @@ from nemotron_voice_agent.pipecat.shared.delegation_contract import (
 if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import DisplaySink
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import FixedLines
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationRequestState
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationRequestState
 
 MAX_KEPT_ENDED = 32
 
@@ -231,9 +232,22 @@ class DelegationReader:
         """Take one event of a delegation as the core wrote it; a plain call that only records or queues."""
         self._event(delegation_id, event)
 
-    def restore_delegation_event(self, delegation_id: str, event: dict) -> None:
-        """Rebuild state from an event already handed to a previous attachment."""
-        self._event(delegation_id, event)
+    def on_delegation_replay(self, delegation_id: str, event: dict, *, stream_lost: bool, has_app_calls: bool) -> bool:
+        """Apply prior presentation evidence and identify events that can settle quietly."""
+        if WORK_PROVENANCE_KEY in event:
+            self.restore_work_provenance(delegation_id, event)
+        kind = event.get("type")
+        item = event.get("item") or {}
+        if kind in TERMINALS and (kind != "response.completed" or not has_app_calls):
+            self.restore_terminal(delegation_id, event, stream_lost=stream_lost)
+            return True
+        elif item.get("type") == "message":
+            if is_progress(item):
+                self.restore_progress(delegation_id, item)
+            else:
+                self.restore_final(delegation_id)
+            return True
+        return False
 
     def _event(self, delegation_id: str, event: dict) -> None:
         if self.closed:
@@ -493,7 +507,7 @@ class DelegationReader:
                 delegation_id, self.item_text(item), attribution=self._attribution(watched, item)
             )
 
-    def restore_terminal(self, delegation_id: str, event: dict) -> None:
+    def restore_terminal(self, delegation_id: str, event: dict, *, stream_lost: bool = False) -> None:
         """Close a previously forwarded terminal silently while the host replays its canonical journal."""
         watched = self.open.get(delegation_id)
         kind = event.get("type")
@@ -523,7 +537,7 @@ class DelegationReader:
         ):
             watched.awaits_taker, watched.silent_terminal = True, True
             return
-        if event.get("_nva_lost"):
+        if stream_lost:
             how = Ending.LOST
         elif kind == "response.incomplete" and response.get("status") == "cancelled":
             how = Ending.CANCELLED

@@ -18,8 +18,11 @@ from loguru import logger
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
     BackendRun,
+    ContextBudgetExceeded,
     Delivery,
     Phase,
+    QuestionReissueRefused,
+    RepeatedStatus,
     Route,
     Steering,
     StopOutcome,
@@ -346,6 +349,8 @@ class LlmRun:
         self._calls: asyncio.Task | None = None
         self._events_readers = 0
         self._calls_unconfirmed = False
+        self._no_progress_calls: set[str] = set()
+        self._answer_after_no_progress = False
         self._quiescent: asyncio.Future[None] | None = None
 
     async def events(self) -> AsyncIterator[dict]:
@@ -531,11 +536,19 @@ class LlmRun:
         if self.task.business_access != "full" and not self.task.can_dispatch():
             return None
         self._take_boundary()
-        # Settled first: the IM joins it, and a typed run that lands brings its settings, which this round reads.
+        try:
+            history = self.task.history(steering=self.held)
+        except ContextBudgetExceeded:
+            if not self.held or self.task.business_access == "core_only":
+                raise
+            self._settle_held("not_applied")
+            self.task.defer_unapplied_input()
+            return None
+        # A typed update can change the next round's settings when it lands.
         self._settle_held("applied")
         request = self.task.request()
         provider = self.providers(request.get("model"))
-        payload = self._payload(request, self.task.history())
+        payload = self._payload(request, history)
         self.task.trace("backend.started", round=self.round, attempt=tries + 1, model=payload.get("model"))
         logger.debug(
             "backend.request work={} task={} round={} attempt={} {}",
@@ -568,18 +581,20 @@ class LlmRun:
     def _payload(self, request: dict, history: list[dict]) -> dict:
         """Return the round's request: the current settings, the whole history, and every tool the round offers.
 
-        The capped round after ``max_tool_rounds`` offers no tool, so its model has none to call or to write out.
+        The capped round and the reply after repeated no-progress rounds both run without tools.
         """
         capped = self.round > self.settings.max_tool_rounds
-        tools, self.owners = ([], {}) if capped else self._round_tools(request)
+        answer_only = capped or self._answer_after_no_progress
+        tools, self.owners = ([], {}) if answer_only else self._round_tools(request)
         self.offered = [tool["name"] for tool in tools if tool.get("name")]
         payload = {**request, "tools": tools, "input": deepcopy(history)}
         if self.task.business_access != "full":
             payload["_restricted_tools"] = True
         if capped:
             note = self.task.texts.round_cap_note
-            payload["tool_choice"] = "none"
             payload["instructions"] = f"{request['instructions']}\n\n{note}" if request.get("instructions") else note
+        if answer_only:
+            payload["tool_choice"] = "none"
         elif allowed_tools(request.get("tool_choice")) is not None:
             payload["tool_choice"] = request["tool_choice"].get("mode") or "auto"
         return payload
@@ -613,10 +628,13 @@ class LlmRun:
             calls=len(calls),
             duration_ms=round((time.monotonic() - attempt.started) * 1000, 3),
         )
-        if calls and self.round > self.settings.max_tool_rounds:
+        capped = self.round > self.settings.max_tool_rounds
+        if calls and (capped or self._answer_after_no_progress):
             self.done = True
-            yield attempt.closed("response.failed", error={"code": "server_error", "message": "past the round cap"})
-            raise RuntimeError("The backend kept calling tools past the round limit")
+            reason = "past the round cap" if capped else "in a reply without tools"
+            yield attempt.closed("response.failed", error={"code": "server_error", "message": reason})
+            where = "past the round limit" if capped else reason
+            raise RuntimeError(f"The backend kept calling tools {where}")
         while any(self.task.placement_pending(call) for call in calls):
             await self.task.wait_for_placement()
             if self.stopped:
@@ -635,18 +653,22 @@ class LlmRun:
         if not calls:
             self.done = True
             return
-        if by_route["backend"] and not self.stopped:
-            await self._run_calls(by_route["backend"])
+        no_progress = await self._run_calls(by_route["backend"]) if by_route["backend"] and not self.stopped else set()
+        stalled = len(no_progress) == len(calls)
+        self._answer_after_no_progress = stalled and bool(self._no_progress_calls)
+        self._no_progress_calls = no_progress if stalled else set()
+        if self.task.waiting_for_reply():
+            self.done = True
+            return
         if by_route["app"]:
             self.waits = True
             self.task.trace("tools.waiting", round=self.round, call_ids=[call["call_id"] for call in by_route["app"]])
 
-    async def _run_calls(self, calls: list[dict]) -> None:
-        """Run the completed round's calls, settling any that never start because the invocation was suspended."""
+    async def _run_calls(self, calls: list[dict]) -> set[str]:
         if self.suspended:
             for call in calls:
                 self.task.dispatch(call, suspended=True)
-            return
+            return set()
         self.task.trace(
             "tools.started",
             round=self.round,
@@ -655,11 +677,12 @@ class LlmRun:
         )
         self._calls = asyncio.create_task(self._run_all(calls), name="llm-calls")
         self._calls.add_done_callback(self._calls_finished)
-        await asyncio.shield(self._calls)
+        no_progress = await asyncio.shield(self._calls)
         self._calls = None
         self.task.trace("tools.completed", round=self.round)
+        return no_progress
 
-    async def _run_all(self, calls: list[dict]) -> None:
+    async def _run_all(self, calls: list[dict]) -> set[str]:
         """Apply task-stop controls before independently dispatching the remaining calls."""
         controls = [
             call
@@ -669,20 +692,21 @@ class LlmRun:
         ]
         for call in controls:
             await self._run_call(call)
-        results = await asyncio.gather(
-            *(self._run_call(call) for call in calls if call not in controls), return_exceptions=True
-        )
+        remaining = [call for call in calls if call not in controls]
+        results = await asyncio.gather(*(self._run_call(call) for call in remaining), return_exceptions=True)
         if any(isinstance(result, BaseException) for result in results):
             self._calls_unconfirmed = True
+        return {call["call_id"] for call, no_progress in zip(remaining, results, strict=True) if no_progress is True}
 
-    async def _run_call(self, call: dict) -> None:
-        """Run one call on the source that offered it, and report every outcome with an output."""
+    async def _run_call(self, call: dict) -> bool:
+        """Return whether Core reported that the call made no progress."""
         call_id, name, texts = call.get("call_id", ""), call.get("name", ""), self.task.texts
         while not self.suspended and self.task.placement_pending(call):
             await self.task.wait_for_placement()
         if self.task.dispatch(call, suspended=self.suspended) == "refused":
-            return
+            return False
         source = self.owners.get(name)
+        no_progress = False
         self.task.tool_started(call, source.label if source is not None else OWN_LABEL)
         limit = self.settings.server_tool_timeout_seconds
         if source is None:
@@ -692,10 +716,12 @@ class LlmRun:
             try:
                 async with asyncio.timeout(limit):
                     output, outcome = await source.execute(call_id, name, call.get("arguments") or "{}"), "done"
+                no_progress = isinstance(output, RepeatedStatus) and source is self.task.tools()
             except TimeoutError:
                 # Cut after its effect may have happened: whether it ran is not known.
                 output, outcome = json.dumps({"error": f"{name} did not answer within {limit:g} s"}), "unclear"
             except ToolNotExecuted as exc:
+                no_progress = isinstance(exc, QuestionReissueRefused) and source is self.task.tools()
                 failed = texts.failed_output.format(name=name, error=f"{type(exc).__name__}: {exc}")
                 output, outcome = json.dumps({"error": failed}), "failed"
             except asyncio.CancelledError as exc:
@@ -709,11 +735,17 @@ class LlmRun:
         self.task.tool_outcome(call_id, output, outcome)
         if outcome == "done" and name == "cancel_work" and source is self.task.tools():
             self.done = True
+        return no_progress
 
     def _take_boundary(self) -> None:
         """Take the app's outputs, and hold every waiting steering batch for the next attempt: a safe point."""
         while True:
             boundary = self.task.take_boundary_input()
+            if boundary.steering is not None or any(
+                item["call_id"] not in self._no_progress_calls for item in boundary.outputs
+            ):
+                self._no_progress_calls.clear()
+                self._answer_after_no_progress = False
             if boundary.steering is None:
                 return
             self.held.append(boundary.steering)

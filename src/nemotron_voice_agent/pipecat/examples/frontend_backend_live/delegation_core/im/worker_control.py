@@ -305,10 +305,13 @@ class WorkerControlContext:
             }
         )
 
-    def history(self, extra: Sequence[dict] = ()) -> list[dict]:
+    def history(self, extra: Sequence[dict] = (), *, steering: Sequence[Steering] = ()) -> list[dict]:
         """Return only this isolated context and fresh canonical state within the existing context budget."""
         view = self._history_view()
-        return view.history((*self._backend_state(view, extra), *extra))
+        boundary = len(view.items) if steering else None
+        view.join([item for update in steering for item in update.items])
+        state = self._backend_state(view, extra, required_from=boundary, steering=steering)
+        return view.history((*state, *extra), required_from=boundary)
 
     def check_history_fit(
         self, extra: Sequence[dict], *, pending_calls: Sequence[dict] = (), unconfirmed_calls: Sequence[str] = ()
@@ -318,8 +321,7 @@ class WorkerControlContext:
         view.join(list(pending_calls))
         represented = {item.get("call_id") for item in view.items if item.get("type") == "function_call"}
         view.join([output for identity, output in self._state.outputs.items() if identity in represented])
-        budget = view.extra_budget((*extra, self._control_state(view)))
-        self._task.conversation.check_backend_state_fit(budget)
+        self._task.conversation.check_backend_state_fit(view.state_fits((self._control_state(view), *extra)))
 
     def defer_unapplied_input(self) -> None:
         """Leave returned control input in the canonical worker's queue."""
@@ -374,10 +376,22 @@ class WorkerControlContext:
         """Use canonical questions/input receipts plus private execution facts for this isolated capability."""
         return self._backend_state(self._history_view(), extra)
 
-    def _backend_state(self, view: TaskHistory, extra: Sequence[dict]) -> tuple[dict, ...]:
+    def _backend_state(
+        self,
+        view: TaskHistory,
+        extra: Sequence[dict],
+        *,
+        required_from: int | None = None,
+        steering: Sequence[Steering] = (),
+    ) -> tuple[dict, ...]:
         control = self._control_state(view)
-        budget = view.extra_budget((*extra, control))
-        return (*self._task.conversation.backend_state_for_budget(budget), control)
+        fits = view.state_fits((control, *extra), required_from=required_from)
+        draft = self._task.preview_steering(steering) if steering else None
+        input_items = view.items[required_from:] if required_from is not None else ()
+        return (
+            *self._task.conversation.backend_state_fitting(fits, draft=draft, input_items=input_items),
+            control,
+        )
 
     def _control_state(self, view: TaskHistory) -> dict:
         represented = {item.get("call_id") for item in view.items if item.get("type") == "function_call_output"}
@@ -401,6 +415,10 @@ class WorkerControlContext:
     def can_dispatch(self) -> bool:
         """Only the canonical supervisor can grant this still-attached control invocation permission."""
         return self._callbacks.can_dispatch()
+
+    def waiting_for_reply(self) -> bool:
+        """Control replies do not end the canonical business invocation."""
+        return False
 
     def _capture_output(self, identity: str) -> None:
         output = self._task.outputs.pop(identity, None)
@@ -615,6 +633,7 @@ class WorkerControl:
                 CallerMessage.model_validate(invocation.arguments),
                 invocation.call_id,
                 source_id=publication_source,
+                control_reply=True,
             )
             if publication_source is not None and invocation.call_id in task.presentation.written_calls:
                 published_sources.add(publication_source)

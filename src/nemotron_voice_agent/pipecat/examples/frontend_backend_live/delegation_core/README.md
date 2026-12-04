@@ -12,7 +12,7 @@ Edit the `core` block of the `pipecat.examples.frontend-backend-live` entry in [
 
 To suggest alternate ID formats after failed lookups, configure `core.backend.app_output_steps.shape_hints` with both `not_found_pattern`, a regular expression that matches the lookup error, and `hint`, a message template containing `{value}` for the suggested ID. This optional step leaves the recorded tool result intact.
 
-Core reserves the work-tool names `cancel_work`, `set_work_state`, `caller_message`, `resolve_questions`, `show`, and `continue_after_call`. Choose different names for app and server functions. Workers use `cancel_work` and `set_work_state` with single-worker or rule-based routing. In multi-worker sessions with model-based routing, the conductor uses `stop`, `pause`, and `resume` actions. The result format controls availability of `show`, and the conversation and adapter settings control availability of `continue_after_call`.
+In stateful sessions, Core reserves the work-tool names `cancel_work`, `set_work_state`, `caller_message`, `resolve_questions`, `show`, and `continue_after_call`. Stateless requests can use app functions named `cancel_work` or `set_work_state`. Workers use Core's lifecycle controls with single-worker or rule-based routing. With multi-worker model-based routing, the conductor uses `stop`, `pause`, and `resume` actions. The result format controls availability of `show`, and the conversation and adapter settings control availability of `continue_after_call`.
 
 ## Complete Routing Decisions
 
@@ -32,7 +32,7 @@ One decision can pause a dinner booking and update a movie lookup. Workers recei
 
 Route a caller message with attachments as a whole to one eligible worker. Responses providers receive images and files, Chat Completions providers receive images with URLs, and harness workers receive a text transcript.
 
-Before admitting work, Core checks input coverage, targets, and capacity. It rejects giving the whole caller line to one worker when another start or update uses that line. Required worker input must fit `core.delegation.context_tokens`. Core can omit summaries of other work. The conductor can correct a refused plan within the same attempt. Core can retry once when a turn ends before submitting a decision.
+Before admitting work, Core checks input coverage, targets, and capacity. It rejects giving the whole caller line to one worker when another start or update uses that line. Required worker input must fit `core.delegation.context_tokens`. Core can omit summaries of other work. The conductor can correct a refused plan within the same turn. Core can retry an incomplete decision once if it applied no actions. With the harness, that retry also covers a turn that ends without attempting a correction.
 
 If newer input replaces a native planning turn that could have reached the model, the harness opens a fresh conductor session with the current routing context.
 
@@ -40,8 +40,8 @@ If newer input replaces a native planning turn that could have reached the model
 
 - Core can hold a new app call while the frontend routes a completed caller turn or Core places newer input. When Core cannot confirm delivery of caller input, it blocks new app calls for that task and its continuation. Calls can resume after the worker applies that input or a newer one.
 - After a stop, Core blocks new effects and records the outcomes of calls already in flight. Resuming paused work requires available capacity and settled activity.
-- Workers use `caller_message` for questions and updates. A question has a stable ID. To resolve it, the worker supplies a newer applied caller input reference through `resolve_questions`. For screen detail, refer to [Server Delegation](../../../../../../docs/how-to/use-live-gateway.md#server-delegation).
-- Each task keeps its own history, input, and tool ownership even when several tasks contribute to one response. Core retains compact tool receipts when full tool history falls outside the worker's context budget. A worker request requires space for those receipts. Refer to the [gateway guide](../../../../../../docs/how-to/use-live-gateway.md) for returning function results and using reconnect.
+- Each `caller_message` question has a stable ID. To resolve it, the worker passes a newer applied caller input reference to `resolve_questions`. For question timing and screen details, refer to [Server Delegation](../../../../../../docs/how-to/use-live-gateway.md#server-delegation).
+- Each task keeps its own history, input, and tool ownership even when several tasks contribute to one response. A continuation can carry playback from its selected predecessor tasks. Core retains compact tool receipts when full tool history falls outside the worker's context budget. A worker request requires space for those receipts. Refer to the [gateway guide](../../../../../../docs/how-to/use-live-gateway.md) for returning function results and using reconnect.
 
 ## Usage Observations
 

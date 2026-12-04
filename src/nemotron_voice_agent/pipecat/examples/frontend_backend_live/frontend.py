@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from pipecat.frames.frames import LLMMessagesAppendFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -18,6 +21,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
 )
 from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frameworks.rtvi import RTVIProcessor
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
 
@@ -31,15 +35,55 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Vo
 
 if TYPE_CHECKING:
     from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregatorParams
+    from pipecat.processors.frameworks.rtvi.models import SendTextData
 
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import DisplaySink
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import FixedLines, PromptSet
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import TalkerChat
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationPort
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 # A turn with no words brings no run of its own: a run still due is asked for again after this idle time.
 IDLE_RUN_SECONDS = 0.5
+_TEXT_APPLIED = "frontend_rtvi_text_applied"
+_TEXT_APPLIED_TIMEOUT_SECONDS = 5.0
+
+
+class _TextRTVI(RTVIProcessor):
+    """Hold background speech until Pipecat adds an immediate text turn to context."""
+
+    def __init__(self, voice: Voice, user: LLMUserAggregator):
+        super().__init__()
+        self._voice = voice
+        self._text = ContextVar[asyncio.Event | None]("rtvi_text", default=None)
+
+        @self.event_handler("on_before_push_frame")
+        async def mark_append(_, frame):
+            if isinstance(frame, LLMMessagesAppendFrame) and (applied := self._text.get()) is not None:
+                frame.metadata[_TEXT_APPLIED] = applied
+                frame.interruptible = False
+
+        @user.event_handler("on_after_process_frame")
+        async def applied_text(_, frame):
+            if (applied := frame.metadata.pop(_TEXT_APPLIED, None)) is not None:
+                applied.set()
+
+    async def _handle_send_text(self, data: SendTextData, message_id: str, user_id: str | None = None):
+        if data.options is not None and not data.options.run_immediately:
+            await super()._handle_send_text(data, message_id, user_id)
+            return
+        applied = asyncio.Event()
+        marker = self._text.set(applied)
+        try:
+            with self._voice.awaiting_caller_input():
+                await super()._handle_send_text(data, message_id, user_id)
+                try:
+                    async with asyncio.timeout(_TEXT_APPLIED_TIMEOUT_SECONDS):
+                        await applied.wait()
+                except TimeoutError:
+                    raise TimeoutError("Could not confirm delivery of the text turn") from None
+        finally:
+            self._text.reset(marker)
 
 
 @dataclass(frozen=True)
@@ -93,7 +137,6 @@ def build_frontend(spec: FrontendSpec, edges: FrontendEdges) -> Frontend:
         config=spec.config,
         prompts=spec.prompts,
         lines=spec.lines,
-        json_rules=spec.prompts.json_rules,
         empty_turn_note=spec.prompts.empty_turn_note,
         delegation=spec.delegation,
         item_text=spec.item_text,
@@ -108,9 +151,12 @@ def build_frontend(spec: FrontendSpec, edges: FrontendEdges) -> Frontend:
     if any(isinstance(output, BaseOutputTransport) for output in edges.outputs):
         middle.append(SentenceAudioPositions())
     processors = [*edges.around(middle, [PlaybackText(voice.spoken)]), assistant]
+    worker_options = dict(edges.worker)
+    if worker_options.get("enable_rtvi") is not False and "rtvi_processor" not in worker_options:
+        worker_options["rtvi_processor"] = _TextRTVI(voice, user)
     worker = PipelineWorker(
         Pipeline(processors),
-        **edges.worker,
+        **worker_options,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
         setup_timeout_secs=120.0,
     )

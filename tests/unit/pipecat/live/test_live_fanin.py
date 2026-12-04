@@ -657,5 +657,7 @@ class FanInBoundaryTests(IMCase):
         self.assertEqual(sources[b_branch], {second, shared})
         if not applied:
             bindings = self.reading.reader.ownership.bindings
-            self.assertEqual(bindings[actual.task.work.branch_ref].predecessors, (old_branch,))
+            selected = bindings[actual.task.work.branch_ref]
+            self.assertIsNone(predecessor.published_answer_item_id)
+            self.assertEqual((selected.predecessors, selected.predecessor_items), ((), ()))
         self.assertFalse(any(kind == "delegation.provenance_refused" for kind, _ in self.reading.events))

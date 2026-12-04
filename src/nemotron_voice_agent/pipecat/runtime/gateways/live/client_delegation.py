@@ -11,8 +11,9 @@ from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import Protocol
 from nemotron_voice_agent.pipecat.shared.ids import uid
 
 if TYPE_CHECKING:
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationEvents, DelegationView
+    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationView
     from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationEvents
 
 RESPONSES_ONLY = "This command requires Responses delegation"
 

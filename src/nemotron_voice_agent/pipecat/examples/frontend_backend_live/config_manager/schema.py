@@ -67,7 +67,7 @@ class MemoryConfig(StrictModel):
 
 
 class SpeechConfig(StrictModel):
-    """How the caller's turn starts and ends (``media/turns.py``)."""
+    """Caller turn timing and pauses in assistant speech."""
 
     # Speech this long marks the caller as speaking.
     vad_start_seconds: Seconds = 0.12
@@ -77,6 +77,8 @@ class SpeechConfig(StrictModel):
     turn_silence_seconds: Seconds = 1.2
     # The words that start the caller's turn while the bot speaks.
     interrupt_min_words: WholeNumber = 1
+    # Offer one check-in after this long when the caller asks to wait; null: stay silent until the caller returns.
+    pause_check_in_seconds: Seconds | None = 20.0
 
 
 class LiveConfig(StrictModel):
