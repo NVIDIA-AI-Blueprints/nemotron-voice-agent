@@ -72,6 +72,8 @@ Run these steps for one Pipecat recipe.
     docker compose --profile <example>/single-gpu up -d
     ```
 
+    After an upgrade from an earlier release, add `--remove-orphans` to this command. It removes the combined `nemo-speech` container of earlier releases, which otherwise keeps port `50051` and its memory.
+
     The first start can take time to download and load the models. For troubleshooting, inspect logs with `docker compose --profile <example>/single-gpu logs --tail 200` and refer to [Single-GPU Troubleshooting](06-troubleshooting.md#single-gpu).
 
 8. Open `https://<machine-ip>:7860/` in your browser. Keep TLS enabled for microphone access. For certificate warnings, refer to [Browser Access](06-troubleshooting.md#browser-access).
