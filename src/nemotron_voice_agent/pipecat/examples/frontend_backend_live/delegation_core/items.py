@@ -35,6 +35,24 @@ class WorkerData(dict):
 class WorkRecords(dict):
     """Work state for the current worker request."""
 
+    def __init__(self, item: dict | None = None, *, snapshot: tuple[str, str] | None = None, **fields: object) -> None:
+        """Identify an optional snapshot by its task and kind for request-time projection."""
+        super().__init__(item if item is not None else {}, **fields)
+        self.snapshot = snapshot
+
+
+class QuestionReplyRecords(WorkRecords):
+    """A question snapshot and the reply references that belong to this update."""
+
+    def __init__(self, task_id: str, questions: str, references: str) -> None:
+        """Retain the original combined block, with its two parts available for projection."""
+        self.questions = f"Questions at this update\n{questions}"
+        self.references = f"Caller input references\n{references}"
+        super().__init__(
+            _message("developer", f"{self.questions}\n\n{self.references}"),
+            snapshot=(task_id, "questions"),
+        )
+
 
 class CallerDialogue(dict):
     """One caller input with its structured transcript attached for model rendering."""
@@ -67,7 +85,7 @@ class WorkerAnswer(dict):
 
     def reference(self) -> str:
         """Render the answer as private reference data in a model request."""
-        return f"Earlier worker answer (reference only):\n{message_text(self)}"
+        return f"Earlier worker answer (may not have played):\n{message_text(self)}"
 
 
 def _message(role: str, text: str) -> dict:
@@ -142,13 +160,13 @@ def dialogue_items(context: CallerContext, *, transcript: bool = False) -> list[
 
 def _scoped_context(scope: dict) -> str:
     groups = [f"Task assignment\n{scope['task_input']}"]
-    conversation = []
+    turns = []
     for source in scope.get("source_message_ids", ()):
-        turns = [
+        turns.extend(
             (row.get("sequence", 0), f"Caller excerpt selected by the conductor: {row['text']}")
             for row in scope.get("source_excerpts", ())
             if row["source_message_id"] == source
-        ]
+        )
         for row in scope.get("playback", ()):
             if row["source_message_id"] != source:
                 continue
@@ -159,9 +177,9 @@ def _scoped_context(scope: dict) -> str:
                 turns.append((sequence, f"{label}: {spoken}"))
             if note:
                 turns.append((sequence, note))
-        conversation.extend(text for _, text in sorted(turns, key=lambda turn: turn[0]))
-    if conversation:
-        groups.append("Relevant conversation\n" + "\n".join(conversation))
+    if turns:
+        turns.sort(key=lambda turn: turn[0])
+        groups.append("Relevant conversation\n" + "\n".join(text for _, text in turns))
     if notes := scope.get("notes"):
         groups.append("Application context\n" + "\n".join(notes))
     return "\n\n".join(groups)
@@ -169,7 +187,14 @@ def _scoped_context(scope: dict) -> str:
 
 def model_items(items: Iterable[dict]) -> Iterator[dict]:
     """Project retained items onto the model's conversation without changing their stored identities."""
-    for item in items:
+    retained = tuple(items)
+    current_views = {
+        item.snapshot: index
+        for index, item in enumerate(retained)
+        if isinstance(item, WorkRecords) and not isinstance(item, QuestionReplyRecords)
+    }
+    snapshots: dict[tuple[str, str], str | list[dict]] = {}
+    for index, item in enumerate(retained):
         if isinstance(item, CallerDialogue):
             dialogue = dialogue_items(item.context, transcript=True)
             content = item.get("content")
@@ -194,7 +219,18 @@ def model_items(items: Iterable[dict]) -> Iterator[dict]:
         elif isinstance(item, RoutedInput):
             yield WorkerData(_message("user", _scoped_context(item.scope) + "\n"), starts_request=False)
         elif isinstance(item, WorkRecords):
-            yield WorkerData({**item, "role": "user"}, starts_request=False)
+            rendered = {**item, "role": "user"}
+            if item.snapshot is not None:
+                if item.snapshot[1] == "work" and current_views[item.snapshot] != index:
+                    continue
+                reply = isinstance(item, QuestionReplyRecords)
+                state = item.questions if reply else item["content"]
+                if (reply and item.snapshot in current_views) or snapshots.get(item.snapshot) == state:
+                    if not reply:
+                        continue
+                    rendered["content"] = [{"type": "input_text", "text": item.references}]
+                snapshots[item.snapshot] = state
+            yield WorkerData(rendered, starts_request=False)
         else:
             yield item
 

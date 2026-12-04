@@ -12,9 +12,13 @@ from typing import TYPE_CHECKING
 
 from pydantic import StrictStr, ValidationError
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import Outcome
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+    Outcome,
+    message_phase,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
 from nemotron_voice_agent.pipecat.shared.ids import uid
+from nemotron_voice_agent.pipecat.shared.json_parsing import terminal_json_object
 from nemotron_voice_agent.pipecat.shared.strict_settings import StrictSettings
 
 if TYPE_CHECKING:
@@ -29,13 +33,18 @@ class WorkerUpdate(StrictSettings):
     display: StrictStr | None
 
     @classmethod
-    def from_json(cls, text: str) -> WorkerUpdate | None:
+    def from_json(
+        cls, text: str, *, allow_literal_lines: bool = False, allow_empty_speech: bool = False
+    ) -> WorkerUpdate | None:
         """Read the worker result without treating invalid JSON as speech."""
+        fields = _result_fields(text, allow_literal_lines=allow_literal_lines)
+        if fields is None:
+            return None
         try:
-            update = cls.model_validate_json(text)
+            update = cls.model_validate_json(json.dumps(fields) if allow_literal_lines else text)
         except ValidationError:
             return None
-        return update if update.speak.strip() else None
+        return update if allow_empty_speech or update.speak.strip() else None
 
 
 _WORKER_RESULT_FORMAT = {
@@ -67,34 +76,78 @@ def result_repair_input(instructions: str, text: str) -> dict:
     }
 
 
-def repaired_result(response: dict, answer: str) -> WorkerUpdate | None:
-    """Accept a result only when both fields copy complete lines from the finished answer."""
-    messages = [item for item in response.get("output", ()) if item.get("type") == "message"]
-    if len(messages) != 1:
-        return None
-    update = WorkerUpdate.from_json(message_text(messages[0]))
+def empty_result(text: str) -> bool:
+    """Identify a valid result pair with no speech or display detail."""
+    update = _parse_result(text, allow_empty_speech=True)
+    return update is not None and not (update.speak.strip() or (update.display or "").strip())
+
+
+def result_retry_input(request: dict, history: list[dict]) -> dict:
+    """Keep the worker context for a final reply, with the paired format and no tools."""
+    return {
+        **request,
+        "input": history,
+        "text": {**(request.get("text") or {}), "format": _WORKER_RESULT_FORMAT},
+        "tools": [],
+        "tool_choice": "none",
+        "_restricted_tools": True,
+    }
+
+
+def recovered_result(response: dict, original: str | None) -> tuple[WorkerUpdate | None, str | None]:
+    """Validate a recovered answer, preserving the source text when formatting an existing reply."""
+    output = response.get("output")
+    if not isinstance(output, list) or any(
+        not isinstance(item, dict) or item.get("type") not in ("message", "reasoning") for item in output
+    ):
+        return None, "unexpected_output"
+    messages = [item for item in output if item.get("type") == "message"]
+    if len(messages) != 1 or (original is None and message_phase(messages[0]) != "final_answer"):
+        return None, "unexpected_output"
+    try:
+        text = message_text(messages[0])
+    except TypeError:
+        return None, "unexpected_output"
+    update = WorkerUpdate.from_json(text)
     if update is None:
-        return None
-    speech_source, display_source = _repair_sources(answer)
+        return None, "invalid_format"
+    if original is None:
+        return update, None
+    speech_source, display_source = _repair_sources(original)
     if not _copies_lines(update.speak, speech_source) or (
         update.display is not None and not _copies_lines(update.display, display_source)
     ):
-        return None
-    return update
+        return None, "changed_content"
+    return update, None
 
 
 def _repair_sources(answer: str) -> tuple[str, str]:
-    candidate = _envelope_source(answer) or _envelope_source(_last_paragraph(answer))
+    candidate = _result_envelope(answer)
     if candidate is None:
         return answer, answer
-    try:
-        data = json.loads(candidate)
-    except ValueError:
-        return "", ""
-    if not isinstance(data, dict):
+    data = _result_fields(candidate, allow_literal_lines=True)
+    if data is None:
         return "", ""
     speak, display = (data.get(key) for key in ("speak", "display"))
     return speak if isinstance(speak, str) else "", display if isinstance(display, str) else ""
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Repeated worker result field")
+    return fields
+
+
+def _result_fields(candidate: str, *, allow_literal_lines: bool) -> dict[str, object] | None:
+    """Read an unambiguous object, optionally allowing literal line breaks and tabs in its strings."""
+    if allow_literal_lines and any(ord(char) < 32 and char not in "\r\n\t" for char in candidate):
+        return None
+    try:
+        data = json.loads(candidate, strict=not allow_literal_lines, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _copies_lines(text: str, source: str) -> bool:
@@ -112,22 +165,71 @@ def _envelope_source(text: str) -> str | None:
 
 def _last_paragraph(text: str) -> str:
     paragraph = []
-    fenced = False
+    fenced = incomplete_result = False
     for line in text.rstrip().splitlines(keepends=True):
         if line.lstrip().startswith("```"):
             fenced = not fenced
-        if not line.strip() and not fenced:
-            paragraph.clear()
-        else:
-            paragraph.append(line)
+        if not line.strip() and not (fenced or incomplete_result):
+            incomplete_result = _incomplete_result("".join(paragraph))
+            if not incomplete_result:
+                paragraph.clear()
+                continue
+        paragraph.append(line)
     return "".join(paragraph)
 
 
-def plain_result_fallback(text: str) -> WorkerUpdate | None:
-    """Keep an unformatted answer when repair fails, without voicing a broken result envelope."""
-    if not text.strip() or _envelope_source(text) is not None or _envelope_source(_last_paragraph(text)) is not None:
+def _incomplete_result(text: str) -> bool:
+    candidate = _envelope_source(text)
+    if candidate is None:
+        return False
+    fields = candidate[1:].lstrip()
+    decoder = json.JSONDecoder(strict=False)
+    try:
+        key, end = decoder.raw_decode(fields)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(key, str) or key not in WorkerUpdate.model_fields or not fields[end:].lstrip().startswith(":"):
+        return False
+    try:
+        decoder.raw_decode(candidate)
+    except (ValueError, RecursionError):
+        return True
+    return False
+
+
+def _result_envelope(text: str) -> str | None:
+    """Find the finished pair or identify a broken pair before considering plain speech."""
+    candidate = terminal_json_object(text, allow_prefix=True, strict=False, allow_incomplete=True)
+    if candidate is not None:
+        try:
+            fields = json.loads(candidate, strict=False)
+        except (ValueError, RecursionError):
+            if _incomplete_result(candidate):
+                return candidate
+        else:
+            if WorkerUpdate.model_fields.keys() & fields.keys():
+                return candidate
+    return _envelope_source(text) or _envelope_source(_last_paragraph(text))
+
+
+def _parse_result(text: str, *, allow_empty_speech: bool = False) -> WorkerUpdate | None:
+    candidate = _result_envelope(text)
+    if candidate is None:
         return None
-    return WorkerUpdate(speak=text, display=None)
+    return WorkerUpdate.from_json(candidate, allow_literal_lines=True, allow_empty_speech=allow_empty_speech)
+
+
+def result_fallback(text: str) -> WorkerUpdate | None:
+    """Recover plain speech or a complete result's speech when the display field cannot be used."""
+    envelope = _result_envelope(text)
+    if envelope is None:
+        return WorkerUpdate(speak=text, display=None) if text.strip() else None
+    fields = _result_fields(envelope, allow_literal_lines=True)
+    if fields is not None and fields.keys() <= WorkerUpdate.model_fields.keys():
+        speak = fields.get("speak")
+        if isinstance(speak, str) and speak.strip():
+            return WorkerUpdate(speak=speak, display=None)
+    return None
 
 
 class ResultFormat:
@@ -149,9 +251,7 @@ class ResultFormat:
         """Normalize a worker's output, keeping explicitly requested formats intact."""
         if not paired:
             return WorkerUpdate(speak=text, display=None)
-        if _envelope_source(text) is not None:
-            return WorkerUpdate.from_json(text)
-        return WorkerUpdate.from_json(_last_paragraph(text))
+        return _parse_result(text)
 
     def publish_display(self, writer: ResponseWriter, text: str, label: str) -> None:
         """Publish screen detail when the format supports it."""

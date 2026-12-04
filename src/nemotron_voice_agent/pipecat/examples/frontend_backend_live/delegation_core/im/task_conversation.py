@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -18,7 +18,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     OptionalContext,
     TaskHistory,
     cut_output,
-    item_size,
+    items_size,
     owed_outputs,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import (
@@ -38,6 +38,26 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.run import TaskRun
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import Action
+
+
+def _share_execution_outputs(facts: Sequence[dict]) -> list[dict]:
+    """Project identical complete outputs once without merging the calls that produced them."""
+    full_outputs: dict[tuple[str, str | None, str, str], dict[str, str]] = {}
+    receipts = []
+    for fact in facts:
+        output = fact["output"]
+        if output is not None and not fact.get("output_truncated"):
+            signature = (fact["name"], fact["arguments"], fact["outcome"], json.dumps(output))
+            identity = {"task_id": fact["task_id"], "call_id": fact["call_id"]}
+            reference = full_outputs.setdefault(signature, identity)
+            if reference != identity:
+                shared = {**fact, "output_same_as": reference}
+                shared.pop("output")
+                shared.pop("output_truncated", None)
+                if len(json.dumps(shared, ensure_ascii=False)) < len(json.dumps(fact, ensure_ascii=False)):
+                    fact = shared
+        receipts.append(fact)
+    return receipts
 
 
 class TaskConversation:
@@ -141,7 +161,7 @@ class TaskConversation:
         thread = [*ancestor, *initial, *pending]
         self._ancestor_size = len(ancestor)
         records = session.records_parts(exclude=task.work) if task.history_mode == "shared" else ()
-        optional = [OptionalContext(item) for item in with_parts([], *records)]
+        optional = [OptionalContext(item) for item in with_parts([], *records, snapshot=(task.task_id, "work"))]
         self._view = TaskHistory(
             [*earlier, *body, *optional],
             session.settings.context_tokens,
@@ -158,7 +178,9 @@ class TaskConversation:
         body = work_input
         if task.history_mode == "focused":
             records = json.dumps(task.work.record_line(task=task), ensure_ascii=False)
-            body = with_parts(initial, self.session.texts.records_block.format(records=records))
+            body = with_parts(
+                initial, self.session.texts.records_block.format(records=records), snapshot=(task.task_id, "work")
+            )
         pending = scoped_items(task.pending, task.pending_scopes)
         self._assignment_items = {scope.item["id"] for scope in task.initial_scopes}
         if task.brief and not self._assignment_items:
@@ -170,13 +192,14 @@ class TaskConversation:
     def check_input_fit(self, items: Sequence[dict], *, first_request: bool = False) -> None:
         """Fit required new input and task evidence independently of discardable earlier turns."""
         settings, texts = self.session.settings, self.session.texts
-        budget = settings.context_tokens - sum(
-            item_size(cut_output(item, settings.tool_output_chars, texts.cut_output)) for item in items
-        )
+        required = [cut_output(item, settings.tool_output_chars, texts.cut_output) for item in items]
         if first_request:
-            self._budgeted_request(self._view, (), self._execution_fact_ids, limit=budget)
+            self._budgeted_request(self._view, (), self._execution_fact_ids, required_input=required)
         else:
-            self.check_backend_state_fit(budget)
+            self.check_backend_state_fit(self._context_fit(required))
+
+    def _context_fit(self, required: Sequence[dict] = ()) -> Callable[[Sequence[dict]], bool]:
+        return lambda state: items_size((*required, *state)) <= self.task.context_budget
 
     def check_history_fit(
         self, extra: Sequence[dict], *, pending_calls: Sequence[dict] = (), unconfirmed_calls: Sequence[str] = ()
@@ -192,9 +215,9 @@ class TaskConversation:
             facts = self._fact_ids(view.items, unconfirmed_calls)
         self._budgeted_request(view, extra, facts)
 
-    def check_backend_state_fit(self, budget: int | None) -> None:
+    def check_backend_state_fit(self, fits: Callable[[Sequence[dict]], bool]) -> None:
         """Validate remaining room for canonical task evidence."""
-        self._render_backend_state(budget, history=() if self._view is None else self._view.items)
+        self._render_backend_state(fits, history=() if self._view is None else self._view.items)
 
     def remember_uncertain_input(self, receipt: dict, details: dict) -> None:
         """Keep the delivery receipt separate from the message and tool content it describes."""
@@ -235,20 +258,39 @@ class TaskConversation:
             task.control.items.clear()
         return outputs
 
-    def history(self, extra: Sequence[dict] = ()) -> list[dict]:
+    def history(
+        self, extra: Sequence[dict] = (), *, draft: TaskRun | None = None, input_items: Sequence[dict] = ()
+    ) -> list[dict]:
         """Return task history, private state and required extras within the same budget, without applying input."""
-        history, state = self._budgeted_request(self._view, extra, self._execution_fact_ids)
+        view, required_from = self._view, None
+        if draft is not None:
+            view = deepcopy(view)
+            required_from = len(view.items)
+            view.join(list(input_items))
+        history, state = self._budgeted_request(
+            view, extra, self._execution_fact_ids, required_from=required_from, task=draft
+        )
         if state:
             self._identify_state(history[len(history) - len(state) - len(extra)])
         return history
 
     def _budgeted_request(
-        self, view: TaskHistory, extra: Sequence[dict], facts: set[str], *, limit: int | None = None
+        self,
+        view: TaskHistory,
+        extra: Sequence[dict],
+        facts: set[str],
+        *,
+        required_input: Sequence[dict] = (),
+        required_from: int | None = None,
+        task: TaskRun | None = None,
     ) -> tuple[list[dict], tuple[dict, ...]]:
         """Reserve execution receipts each time the budget omits their tool-call pairs."""
-        budget = view.extra_budget(extra)
-        if limit is not None:
-            budget = limit if budget is None else min(limit, budget)
+        fits_window = view.state_fits(extra, required_from=required_from)
+        fits_input = self._context_fit(required_input)
+
+        def fits(state: Sequence[dict]) -> bool:
+            return fits_window(state) and (not required_input or fits_input(state))
+
         archived = {
             action: self._execution_fact(action)
             for action in self.session.ledger.retired_executions(self.execution_owners)
@@ -258,15 +300,16 @@ class TaskConversation:
         include_assignment = not self._assignment_items
         while True:
             state = self._render_backend_state(
-                budget,
+                fits,
                 execution_fact_ids=facts,
                 retired=tuple(fact for action, fact in archived.items() if action in promoted),
                 history=view.items,
                 include_assignment=include_assignment,
                 require_retired=True,
                 compact_outputs=omitted_own_calls,
+                task=task,
             )
-            history = view.history((*state, *extra))
+            history = view.history((*state, *extra), required_from=required_from)
             visible = history[: len(history) - len(state) - len(extra)]
             if not include_assignment and not any(item.get("id") in self._assignment_items for item in visible):
                 include_assignment = True
@@ -382,19 +425,23 @@ class TaskConversation:
     def backend_state(self, extra: Sequence[dict] = ()) -> tuple[dict, ...]:
         """Fresh host state for adapters; it grants no input application or business authority."""
         if self._view is None:
-            return self.backend_state_for_budget(self.task.context_budget)
+            return self.backend_state_fitting(self._context_fit(extra))
         _, state = self._budgeted_request(self._view, extra, self._execution_fact_ids)
         if state:
             self._identify_state(state[0])
         return state
 
-    def backend_state_for_budget(self, budget: int | None) -> tuple[dict, ...]:
+    def backend_state_fitting(
+        self, fits: Callable[[Sequence[dict]], bool], *, draft: TaskRun | None = None, input_items: Sequence[dict] = ()
+    ) -> tuple[dict, ...]:
         """Render canonical task evidence for a backend request with this budget."""
         retired = self.session.ledger.retired_executions(self.execution_owners)
+        history = () if self._view is None else self._view.items
         rendered = self._render_backend_state(
-            budget,
+            fits,
             retired=tuple(self._execution_fact(action) for action in retired),
-            history=() if self._view is None else self._view.items,
+            history=(*history, *input_items),
+            task=draft,
         )
         if rendered:
             self._identify_state(rendered[0])
@@ -409,24 +456,25 @@ class TaskConversation:
 
     @staticmethod
     def _reply_evidence(history: Sequence[dict], sources: set[str]) -> dict[str, list[dict]]:
-        scoped: dict[str, list[dict]] = {}
+        scoped: dict[str, dict[str, None]] = {}
         original: dict[str, list[dict]] = {}
         for item in history:
             if isinstance(item, RoutedInput):
                 for source in sources.intersection(item.scope.get("source_message_ids", ())):
-                    scoped[source] = [
-                        {"selected_excerpt": row["text"]}
-                        for row in item.scope.get("source_excerpts", ())
-                        if row["source_message_id"] == source
-                    ]
+                    excerpts = scoped.setdefault(source, {})
+                    for row in item.scope.get("source_excerpts", ()):
+                        if row["source_message_id"] == source:
+                            excerpts[row["text"]] = None
             elif not isinstance(item, WorkerData) and (source_id := item.get("id")) in sources:
                 contexts = {source_id: item.context} if isinstance(item, CallerDialogue) else {}
                 original[source_id] = [{"caller_words": row["text"]} for row in caller_lines((item,), contexts)]
-        return original | scoped
+        return original | {
+            source: [{"selected_excerpt": text} for text in excerpts] for source, excerpts in scoped.items()
+        }
 
     def _render_backend_state(
         self,
-        budget: int | None,
+        fits: Callable[[Sequence[dict]], bool],
         *,
         execution_fact_ids: set[str] | None = None,
         retired: Sequence[dict] = (),
@@ -434,10 +482,9 @@ class TaskConversation:
         include_assignment: bool = True,
         require_retired: bool = False,
         compact_outputs: Collection[str] = (),
+        task: TaskRun | None = None,
     ) -> tuple[dict, ...]:
-        if budget is not None and budget < 0:
-            raise ContextBudgetExceeded("Backend context budget exceeded")
-        task = self.task
+        task = self.task if task is None else task
         presentation = task.presentation
         questions = presentation.owned_questions()
         inputs = presentation.input_receipts.values()
@@ -486,10 +533,10 @@ class TaskConversation:
             )
         )
         if not (required or retired):
+            if not fits(()):
+                raise ContextBudgetExceeded("Backend context budget exceeded")
             return ()
         details = tuple(data for _, data in self._uncertain_inputs)
-        if budget is not None:
-            budget -= sum(map(item_size, details))
         sources = {source for newer in reply_sources.values() for source in newer}
         words = self._reply_evidence(history, sources) if sources else {}
         applied = []
@@ -517,25 +564,47 @@ class TaskConversation:
             "execution_facts": [*executions, *retired],
         }
         try:
-            item = self._fit_backend_state(state, budget, len(retired), compact_outputs=compact_outputs)
+            item = self._fit_backend_state(
+                task.task_id, state, lambda item: fits((item, *details)), len(retired), compact_outputs=compact_outputs
+            )
         except ContextBudgetExceeded:
-            if required:
+            if required or not fits(()):
                 raise
             return ()
         return (item, *details)
 
     @staticmethod
     def _fit_backend_state(
-        state: dict, budget: int | None, historical: int, *, compact_outputs: Collection[str]
+        task_id: str,
+        state: dict,
+        fits_item: Callable[[dict], bool],
+        historical: int,
+        *,
+        compact_outputs: Collection[str],
     ) -> dict:
         """Fit model-facing state while retaining open questions and the newest eligible input for each."""
         content = {"type": "input_text"}
-        item = WorkRecords(type="message", role="developer", content=[content])
+        item = WorkRecords(type="message", role="developer", content=[content], snapshot=(task_id, "questions"))
 
         def fits() -> bool:
             compact = {key: value for key, value in state.items() if value is not None and value != []}
+            if questions := state["questions"]:
+                input_order = [row["input_ref"] for row in state["applied_inputs"]]
+                projected = []
+                for question in questions:
+                    row = question.copy()
+                    refs = row.pop("reply_input_refs")
+                    # Share the ordered inputs when every entry from this reference is eligible.
+                    if refs and refs == input_order[-len(refs) :]:
+                        row["possible_answers_from"] = refs[0]
+                    else:
+                        row["possible_answer_refs"] = refs
+                    projected.append(row)
+                compact["questions"] = projected
+            if facts := state.get("execution_facts"):
+                compact["execution_facts"] = _share_execution_outputs(facts)
             content["text"] = json.dumps({"private_backend_state": compact}, ensure_ascii=False)
-            return budget is None or item_size(item) <= budget
+            return fits_item(item)
 
         if fits():
             return item

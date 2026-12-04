@@ -11,6 +11,7 @@ from itertools import product
 from types import SimpleNamespace
 
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import MemoryConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations import ReadyResult
@@ -38,7 +39,6 @@ def voice(*, known_origins=True):
         config=CONFIG,
         prompts=PROMPTS.cascade,
         lines=PROMPTS.lines,
-        json_rules="",
         empty_turn_note="",
         delegation=Port(),
         item_text=lambda item: "",
@@ -125,9 +125,7 @@ class BranchVoiceTests(unittest.TestCase):
                 for call, result in ((initial, first), (deferred, second)):
                     self.assertEqual([item.said for item in call.plan.batch], [result])
                     messages = call.request.messages(history)
-                    previous = f"assistant: {earlier_answer['content']}"
-                    includes_earlier = any(previous in message["content"] for message in messages)
-                    self.assertEqual(includes_earlier, result is not question)
+                    self.assertEqual(earlier_answer in messages, result is not question)
                     self.assertIn(result.speak, messages[-1]["content"])
                     if result is outcome:
                         self.assertIn(v.prompts.source_outcome.strip(), messages[0]["content"])
@@ -139,10 +137,9 @@ class BranchVoiceTests(unittest.TestCase):
                         self.assertTrue(call.plan.moved(v))
                         updated, retained = v._prepare_relay(call.plan.batch)
                         current = updated.request.messages(retained)
-                        self.assertIn(f"user: {original['content']}", current[1]["content"])
-                        self.assertEqual(current[2], later)
+                        self.assertEqual(current[1:4], [earlier_answer, original, later])
                         self.assertNotIn("Earlier booking confirmed.", json.dumps(current))
-                        expected = 'Caller request: "request A"\n' + json.dumps({"speech": result.speak})
+                        expected = f'Caller request: "request A"\n{result.speak}'
                         self.assertIn(expected, current[-1]["content"])
                         self.assertNotIn(later["content"], current[-1]["content"])
                         self.assertNotIn(ordinary.speak, current[-1]["content"])
@@ -167,8 +164,8 @@ class BranchVoiceTests(unittest.TestCase):
         v.worknote.answered("D3", attribution=attr, item_id="answer-A")
         v.ready(ReadyResult("D3", "answer-A", "A result", attribution=attr))
         batch = v._take()
-        content, _, note, _, _ = v._update(batch)
-        self.assertEqual(content, 'Caller request: "request A"\n{"speech": "A result"}')
+        content, _, note, _ = v._update(batch)
+        self.assertEqual(content, 'Caller request: "request A"\nA result')
         self.assertIn("fact A", note)
         self.assertNotIn("fact B", note)
         self.assertNotIn("request A and B together", note)
@@ -186,77 +183,60 @@ class BranchVoiceTests(unittest.TestCase):
         self.assertEqual((a.heard, b.heard), ("fact A", "fact B"))
         v._done(line.items)
         self.assertEqual(v.worknote.entries["D3"].ready, 0)
-        v.config = CONFIG.model_copy(update={"memory": MemoryConfig(context_tokens=2_000)})
-        overflow = {"role": "user", "content": "request A and B together " * 1_000}
+        protected = {"role": "user", "content": "Earlier delivery is uncertain."}
+        old = {"role": "user", "content": "old " * 1_450}
+        kept = {"role": "user", "content": "Keep any history that fits."}
         latest = {"role": "user", "content": "Skip the lookup."}
-        v.context.set_messages([overflow, latest])
-        v.decided[id(overflow)] = overflow
+        v.context.set_messages([protected, old, kept, latest])
+        v.decided.update((id(turn), turn) for turn in v.context.get_messages())
+        v.input_delivery[id(protected)] = {"state": "unknown"}
         v.talker = SimpleNamespace(response_format=None)
         v.spoken.handed(Line(LineKind.STATUS, "Unplayed wording", ("D3",), work_refs=frozenset(("A",))))
+        history = v._read(exclude=v._writer_exclusions(batch))
+        full = v._relay_call(batch, history).request.messages(history)
+        limit = sum(map(message_tokens, full)) - 1
+        v.config = CONFIG.model_copy(update={"memory": MemoryConfig(context_tokens=limit, compact_at=1.0)})
+        self.assertTrue(v.bound())
+        self.assertIn(old, v.context.get_messages())
         relay, history = v._prepare_relay(batch)
         wire = relay.request.messages(history)
-        self.assertEqual(v.context.get_messages(), [latest])
-        self.assertEqual([message["role"] for message in wire], ["system", "user", "user", "user"])
+        self.assertEqual(v.context.get_messages(), [protected, kept, latest])
+        self.assertEqual(wire[1:4], [protected, kept, latest])
         self.assertIn("A result", wire[-1]["content"])
         self.assertIn("An earlier update is queued.", wire[-2]["content"])
-        self.assertIn(latest["content"], wire[1]["content"])
-        self.assertNotIn("request A and B together", wire[1]["content"])
-        self.assertNotIn("Unplayed wording", wire[1]["content"])
         compact = v._relay_call(batch).request.messages(history)
         limit = sum(map(message_tokens, compact))
         v.config = CONFIG.model_copy(update={"memory": MemoryConfig(context_tokens=limit)})
         relay, history = v._prepare_relay(batch)
         self.assertEqual(relay.request.messages(history), compact)
 
-    def test_writer_keeps_each_result_bound_to_its_branch_in_a_shared_response(self):
+    def test_writer_keeps_played_words_and_recovers_a_blended_reply_as_one(self):
         v, _ = voice()
         v.ready(
             ReadyResult("D3", "result-A", "7 is available.\n\nShall I book it?", attribution=Attribution("A", "O3", 1))
         )
         v.ready(ReadyResult("D3", "result-B", "The movie was stopped.", attribution=Attribution("B", "O3", 1)))
         batch = v._take()
-        content, _, _, _, sections = v._update(batch)
+        content, _, _, _ = v._update(batch)
         self.assertEqual(
             content,
-            'update_1:\nCaller request: "request A"\n7 is available.\n\nShall I book it?\n\n'
-            'update_2:\nCaller request: "request B"\nThe movie was stopped.',
+            'Caller request: "request A"\n7 is available.\n\nShall I book it?\n\n'
+            'Caller request: "request B"\nThe movie was stopped.',
         )
-        v.config = CONFIG.model_copy(update={"memory": MemoryConfig(context_tokens=2_000)})
-        protected = {"role": "user", "content": "Earlier delivery is uncertain."}
-        old = {"role": "user", "content": "old " * 1_450}
-        kept = {"role": "user", "content": "Keep any history that fits."}
-        latest = {"role": "user", "content": "Look up the reservation."}
-        v.context.set_messages([protected, old, kept, latest])
-        v.decided.update((id(turn), turn) for turn in v.context.get_messages())
-        v.input_delivery[id(protected)] = {"state": "unknown"}
-        self.assertTrue(v.bound())
-        self.assertIn(old, v.context.get_messages())
-        v.talker = SimpleNamespace(response_format=None)
-        relay = v.relay(batch)
-        self.assertEqual(relay.plan.sections, sections)
-        self.assertEqual(relay.spec.sections, 2)
-        self.assertEqual(v.context.get_messages(), [protected, kept, latest])
-        v.talker = None
-
-        prefix = "Seven is available. Shall I book it?"
-        second_section = "The movie was stopped."
-        words = f"{prefix} {second_section}"
+        prefix = "Seven is available."
+        words = f"{prefix} Shall I book it?"
         for item in batch:
             v.worknote.answered("D3", attribution=item.said.attribution, item_id=item.said.item_id)
-        line = v.deliver_sections(batch, sections, (prefix, second_section))
+        line = v._relay_call(batch).plan.delivered(v, TalkerDecision("speak", words))
         self.assertEqual(v.hand(line), words)
         v.spoken.started(line.number)
         v.spoken.played(v.spoken.cut(line.number), prefix)
-        self.assertEqual(v.worknote.entries["D3"].ready, 1)
-        self.assertEqual(v._take(), [batch[1]])
-
-        result_sources = [
-            {"item_id": "result-A", "delegation_id": "D3", "branch_ref": "A"},
-            {"item_id": "result-B", "delegation_id": "D3", "branch_ref": "B"},
-        ]
+        self.assertEqual(v.worknote.entries["D3"].ready, 2)
+        pending = v._take()
+        self.assertEqual(pending, batch)
         [presented] = v.spoken.context_lines((), ("A", "B"))
         presentation = v.spoken.presentation(presented)
-        self.assertEqual(presentation["results"], result_sources)
+        self.assertEqual(presentation["results"], [])
         self.assertEqual(presentation["recorded_sentence_prefix"], prefix)
         self.assertFalse(presentation["complete_conveyance"])
         transcript, _ = v.heard_log.delegation_input()
@@ -265,9 +245,45 @@ class BranchVoiceTests(unittest.TestCase):
         for field in ("results", "recorded_sentence_prefix", "complete_conveyance"):
             self.assertEqual(receipt[field], presentation[field], field)
 
-        suppressed = v.deliver_sections(batch[1:], sections[1:], ("",))
-        self.assertIsNone(suppressed)
+        first_request = {"role": "user", "content": "request A"}
+        second_request = {"role": "user", "content": "request B"}
+        v._register(first_request, CALLER)
+        v._register(second_request, CALLER)
+        history = [first_request, second_request]
+        retry = v._relay_call(pending, history)
+        unfinished = retry.request.messages(history)[-1]["content"]
+        self.assertIn("Shall I book it?", unfinished)
+        self.assertNotIn("The movie was stopped.", unfinished)
+        self.assertNotIn("Earlier caller request", unfinished)
+        resumed = "Shall I book the seven o'clock slot?"
+        new = retry.plan.delivered(v, TalkerDecision("speak", resumed))
+        self.assertEqual(v.hand(new), resumed)
+        v.spoken.started(new.number)
+        v.spoken.played(v.spoken.ended(new.number), resumed)
+        self.assertEqual(v.spoken.presentation(new)["results"], [])
         self.assertEqual(v.worknote.entries["D3"].ready, 0)
+
+    def test_recovers_the_latest_unplayed_blend_instead_of_an_older_partial_draft(self):
+        v, _ = voice()
+        original = "The train leaves at nine."
+        v.ready(ReadyResult("D3", "train", original, attribution=Attribution("A", "O3", 1)))
+        first = v.delivered(v._take(), f"{original} The observation car is open.")
+        v.hand(first)
+        v.spoken.started(first.number)
+        v.spoken.played(v.spoken.cut(first.number), original)
+
+        v.ready(ReadyResult("D3", "hotel", "The hotel opens at three.", attribution=Attribution("B", "O3", 1)))
+        wording = "The observation car is open, and the hotel starts taking arrivals at three."
+        v.responses += 1
+        blended = v.delivered(v._take(), wording)
+        v.hand(blended)
+        v.spoken.started(blended.number)
+        v.spoken.played(v.spoken.cut(blended.number), "")
+
+        ready, unfinished, _, _ = v._update(v._take())
+        self.assertEqual(ready, "")
+        self.assertTrue(unfinished.endswith(wording))
+        self.assertNotIn(original, unfinished)
 
     def test_cut_replay_is_separate_from_an_unplayed_sibling(self):
         v, _ = voice()
@@ -276,47 +292,80 @@ class BranchVoiceTests(unittest.TestCase):
             v.worknote.answered("D3", attribution=attr, item_id=task)
             v.ready(ReadyResult("D3", task, text, attribution=attr))
         batch = v._take()
-        sections = tuple((item,) for item in batch)
-        line = v.deliver_sections(batch, sections, ("I checked the train. It leaves at nine.", batch[1].said.speak))
+        line = v.delivered(batch[:1], "The train leaves at nine. Tickets go on sale at eight.")
         v.hand(line)
         v.spoken.started(line.number)
-        v.spoken.played(v.spoken.cut(line.number), "")
+        prefix = "The train leaves at nine."
+        v.spoken.played(v.spoken.cut(line.number), prefix)
+        v.owe_again(batch[1:])
 
-        v.talker = SimpleNamespace(response_format=None)
         retry = v._relay_call(v._take())
-        self.assertEqual(retry.plan.sections, sections[::-1])
-        wire = retry.request.messages(())[-1]["content"]
+        unfinished, ready = [message["content"] for message in retry.request.messages(())[-2:]]
         self.assertIn(
-            v.prompts.writer_notes.unfinished.format(
-                text='update_2:\nEarlier caller request: "request A"\nThe train leaves at nine.'
-            ),
-            wire,
+            v.prompts.writer_notes.unfinished.format(text="Tickets go on sale at eight."),
+            unfinished,
         )
-        self.assertIn(
-            v.prompts.update_label + 'update_1:\nCaller request: "request B"\nThe hotel opens at three.', wire
-        )
-        self.assertLess(wire.index("</current_update>"), wire.index("<interrupted_answer>"))
-        self.assertNotIn("I checked the train.", wire)
-        v.talker = None
+        self.assertIn('Request for this update: "request A"', retry.request.background)
+        self.assertNotIn("request A", unfinished)
+        self.assertIn("The hotel opens at three.", ready)
+        self.assertNotIn(prefix, unfinished)
+        self.assertNotIn("The hotel opens at three.", unfinished)
+        self.assertNotIn("Tickets go on sale at eight.", ready)
         combined = retry.plan.delivered(
-            v, TalkerDecision("speak", sections=(batch[1].said.speak, "It leaves at nine."))
+            v, TalkerDecision("speak", "Tickets go on sale at eight, and the hotel opens at three.")
         )
-        self.assertEqual(combined.text, "The hotel opens at three. It leaves at nine.")
-        self.assertEqual(tuple(items for _, items in combined.item_ends), sections[::-1])
-        self.assertEqual(
-            v.hand(retry.plan.delivered(v, TalkerDecision("speak", sections=(batch[1].said.speak, "")))),
-            "The hotel opens at three.",
-        )
+        self.assertEqual(v.hand(combined), "Tickets go on sale at eight, and the hotel opens at three.")
 
-    def test_incomplete_writer_playback_records_only_the_missing_result(self):
+    def test_writer_restores_only_missing_turns_of_the_same_accepted_request(self):
+        v, ownership = voice()
+        caller = [
+            {"role": "user", "content": "I am in France."},
+            {"role": "user", "content": "Yes."},
+            {"role": "user", "content": "Yes."},
+        ]
+        for message in caller:
+            v._register(message, CALLER)
+            sequence = v.heard_log.caller(message["content"])
+            v.noted[id(message)] = (message, sequence)
+            v.input_delivery[id(message)] = {"state": "accepted", "delegation_id": "D1"}
+        v.worknote.confirm(v.worknote.reserve(" ".join(message["content"] for message in caller)), "D1")
+        v.worknote.remember_request_turns(
+            "D1", tuple((v.noted[id(message)][1], message["content"]) for message in caller)
+        )
+        v.worknote.confirm(v.worknote.reserve("An older unrelated request."), "D0")
+        v.worknote.ended("D0")
+        ownership.request_sources["A"] = frozenset(("D1",))
+        v.worknote.sync_ownership(ownership)
+        attribution = Attribution("A", "O3", 1)
+        v.worknote.answered("D3", attribution=attribution, item_id="roaming")
+        v.ready(ReadyResult("D3", "roaming", "Check your roaming settings.", attribution=attribution))
+        batch = v._take()
+
+        for history in (caller, caller[2:]):
+            with self.subTest(remaining=len(history)):
+                v.context.set_messages(history)
+                call = v._relay_call(batch, history)
+                messages = call.request.messages(history)
+                self.assertEqual(messages[1 : len(history) + 1], history)
+                text = "\n".join(message["content"] for message in messages[1:])
+                self.assertEqual(text.count("I am in France."), 1)
+                self.assertEqual(text.count("Yes."), 2)
+                self.assertNotIn("An older unrelated request.", text)
+                self.assertIn("Check your roaming settings.", text)
+
+    def test_incomplete_raw_fallback_records_only_the_missing_result(self):
         v, _ = voice()
+        request = {"role": "user", "content": "Check the train and the hotel."}
+        v.context.set_messages([request])
+        v._register(request, CALLER)
+        v.input_delivery[id(request)] = {"delegation_id": "D3", "instruction_revision": 0}
         for branch, words in (("A", "The train leaves at nine."), ("B", "The hotel opens at three.")):
             attribution = Attribution(branch, "O3", 1)
             v.worknote.answered("D3", attribution=attribution, item_id=branch)
             v.ready(ReadyResult("D3", branch, words, attribution=attribution))
         batch = v._take()
         words = tuple(item.said.speak for item in batch)
-        line = v.deliver_sections(batch, tuple((item,) for item in batch), words)
+        line = v.relay_fallback(batch)
         v.hand(line)
         v.spoken.started(line.number)
         playback = v.spoken.ended(line.number, outcome=Outcome.SYNTHESIS_FAILED)
@@ -329,19 +378,74 @@ class BranchVoiceTests(unittest.TestCase):
         self.assertEqual(unspoken.presentation, "not_conveyed")
         self.assertEqual([item["item_id"] for item in unspoken.results], ["A"])
 
+    def test_fallback_preserves_each_result_boundary_after_an_interruption(self):
+        for inside_second_result in (False, True):
+            with self.subTest(inside_second_result=inside_second_result):
+                v, ownership = voice()
+                request = {"role": "user", "content": "Check the train and the hotel."}
+                v.context.set_messages([request])
+                v._register(request, CALLER)
+                v.input_delivery[id(request)] = {"delegation_id": "D3", "instruction_revision": 0}
+                train_sentences = ("The train leaves at nine.", "Tickets go on sale at eight.")
+                train = " ".join(train_sentences)
+                hotel_first = "The hotel opens at three."
+                hotel_end = "The restaurant closes at ten."
+                hotel = f"{hotel_first} {hotel_end}" if inside_second_result else hotel_first
+                table = "The table is available at seven."
+                results = (("A", train), ("B", hotel), ("C", table))
+                ownership.bindings["C"] = Binding("C", "O3", 1)
+                ownership.owners["O3"] = OwnerView(1, OwnerState(("A", "B", "C"), pending=True))
+                v.worknote.sync_ownership(ownership)
+                for branch, words in results:
+                    attribution = Attribution(branch, "O3", 1)
+                    v.worknote.answered("D3", attribution=attribution, item_id=branch)
+                    v.ready(ReadyResult("D3", branch, words, attribution=attribution))
+                batch = v._take()
+                line = v.relay_fallback(batch)
+                self.assertEqual(v.hand(line), f"{train}\n{hotel}\n{table}")
+                v.spoken.started(line.number)
+                playback = v.spoken.cut(line.number)
+                sentences = (*train_sentences, "\n" + hotel_first)
+                heard = concatenate_aggregated_text([TextPartForConcatenation(text, False) for text in sentences])
+                self.assertFalse(line.text.startswith(heard))
+                v.spoken.played(replace(playback, sentences=tuple((text, True) for text in sentences)), heard)
+
+                remaining = v._take()
+                if inside_second_result:
+                    self.assertEqual(remaining, batch[1:])
+                    for heard in ("", hotel_end):
+                        v.responses += 1
+                        resumed = v.relay_fallback(remaining)
+                        self.assertEqual(v.hand(resumed), f"{hotel_end}\n{table}")
+                        v.spoken.started(resumed.number)
+                        v.spoken.played(v.spoken.cut(resumed.number), heard)
+                        remaining = v._take()
+                self.assertEqual(v.worknote.pending_publications(), {("D3", "C")})
+                self.assertEqual(remaining, [batch[2]])
+
     def test_interrupted_answer_waits_for_a_newer_delegated_result(self):
-        for focused in (False, True):
-            with self.subTest(focused=focused):
+        for focused, individual_playback, mixed, identical in (
+            (False, False, False, False),
+            (True, False, False, False),
+            (False, True, False, False),
+            (False, True, True, False),
+            (False, True, False, True),
+        ):
+            with self.subTest(focused=focused, individual=individual_playback, mixed=mixed, identical=identical):
                 v, ownership = voice()
                 v.reader.ownership = ownership
                 original = Attribution("A", "O3", 1)
                 v.worknote.answered("D3", attribution=original, item_id="original")
                 v.ready(ReadyResult("D3", "original", "The train leaves at nine.", attribution=original))
-                earlier = v._take()[0]
-                line = v.deliver_sections([earlier], ((earlier,),), (earlier.said.speak,))
+                if mixed:
+                    sibling = Attribution("B", "O3", 1)
+                    v.ready(ReadyResult("D3", "other", "Museum admission is free.", attribution=sibling))
+                original_batch = v._take()
+                earlier = original_batch[0]
+                line = v.delivered(original_batch, " ".join(item.said.speak for item in original_batch))
                 v.hand(line)
                 v.spoken.started(line.number)
-                v.spoken.played(v.spoken.cut(line.number), "")
+                v.spoken.played(v.spoken.cut(line.number), earlier.said.speak if mixed else "")
 
                 question = (
                     "When does the hotel open? Also find dinner prices." if focused else "When does the hotel open?"
@@ -353,10 +457,14 @@ class BranchVoiceTests(unittest.TestCase):
                 v.input_delivery[id(caller)] = {"state": "accepted", "delegation_id": "D4"}
                 v.worknote.confirm(v.worknote.reserve(question), "D4")
                 attribution = None
-                if focused:
-                    attribution = Attribution("C", "O4", 1, focused=True, task_ref="hotel")
+                if focused or individual_playback:
+                    attribution = Attribution(
+                        "C", "O4", 1, focused=focused, task_ref="hotel", individual_playback=individual_playback
+                    )
                     ownership.transports["O4"] = "D4"
                     ownership.bindings.update({ref: Binding(ref, "O4", 1) for ref in ("C", "D")})
+                    if individual_playback:
+                        ownership.bindings["C"] = replace(ownership.bindings["C"], predecessors=("A",))
                     ownership.request_sources.update({ref: frozenset(("D4",)) for ref in ("C", "D")})
                     ownership.owners["O4"] = OwnerView(
                         1,
@@ -368,22 +476,364 @@ class BranchVoiceTests(unittest.TestCase):
                         task_bindings=frozenset((("C", 1), ("D", 1))),
                     )
                     v.worknote.sync_ownership(ownership)
+                    if individual_playback:
+                        v.work_binding("C", "D4", predecessors=("A",))
                 self.assertFalse(v._due())
                 self.assertEqual(v._take(), [])
 
+                fresh = earlier.said.speak if identical else "The hotel opens at three."
                 v.worknote.answered("D4", attribution=attribution, item_id="new")
-                v.ready(ReadyResult("D4", "new", "The hotel opens at three.", attribution=attribution))
-                if focused:
+                v.ready(ReadyResult("D4", "new", fresh, attribution=attribution))
+                if individual_playback:
+                    sibling = Attribution("D", "O4", 1)
+                    v.ready(ReadyResult("D4", "dinner", "Dinner is $35.", attribution=sibling))
+                    v.ready(ReadyResult("D4", "dessert", "Dessert is included.", attribution=sibling))
+                if individual_playback or focused:
                     self.assertTrue(v._due())
-                    self.assertEqual([item.said.item_id for item in v._take()], ["new"])
+                    batch = v._take()
+                    self.assertEqual([item.said.item_id for item in batch], ["new"])
                     self.assertIn(earlier, v.owed)
+                    if individual_playback:
+                        v.talker = SimpleNamespace(response_format=None)
+                        reply = v._relay_call(batch, [caller])
+                        unfinished, ready = [message["content"] for message in reply.request.messages([caller])[-2:]]
+                        if mixed:
+                            self.assertIn("Museum admission is free.", unfinished)
+                            self.assertNotIn("The train leaves at nine.", unfinished)
+                        else:
+                            self.assertIn("The train leaves at nine.", unfinished)
+                        self.assertIn(fresh, ready)
+                        self.assertFalse(reply.plan.moved(v))
+                        spoken = reply.plan.delivered(v, TalkerDecision("speak", fresh))
+                        self.assertEqual([row["item_id"] for row in v.spoken.presentation(spoken)["results"]], ["new"])
+                        v.talker = None
+                        view = ownership.owners["O4"]
+                        ownership.owners["O4"] = replace(
+                            view,
+                            revision=2,
+                            state=replace(view.state, settled=("C",)),
+                        )
+                        v.responses += 1
+                        v.hand(spoken)
+                        v.spoken.started(spoken.number)
+                        v.spoken.played(v.spoken.ended(spoken.number), spoken.text)
+                        self.assertIn(earlier, v.owed)
+                        ready_items = [item.said.item_id for item in v._ready_batch()]
+                        self.assertEqual(
+                            ready_items,
+                            ["original", "other", "dinner", "dessert"]
+                            if mixed
+                            else [
+                                "dinner",
+                                "dessert",
+                            ],
+                        )
                 else:
                     v.talker = SimpleNamespace(response_format=None)
                     retry = v._relay_call(v._take(), [caller])
-                    new, old = retry.plan.sections
-                    self.assertEqual((new[0].said.item_id, old[0].said.item_id), ("new", "original"))
-                    wire = retry.request.messages([caller])[-1]["content"]
-                    self.assertLess(wire.index("The hotel opens at three."), wire.index("The train leaves at nine."))
+                    unfinished, ready = [message["content"] for message in retry.request.messages([caller])[-2:]]
+                    self.assertIn("The train leaves at nine.", unfinished)
+                    self.assertIn("The hotel opens at three.", ready)
+
+    def test_accepted_continuation_holds_its_earlier_unplayed_section(self):
+        for link, mixed in (
+            ({"predecessors": ("A",)}, False),
+            ({"predecessor_items": ("departure",)}, False),
+            ({}, False),
+            ({"predecessors": ("A",)}, True),
+        ):
+            with self.subTest(link=link, mixed=mixed):
+                v, ownership = voice()
+                v.reader.ownership = ownership
+                departure = ReadyResult(
+                    "D3", "departure", "The train leaves at nine.", attribution=Attribution("A", "O3", 1)
+                )
+                hotel_branch = "A" if "predecessor_items" in link else "B"
+                hotel = ReadyResult(
+                    "D3", "hotel", "The hotel opens at three.", attribution=Attribution(hotel_branch, "O3", 1)
+                )
+                for result in (departure, hotel):
+                    v.worknote.answered("D3", attribution=result.attribution, item_id=result.item_id)
+                v.ready(departure)
+                prefix = "There is one departure."
+                suffix = "It leaves at nine, local time."
+                if mixed:
+                    v.commentary("All times are local.", "D3")
+                else:
+                    v.ready(hotel)
+                batch = v._take()
+                draft = v._relay_call(batch).plan
+                words = f"{prefix} {suffix}" if mixed else "Train and hotel information."
+                line = draft.delivered(v, TalkerDecision("speak", words))
+                if mixed:
+                    self.assertEqual(v.hand(line), words)
+                    v.spoken.started(line.number)
+                    v.spoken.played(v.spoken.cut(line.number), prefix)
+                    v.ready(hotel)
+
+                caller = {"role": "user", "content": "Actually, check the later train."}
+                v._register(caller, CALLER)
+                v.context.add_message(caller)
+                v.decided[id(caller)] = caller
+                v.input_delivery[id(caller)] = {"state": "accepted", "delegation_id": "D4"}
+                v.worknote.confirm(v.worknote.reserve(caller["content"]), "D4")
+                ownership.transports["O4"] = "D4"
+                branch, revision = ("C", 0) if link else ("A", 2)
+                ownership.bindings[branch] = Binding(branch, "O4", revision, **link)
+                ownership.owners["O4"] = OwnerView(0, OwnerState((branch,), pending=True))
+                self.assertFalse(v._held_for_updates(batch))
+                ownership.request_sources[branch] = frozenset(("D4",))
+                v.worknote.sync_ownership(ownership)
+
+                later = {"role": "user", "content": "Thanks."}
+                v._register(later, CALLER)
+                v.context.add_message(later)
+                original_config = v.config
+                v.config = original_config.model_copy(update={"memory": MemoryConfig(context_tokens=20)})
+                v.bound()
+                v.config = original_config
+                self.assertEqual(v.context.get_messages(), [later])
+                self.assertNotIn(id(caller), v.input_delivery)
+
+                self.assertTrue(draft.moved(v))
+                if not mixed:
+                    self.assertEqual(v.hand(line), "")
+                self.assertEqual([item.said.item_id for item in v._take()], ["hotel"])
+                self.assertEqual(v._take(), [])
+                waiting = list(v.owed)
+                self.assertEqual(waiting, batch if mixed else batch[:1])
+                v.owed.clear()
+                self.assertIsNone(v.relay_fallback(waiting))
+                self.assertEqual(list(v.owed), waiting)
+                self.assertIn(("D3", "departure"), v.worknote.pending_publications())
+                ownership.owners["O4"] = OwnerView(1, OwnerState((branch,), settled=(branch,), failed=(branch,)))
+                released = v._take()
+                self.assertEqual(released, waiting)
+                if mixed:
+                    self.assertEqual(
+                        v._relay_call(released).request.unfinished,
+                        v.prompts.writer_notes.unfinished.format(text=suffix),
+                    )
+
+    def test_writer_takes_only_the_results_that_fit(self):
+        v, _ = voice()
+        caller = {"role": "user", "content": "Check the train and hotel."}
+        v._register(caller, CALLER)
+        v.context.set_messages([caller])
+        for item in ("train", "hotel"):
+            v.ready(ReadyResult("D3", item, "The route details and available times. " * 25))
+        batch = v._ready_batch()
+        relay = v._relay_call(batch[:1], [caller])
+        limit = sum(map(message_tokens, relay.request.messages([caller])))
+        v.config = CONFIG.model_copy(update={"memory": MemoryConfig(context_tokens=limit)})
+        self.assertEqual(v._take(), list(batch[:1]))
+        self.assertEqual(list(v.owed), list(batch[1:]))
+        self.assertEqual(v.context.get_messages(), [caller])
+
+    def test_shorter_recovery_does_not_free_room_for_more_owed_results(self):
+        v, _ = voice()
+        for item in ("train", "hotel"):
+            v.ready(ReadyResult("D3", item, "The route details and available times. " * 50))
+        original = v._take()
+        original_tokens = sum(map(message_tokens, v._relay_call(original).request.messages(())))
+        prefix = "The train leaves at nine."
+        line = v.delivered(original, f"{prefix} The hotel opens at three.")
+        v.hand(line)
+        v.spoken.started(line.number)
+        v.spoken.played(v.spoken.cut(line.number), prefix)
+
+        v.ready(ReadyResult("D3", "dinner", "The menu and the table availability. " * 50))
+        batch = v._ready_batch()
+        self.assertEqual(len(batch), 3)
+        self.assertEqual(v._fit_batch(batch), batch)
+        history = v._read(exclude=v._writer_exclusions(batch))
+        self.assertLess(
+            sum(map(message_tokens, v._relay_call(batch, history).request.messages(history))), original_tokens
+        )
+        v.config = CONFIG.model_copy(update={"memory": MemoryConfig(context_tokens=original_tokens + 100)})
+        self.assertEqual(v._take(), original)
+        self.assertEqual([item.said.item_id for item in v._take()], ["dinner"])
+
+    def test_writer_presents_continuation_results_without_losing_their_publication_ids(self):
+        older = "Your appointment starts at nine. Bring your ID."
+        for link, accepted, repeated in (
+            ({"predecessors": ("A",)}, True, False),
+            ({"predecessor_items": ("appointment",)}, True, False),
+            ({"predecessors": ("A",)}, False, False),
+            ({}, True, False),
+            ({"predecessors": ("A",)}, True, True),
+        ):
+            with self.subTest(link=link, accepted=accepted, repeated=repeated):
+                current = older if repeated else "Your appointment now starts at noon."
+                independent = older if repeated else "The hotel opens at three."
+                v, ownership = voice()
+                v.reader.ownership = ownership
+                caller = {"role": "user", "content": "Actually, check the later appointment."}
+                v._register(caller, CALLER)
+                v.context.add_message(caller)
+                if accepted:
+                    v.worknote.confirm(v.worknote.reserve(caller["content"]), "D4")
+                v.input_delivery[id(caller)] = {"state": "accepted" if accepted else "attempted", "delegation_id": "D4"}
+                ownership.transports["O4"] = "D4"
+                ownership.bindings["C"] = Binding("C", "O4", 0, **link)
+                ownership.owners["O4"] = OwnerView(0, OwnerState(("C",), settled=("C",)))
+                ownership.request_sources["C"] = frozenset(("D4",))
+                v.worknote.sync_ownership(ownership)
+                for result in (
+                    ReadyResult("D3", "appointment", older, attribution=Attribution("A", "O3", 1)),
+                    ReadyResult("D3", "hotel", independent, attribution=Attribution("B", "O3", 1)),
+                    ReadyResult("D4", "updated", current, attribution=Attribution("C", "O4", 0)),
+                ):
+                    v.worknote.answered(result.delegation_id, attribution=result.attribution, item_id=result.item_id)
+                    v.ready(result)
+
+                call = v._relay_call(v._take(), [caller])
+                self.assertIn(current, call.request.tail)
+                self.assertIn(independent, call.request.tail)
+                earlier = bool(link) and accepted and not repeated
+                self.assertEqual(older in call.request.background, earlier)
+                self.assertEqual(older in call.request.tail, not earlier)
+                if repeated:
+                    self.assertEqual(call.request.tail.count(older), 2)
+                self.assertFalse(call.request.unfinished)
+                spoken = current if repeated else f"{current} Bring your ID. {independent}"
+                line = call.plan.delivered(v, TalkerDecision("speak", spoken))
+                self.assertEqual([item.said.item_id for item in line.items], ["appointment", "hotel", "updated"])
+
+    def test_writer_shows_identical_linked_ready_and_unfinished_wording_once(self):
+        words = "The appointment is confirmed."
+        prefix = "I found the booking."
+        for links, previous_branches, fresh, merged in (
+            ({"predecessors": ("A",)}, ("A",), words, True),
+            ({"predecessor_items": ("A",)}, ("A",), words, True),
+            ({"predecessors": ("B",)}, ("A",), words, False),
+            ({"predecessors": ("A",)}, ("A",), "The appointment now starts at noon.", False),
+            ({"predecessors": ("A",)}, ("A", "B"), words, False),
+        ):
+            with self.subTest(links=links, previous_branches=previous_branches, fresh=fresh):
+                v, ownership = voice()
+                v.reader.ownership = ownership
+                ownership.bindings["C"] = Binding("C", "O3", 1, **links)
+                ownership.owners["O3"] = OwnerView(1, OwnerState(("A", "B", "C"), pending=True))
+                v.worknote.sync_ownership(ownership)
+                for branch in previous_branches:
+                    attribution = Attribution(branch, "O3", 1)
+                    v.worknote.answered("D3", attribution=attribution, item_id=branch)
+                    v.ready(ReadyResult("D3", branch, words, attribution=attribution))
+                original = v.delivered(v._take(), f"{prefix} {words}")
+                v.hand(original)
+                v.spoken.started(original.number)
+                v.spoken.played(v.spoken.cut(original.number), prefix)
+                self.assertEqual(original.heard, prefix)
+                attribution = Attribution("C", "O3", 1)
+                v.worknote.answered("D3", attribution=attribution, item_id="C")
+                v.ready(ReadyResult("D3", "C", fresh, attribution=attribution))
+
+                retry = v._relay_call(v._take())
+                self.assertIn(fresh, retry.request.tail)
+                self.assertEqual(bool(retry.request.unfinished), not merged)
+                self.assertNotIn(prefix, retry.request.unfinished)
+                if not merged:
+                    self.assertIn(words, retry.request.unfinished)
+                    continue
+
+                ending = "I can send you the booking details."
+                delivered = retry.plan.delivered(v, TalkerDecision("speak", f"{words} {ending}"))
+                self.assertEqual([item.said.item_id for item in delivered.items], ["A", "C"])
+                v.hand(delivered)
+                v.spoken.started(delivered.number)
+                v.spoken.played(v.spoken.cut(delivered.number), words)
+                self.assertEqual(delivered.heard, words)
+                self.assertEqual(v.worknote.pending_publications(), {("D3", "A"), ("D3", "C")})
+                resumed = v._relay_call(v._take())
+                self.assertIn(ending, resumed.request.unfinished)
+                self.assertNotIn(words, resumed.request.unfinished)
+                completed = resumed.plan.delivered(v, TalkerDecision("speak", ending))
+                v.hand(completed)
+                v.spoken.started(completed.number)
+                v.spoken.played(v.spoken.ended(completed.number), ending)
+                self.assertFalse(v.worknote.pending_publications())
+
+    def test_writer_resumes_an_exact_linked_draft_at_its_recorded_cut(self):
+        prefix = "I found the booking."
+        remaining = "The appointment is confirmed."
+        original_words = f"{prefix} {remaining}"
+        for predecessor, fresh, evidence, merged in (
+            ("A", original_words, "history", True),
+            ("A", original_words, "playback note", True),
+            ("A", original_words, "unavailable", False),
+            ("B", original_words, "playback note", False),
+            ("A", f"I found only one booking. {remaining}", "playback note", False),
+        ):
+            with self.subTest(predecessor=predecessor, fresh=fresh, evidence=evidence):
+                v, ownership = voice()
+                v.reader.ownership = ownership
+                ownership.bindings["C"] = Binding("C", "O3", 1, predecessors=(predecessor,))
+                ownership.owners["O3"] = OwnerView(1, OwnerState(("A", "B", "C"), pending=True))
+                v.worknote.sync_ownership(ownership)
+                attribution = Attribution("A", "O3", 1)
+                v.worknote.answered("D3", attribution=attribution, item_id="A")
+                v.ready(ReadyResult("D3", "A", original_words, attribution=attribution))
+                original = v.delivered(v._take(), original_words)
+                v.hand(original)
+                v.spoken.started(original.number)
+                cut = replace(v.spoken.cut(original.number), sentences=((prefix, True), (remaining, False)))
+                v.spoken.played(cut, prefix)
+                if evidence == "unavailable":
+                    v.spoken.forget_work("A")
+                elif evidence == "history":
+                    v.context.add_message({"role": "assistant", "content": prefix + v.prompts.cut_mark})
+                recap = "Could you repeat the entire update from the start?"
+                v.context.add_message({"role": "user", "content": recap})
+                attribution = Attribution("C", "O3", 1)
+                v.worknote.answered("D3", attribution=attribution, item_id="C")
+                v.ready(ReadyResult("D3", "C", fresh, attribution=attribution))
+
+                retry = v._relay_call(v._take(), v._read())
+                messages = retry.request.messages(v._read())
+                self.assertEqual(bool(retry.request.unfinished), not merged)
+                if not merged:
+                    self.assertIn(fresh, retry.request.tail)
+                    self.assertIn(remaining, retry.request.unfinished)
+                    continue
+                self.assertIn(remaining, retry.request.tail)
+                self.assertNotIn(prefix, retry.request.tail)
+                self.assertTrue(any(prefix in row["content"] for row in messages))
+                self.assertTrue(any(row["content"] == recap for row in messages))
+                self.assertEqual(sum(row["content"].count(remaining) for row in messages), 1)
+
+                repeated = retry.plan.delivered(v, TalkerDecision("speak", original_words))
+                self.assertEqual(repeated.text, original_words)
+                self.assertEqual([item.said.item_id for item in repeated.items], ["A", "C"])
+                v.hand(repeated)
+                v.spoken.started(repeated.number)
+                v.spoken.played(v.spoken.cut(repeated.number), prefix)
+                self.assertEqual(v.worknote.pending_publications(), {("D3", "A"), ("D3", "C")})
+                resumed = v._relay_call(v._take(), v._read())
+                self.assertIn(remaining, resumed.request.unfinished)
+                self.assertNotIn(prefix, resumed.request.unfinished)
+                completed = resumed.plan.delivered(v, TalkerDecision("speak", remaining))
+                v.hand(completed)
+                v.spoken.started(completed.number)
+                v.spoken.played(v.spoken.ended(completed.number), remaining)
+                self.assertFalse(v.worknote.pending_publications())
+
+    def test_legacy_handover_holds_the_earlier_answer_while_work_is_running(self):
+        v, _ = voice()
+        for source in ("old", "independent", "updated"):
+            v.worknote.confirm(v.worknote.reserve(source), source)
+            v.worknote.running(source)
+        for source in ("old", "independent"):
+            v.ready(ReadyResult(source, source, f"Answer for {source}."))
+        caller = {"role": "user", "content": "Check the updated time."}
+        v._register(caller, CALLER)
+        v.context.set_messages([caller])
+        v.input_delivery[id(caller)] = {"state": "accepted", "delegation_id": "updated"}
+        self.assertEqual(v.worknote.hand_over("old", "updated"), "updated")
+        self.assertEqual([item.said.item_id for item in v._take()], ["independent"])
+        self.assertEqual(v._take(), [])
+        v.worknote.ended("updated")
+        self.assertEqual([item.said.item_id for item in v._take()], ["old"])
 
     def test_writer_uses_played_history_without_past_raw_results(self):
         v, ownership = voice()
@@ -424,18 +874,13 @@ class BranchVoiceTests(unittest.TestCase):
                 self.assertNotIn("First backend result.", wire)
                 self.assertEqual(wire.count("First spoken result."), int(played))
                 if played:
+                    self.assertIn(recorded, rendered)
                     self.assertIn(
-                        {
-                            "role": "assistant",
-                            "content": v.prompts.writer_notes.heard_task_label.format(task="Check the room")
-                            + recorded["content"],
-                        },
-                        rendered,
+                        v.prompts.writer_notes.heard_task_label.format(task="Check the room"),
+                        relay.request.background,
                     )
                     self.assertEqual(recorded["content"], "First spoken result.")
-                self.assertIn(
-                    'Result for task: Check the price\n{"speech": "Second backend result."}', rendered[-1]["content"]
-                )
+                self.assertIn("Result for task: Check the price\nSecond backend result.", rendered[-1]["content"])
                 self.assertIn(v.prompts.writer_notes.task_cue, rendered[0]["content"])
 
     def test_writer_projects_shared_input_when_a_sibling_is_outside_the_reply(self):
@@ -471,7 +916,7 @@ class BranchVoiceTests(unittest.TestCase):
         self.assertTrue(any("Move the reservation — running" in message["content"] for message in rendered))
         update = rendered[-1]["content"]
         self.assertTrue(update.startswith("<current_update>"))
-        self.assertIn('Result for task: Check opening hours\n{"speech": "On Sunday we open at ten."}', update)
+        self.assertIn("Result for task: Check opening hours\nOn Sunday we open at ten.", update)
 
         reservation = Attribution("A", "O3", 1, focused=True, task_ref="reservation")
         owner = ownership.owners["O3"]
@@ -493,11 +938,12 @@ class BranchVoiceTests(unittest.TestCase):
         relay, history = v._prepare_relay((*batch, *v._take()))
         self.assertIn(mixed, history)
         self.assertIn(correction, history)
-        update = relay.request.messages(history)[-1]["content"]
+        messages = relay.request.messages(history)
+        update = messages[-1]["content"]
         ready = update.split("<current_update>\n", 1)[1].split("\n</current_update>", 1)[0]
-        self.assertEqual(ready.count(f"Caller request: {json.dumps(mixed['content'])}"), 1)
-        self.assertIn("update_1:\nResult for task: Check opening hours\nOn Sunday we open at ten.", ready)
-        self.assertIn("update_2:\nResult for task: Move the reservation\nThe reservation was moved.", ready)
+        self.assertEqual(sum(message["content"].count(mixed["content"]) for message in messages), 1)
+        self.assertIn("Result for task: Check opening hours\nOn Sunday we open at ten.", ready)
+        self.assertIn("Result for task: Move the reservation\nThe reservation was moved.", ready)
 
     def test_branch_turnover_does_not_wait_for_or_consume_sibling_result(self):
         v, _ = voice()

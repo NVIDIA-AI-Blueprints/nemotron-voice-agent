@@ -13,11 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from pipecat.frames.frames import (
+    InterimTranscriptionFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     TextType,
+    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -115,6 +117,18 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             ({"asr_automatic_punctuation": "False"}, NEMOTRON_ASR, False),
         ):
             self.assertEqual(built(body, entry)["settings"].automatic_punctuation, punctuates, (body, entry))
+
+    async def test_speech_to_text_preserves_recognized_segments_through_interruptions(self):
+        with patch(f"{SERVICES}.NvidiaSTTService"):
+            stt = build_stt({}, NEMOTRON_ASR)
+        stt.event_handler.assert_called_once_with("on_before_push_frame")
+        (before_push,) = stt.event_handler.return_value.call_args.args
+        first = TranscriptionFrame(text="First", user_id="caller", timestamp="0")
+        last = TranscriptionFrame(text="second", user_id="caller", timestamp="1", finalized=True)
+        interim = InterimTranscriptionFrame(text="maybe", user_id="caller", timestamp="2")
+        for frame in (first, last, interim):
+            await before_push(stt, frame)
+        self.assertEqual((first.interruptible, last.interruptible, interim.interruptible), (False, False, True))
 
     async def test_the_text_to_speech_formats_the_synthesis_text_for_its_language(self):
         self.assertEqual(build_tts({"tts_language_code": "DE-de"}, MAGPIE).settings.language, "de-DE")

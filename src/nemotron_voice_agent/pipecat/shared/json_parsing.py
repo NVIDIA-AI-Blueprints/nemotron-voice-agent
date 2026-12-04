@@ -34,3 +34,63 @@ def extract_json_object(text: str) -> dict[str, Any]:
             return payload
         start = cleaned.find("{", start + 1)
     return {}
+
+
+def _object_end(text: str, start: int) -> int | None:
+    """Find the closing brace even if an object's syntax is invalid."""
+    depth = 0
+    quoted = escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def terminal_json_object(
+    text: str, *, allow_prefix: bool = False, strict: bool = True, allow_incomplete: bool = False
+) -> str | None:
+    """Find the final JSON object, optionally fenced, prefaced, or malformed."""
+    cleaned = text.rstrip()
+    body, separator, closing = cleaned.rpartition("\n")
+    fenced = bool(separator and closing.strip() == "```")
+    if fenced:
+        cleaned = body.rstrip()
+    if not allow_incomplete and not cleaned.endswith("}"):
+        return None
+    decoder = json.JSONDecoder(strict=strict)
+    start = cleaned.find("{")
+    while start != -1:
+        try:
+            _, end = decoder.raw_decode(cleaned, start)
+        except (ValueError, RecursionError):
+            after_open = cleaned[start + 1 :].lstrip()
+            if after_open and not after_open.startswith('"'):
+                start = cleaned.find("{", start + 1)
+                continue
+            # Skip the object's nested braces even when its closing brace is missing.
+            end = _object_end(cleaned, start) or len(cleaned)
+            if not allow_incomplete:
+                start = cleaned.find("{", end)
+                continue
+        if end == len(cleaned):
+            prefix = cleaned[:start].strip()
+            if fenced:
+                opener = prefix.rsplit("\n", 1)[-1].strip() if allow_prefix else prefix
+                return cleaned[start:end] if opener.lower() in ("```", "```json") else None
+            return cleaned[start:end] if allow_prefix or not prefix else None
+        start = cleaned.find("{", end)
+    return None

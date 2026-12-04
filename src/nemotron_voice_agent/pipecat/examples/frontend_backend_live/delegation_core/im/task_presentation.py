@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
     PlayedResult,
+    QuestionReissueRefused,
+    RepeatedStatus,
     ToolCallContext,
     ToolNotExecuted,
 )
@@ -41,6 +43,9 @@ class TaskPresentation:
         self.receipts = task.record.publications
         self.input_receipts = task.record.input_receipts
         self.written_calls: set[str] = set()
+        self._latest_status: dict | None = None
+        self.individual_playback_revision: int | None = None
+        self.blocking_question: Question | None = None
 
     @property
     def input_revision(self) -> int:
@@ -77,10 +82,12 @@ class TaskPresentation:
         played = []
         if evidence is not None and caller_sequence is not None:
             for receipt in evidence["playback"]:
+                text = receipt.get("recorded_sentence_prefix")
                 if (
                     receipt.get("kind") != "result"
                     or receipt.get("complete_conveyance") is not True
-                    or not receipt.get("recorded_sentence_prefix")
+                    or not isinstance(text, str)
+                    or not text.strip()
                 ):
                     continue
                 if not isinstance(sequence := receipt.get("sequence"), int) or sequence >= caller_sequence:
@@ -89,8 +96,20 @@ class TaskPresentation:
                     record = session.ledger.tasks.get(result.get("task_ref"))
                     item_id = result.get("item_id")
                     if record is not None and item_id in self._publication_ids(record):
-                        played.append(PlayedResult(record.id, item_id, sequence))
-        return ToolCallContext(task.task_id, caller_sequence, tuple(played), self._publication_ids(task.record))
+                        played.append(PlayedResult(record.id, item_id, sequence, text))
+        revision = self.input_revision
+
+        def require_individual_playback() -> None:
+            if revision == self.input_revision:
+                self.individual_playback_revision = revision
+
+        return ToolCallContext(
+            task.task_id,
+            caller_sequence,
+            tuple(played),
+            self._publication_ids(task.record),
+            require_individual_playback=require_individual_playback,
+        )
 
     def inherit(self, predecessor: Task, *, preview: bool = False) -> None:
         """Carry applied receipts and unresolved questions into an exact continuation."""
@@ -142,8 +161,9 @@ class TaskPresentation:
         task.record.question = "\n".join(texts) or None
 
     def prune(self) -> None:
-        """Retain every pending publication and the recent settled receipts."""
-        closed = [key for key, row in self.receipts.items() if row["state"] != "pending"]
+        """Retain publications for open questions, pending writes, and recent settled receipts."""
+        owned = {question.publication_call_id for question in self.owned_questions() if question.open}
+        closed = [key for key, row in self.receipts.items() if row["state"] != "pending" and key not in owned]
         for key in closed[:-32]:
             del self.receipts[key]
 
@@ -168,11 +188,12 @@ class TaskPresentation:
         elif not preview:
             task.trace("im.status.publication_dropped", call_id=call_id, reason=reason)
 
-    def drop_all(self, reason: str, *, preview: bool = False) -> None:
+    def drop_all(self, reason: str, *, preview: bool = False, preserve: str | None = None) -> None:
         """Drop outstanding publications and remove their held writes."""
         task = self.task
         for call_id in self.receipts:
-            self.drop(call_id, reason, preview=preview)
+            if call_id != preserve:
+                self.drop(call_id, reason, preview=preview)
         task.work.prune_discarded_publications()
 
     def close_questions(self, disposition: str) -> None:
@@ -287,21 +308,58 @@ class TaskPresentation:
             }
         )
 
-    def publish(self, given: CallerMessage, call_id: str, *, source_id: str | None = None) -> str:
+    def publish(
+        self, given: CallerMessage, call_id: str, *, source_id: str | None = None, control_reply: bool = False
+    ) -> str:
         """Share publication eligibility while preserving distinct question/status responsibility."""
         task = self.task
         revision = self.input_revision
+        if given.wait_for_reply and (
+            source_id is not None
+            or control_reply
+            or task.app_calls
+            or not task.can_dispatch()
+            or task.newer_input_waits()
+            or task.work.unheard()
+        ):
+            raise ToolNotExecuted("caller_message: cannot end the current worker turn with a question")
+        progress = given.kind == "status" and source_id is None and not control_reply
+        latest_status = self._latest_status
+        if (
+            progress
+            and latest_status is not None
+            and latest_status["input_revision"] == revision
+            and (latest_status["message"], latest_status["display"]) == (given.message, given.display)
+        ):
+            state = latest_status["state"]
+            if state == "pending" or (state == "written" and task.record.progress == given.message):
+                return RepeatedStatus(self._message_receipt(given, state, None))
+
         record = None
         previous_publication = None
         if given.kind == "question":
             if given.question_id is not None:
                 record = next((q for q in self.owned_questions() if q.id == given.question_id), None)
                 if record is None or not record.open or record.dispatch != "dropped" or record.text != given.message:
-                    raise ToolNotExecuted("caller_message: reissue requires the unchanged owned unpublished question")
+                    raise QuestionReissueRefused(
+                        "Only an open question you own whose publication was dropped can reuse its ID, "
+                        "with the same wording. Omit question_id for a new question. If you need the caller's "
+                        "answer before continuing, ask in your final reply."
+                    )
                 previous_publication = record.dispatch, record.publication_revision, record.publication_call_id
                 record.dispatch = "pending"
                 record.publication_revision = revision
                 record.publication_call_id = call_id
+            elif (
+                source_id is None
+                and not control_reply
+                and (existing := self._duplicate_question(given.message, revision)) is not None
+            ):
+                if given.wait_for_reply:
+                    self._stage_question(existing, given.display, call_id=call_id)
+                else:
+                    self._update_question_display(given.display, existing)
+                return self._message_receipt(given, existing.dispatch, existing)
             else:
                 identity = f"{task.task_id}.Q{task.record.question_sequence + 1}"
                 record = Question(
@@ -341,8 +399,13 @@ class TaskPresentation:
             "question_id": record.id if record else None,
             "state": "pending",
             "input_revision": revision,
+            "source_id": source_id,
+            "display": given.display,
         }
         self.receipts[call_id] = publication
+        if progress:
+            publication["message"] = given.message
+            self._latest_status = publication
         if record is not None:
             try:
                 if task.conversation.started:
@@ -358,6 +421,9 @@ class TaskPresentation:
                 task.record.question_sequence += 1
                 self.refresh_question_summary()
         self.prune()
+        if given.wait_for_reply:
+            self.blocking_question = record
+            return self._message_receipt(given, "pending", record)
 
         def written(writer: ResponseWriter) -> None:
             eligible = (
@@ -377,22 +443,20 @@ class TaskPresentation:
             if not eligible:
                 self.drop(call_id, "publication_ineligible")
                 return
-            if given.display is not None:
-                task.session.result_format.publish_display(writer, given.display, task.session.settings.display_label)
-            item = writer.message(given.message, "final_answer", source_item=source_id is not None)
-            self.written_calls.add(call_id)
-            publication.update(state="written", response_id=writer.id, item_id=item["id"])
+            if (display := publication.get("display")) is not None:
+                task.session.result_format.publish_display(writer, display, task.session.settings.display_label)
+            phase = "commentary" if given.kind == "status" and not control_reply else "final_answer"
+            item = writer.message(
+                given.message,
+                phase,
+                source_item=source_id is not None,
+                individual_playback=record is not None and self.individual_playback_revision == revision,
+            )
             if record is not None:
-                record.dispatch, record.response_id, record.item_id = "written", writer.id, item["id"]
-                task.trace(
-                    "im.question.written",
-                    question_id=record.id,
-                    call_id=call_id,
-                    input_revision=revision,
-                    item_id=item["id"],
-                    response_id=writer.id,
-                )
+                self.question_written(record, writer, item)
             else:
+                self.written_calls.add(call_id)
+                publication.update(state="written", response_id=writer.id, item_id=item["id"])
                 task.record.progress = given.message
                 task.trace("im.status.written", call_id=call_id, item_id=item["id"], response_id=writer.id)
 
@@ -405,6 +469,90 @@ class TaskPresentation:
                 written(writer)
             else:
                 self.drop(call_id, "no_listener")
-        return json.dumps(
-            {"kind": given.kind, "question_id": record.id if record else None, "publication": publication["state"]}
+        return self._message_receipt(given, publication["state"], record)
+
+    def reuse_final_question(self, message: str, display: str | None, revision: int) -> bool:
+        """Keep the open question when the completed answer repeats only that question."""
+        question = self._duplicate_question(message, revision)
+        if question is None:
+            return False
+        self._stage_question(question, display, call_id=question.publication_call_id)
+        return True
+
+    def _duplicate_question(self, message: str, revision: int) -> Question | None:
+        task_id = self.task.task_id
+        for question in self.owned_questions():
+            publication = self.receipts.get(question.publication_call_id)
+            if (
+                question.open
+                and question.dispatch in ("pending", "written")
+                and question.publication_revision == revision
+                and question.text == message
+                and publication is not None
+                and publication["task_id"] == task_id
+                and publication.get("source_id") is None
+            ):
+                return question
+        return None
+
+    def _stage_question(self, question: Question, display: str | None, *, call_id: str) -> None:
+        """Use the normal final publication for a question with a pending interim write."""
+        if question.dispatch == "pending":
+            previous_call_id = question.publication_call_id
+            previous = self.receipts[previous_call_id].copy()
+            self.drop(previous_call_id, "blocking_question")
+            self.task.work.prune_discarded_publications()
+            question.dispatch = "pending"
+            question.publication_call_id = call_id
+            self.receipts[call_id] = {
+                **previous,
+                "call_id": call_id,
+                "display": display if display is not None else previous.get("display"),
+            }
+        else:
+            self._update_question_display(display, question)
+        self.blocking_question = question
+
+    def _update_question_display(self, display: str | None, question: Question) -> None:
+        publication = self.receipts[question.publication_call_id]
+        if display is None or display == publication.get("display"):
+            return
+        pending = question.dispatch == "pending"
+        publication["display"] = display
+        if not pending:
+            task = self.task
+            eligible = task.publication_guard()
+
+            def written(writer: ResponseWriter) -> None:
+                if eligible() and question.open and question.owner_task_id == task.task_id:
+                    task.session.result_format.publish_display(writer, display, task.session.settings.display_label)
+
+            task.work.write(written, task=task)
+
+    def question_written(self, record: Question, writer: ResponseWriter, item: dict) -> None:
+        """Settle a question against the same item the response published."""
+        call_id = record.publication_call_id
+        self.written_calls.add(call_id)
+        publication = self.receipts[call_id]
+        publication.update(state="written", response_id=writer.id, item_id=item["id"])
+        record.dispatch, record.response_id, record.item_id = "written", writer.id, item["id"]
+        self.task.trace(
+            "im.question.written",
+            question_id=record.id,
+            call_id=call_id,
+            input_revision=record.publication_revision,
+            item_id=item["id"],
+            response_id=writer.id,
         )
+
+    def _message_receipt(self, given: CallerMessage, state: str, record: Question | None) -> str:
+        """Describe a publication without changing its question or tool-call identity."""
+        receipt = {"kind": given.kind, "question_id": record.id if record else None, "publication": state}
+        if given.wait_for_reply:
+            receipt["wait_for_reply"] = True
+        elif record is not None:
+            texts = self.task.texts
+            note = {"pending": texts.question_pending_note, "written": texts.question_publication_note}.get(state)
+            if note:
+                receipt["guidance"] = note
+        return json.dumps(receipt)

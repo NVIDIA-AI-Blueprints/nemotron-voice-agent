@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import DisplaySink
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import HeardLog
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import WorkNote
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationPort
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 
 class CallerFloor(Protocol):

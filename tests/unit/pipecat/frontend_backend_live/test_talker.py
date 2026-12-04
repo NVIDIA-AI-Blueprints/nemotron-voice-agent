@@ -25,15 +25,22 @@ from pipecat.services.nvidia.llm import NvidiaLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import CallSpec
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import (
+    CallSpec,
+    TalkerDecision,
+    decision_from_output_text,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     RESPONSE_FORMATS,
     RESPONSE_KEY,
+    WRITER_SPEC,
+    WRITER_TEXT,
     Layout,
     Request,
     TalkerCall,
     TalkerChat,
     TalkerTools,
+    relay_line,
     routing_tools,
 )
 from tests.unit.pipecat.cascade_helpers import scripted_talker
@@ -50,9 +57,8 @@ from tests.unit.pipecat.frontend_helpers import (
 
 TEXTS = PROMPTS.cascade
 ROUTING = CallSpec("talker", ("speak", "delegate", "wait"), "the hint", "the handoff hint")
-RELAY = CallSpec("writer", ("speak",), "the answer hint")
 DECIDE = Request("Decide.", "Runtime data.", calls=True)
-WORD = Request("Word it.", "Update: Earl Grey.", keep_user_turns=True, tail_before_latest=False)
+WORD = Request("Word it.", "Update: Earl Grey.", keep_user_turns=True)
 CONTEXT = [
     {"role": "user", "content": "What teas?"},
     {"role": "assistant", "content": "Let me check."},
@@ -113,9 +119,6 @@ class Calls:
     def caller_started(self):
         pass
 
-    def caller_stopped(self):
-        pass
-
 
 def talker(*script, make, level="json_schema", chat_class=FakeChat, service=TalkerChat):
     chat = chat_class(*script)
@@ -164,13 +167,14 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
                 ("Result: Earl Grey.", "Runtime data.", "Tea, please.\nAnd cake."),
             ),
             (
-                TalkerCall(spec=RELAY, request=WORD, text="Said."),
+                TalkerCall(spec=WRITER_SPEC, request=WORD, text="Said.", format=WRITER_TEXT),
                 "Word it.",
                 ("Result: Earl Grey.", "Tea, please.", "And cake.", "Update: Earl Grey."),
             ),
         ):
             with self.subTest(call=call.role):
-                service, chat = talker(decision("wait"), make=lambda call=call: call)
+                reply = decision("wait") if call.spec is ROUTING else [chunk("Earl Grey."), chunk(finish="stop")]
+                service, chat = talker(reply, make=lambda call=call: call)
                 await run(service, context)
                 said = [{"role": "user", "content": "What teas?"}, {"role": "assistant", "content": "Let me check."}]
                 sent = [
@@ -190,6 +194,7 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
             "Earlier dialogue, for context only:\nuser: Read the total.\n  assistant: It is twelve dollars.",
         )
         self.assertEqual((runtime["content"], caller), ("Runtime data.", latest))
+        self.assertEqual(replace(request, tail="").messages([earlier, latest])[1:], [dialogue, latest])
 
     async def test_each_call_sends_its_strict_decision_schema(self):
         service, chat = talker(decision("wait"), make=routing)
@@ -198,11 +203,32 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["response_format"]["json_schema"]["name"], "voice_decision")
         self.assertTrue(request["response_format"]["json_schema"]["strict"])
         schema = request["response_format"]["json_schema"]["schema"]
-        self.assertEqual(list(schema["properties"]), ["action", "speech", "lead_in"])  # the action decodes first
+        self.assertEqual(list(schema["properties"]), ["action", "speech", "lead_in", "hold_speech"])
         self.assertEqual(schema["properties"]["action"]["enum"], ["speak", "delegate", "wait"])
         self.assertEqual(schema["properties"]["speech"]["description"], "the hint")
         self.assertEqual(schema["properties"]["lead_in"]["description"], "the handoff hint")
+        self.assertEqual(schema["properties"]["hold_speech"]["type"], ["boolean", "null"])
         self.assertEqual((request["temperature"], request["stream"]), (0.0, True))
+
+    def test_only_a_wait_can_change_the_speech_hold(self):
+        for hold in (True, False, None):
+            for action, speech, lead_in in (
+                ("delegate", "", "Checking."),
+                ("speak", "I can help.", ""),
+                ("wait", "", ""),
+            ):
+                with self.subTest(action=action, hold=hold):
+                    data = {"action": action, "speech": speech, "lead_in": lead_in, "hold_speech": hold}
+                    decision = decision_from_output_text(json.dumps(data), {}, finish_reason="stop")
+                    self.assertEqual(
+                        decision,
+                        TalkerDecision(action, speech, lead_in=lead_in, hold_speech=hold if action == "wait" else None),
+                    )
+
+        invalid = decision_from_output_text(
+            '{"action":"wait","speech":"","hold_speech":"true"}', {}, finish_reason="stop"
+        )
+        self.assertEqual(invalid.diagnostics["recovery"], "invalid_decision")
 
     async def test_the_entrys_level_is_sent_and_nothing_steps_down(self):
         form = RESPONSE_FORMATS["none"]
@@ -216,6 +242,35 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply, "A summary.")
         self.assertEqual(chat.requests[0]["messages"], [{"role": "developer", "content": "Sum up."}])
         self.assertNotIn("response_format", chat.requests[0])
+
+    async def test_writer_uses_plain_text_and_accepts_silence_only_after_a_complete_reply(self):
+        for speech, finish, expected in (
+            ("Earl Grey is available. It costs $3.25.", "stop", "Earl Grey is available. It costs $3.25."),
+            ("<think>Review private work.</think> Earl Grey is available.", "stop", "Earl Grey is available."),
+            ('Here is an example: {"name": "Remy"}', "stop", 'Here is an example: {"name": "Remy"}'),
+            ('{"speak": "Tea is available.", "display": "Menu and prices"}', "stop", None),
+            ('```json\n{"speech": "Tea is available."}\n```', "stop", None),
+            ("", "stop", ""),
+            (" <t", "stop", "<t"),
+            (" <think", "length", None),
+            ("Earl Grey is on the", "length", None),
+            ("", "content_filter", None),
+        ):
+            for stream in (False, True):
+                with self.subTest(speech=speech, finish=finish, stream=stream):
+                    call = TalkerCall(spec=WRITER_SPEC, request=WORD, format=WRITER_TEXT)
+                    response = [chunk(speech), chunk(finish=finish)]
+                    service, chat = talker(response, make=lambda call=call: call, chat_class=ScriptedChat)
+                    context = LLMContext(tools=routing_tools(TEXTS), tool_choice="auto")
+                    if stream:
+                        down, _ = await run_test(service, frames_to_send=[LLMContextFrame(context=context)])
+                        self.assertEqual(texts(down), "")
+                        [reply] = service.calls.decisions
+                    else:
+                        reply = await service.run_call(call, context)
+                    self.assertEqual(relay_line(reply), expected)
+                    [request] = chat.requests
+                    self.assertFalse({"response_format", "tools", "tool_choice"} & request.keys())
 
     async def test_the_client_has_the_sdks_timeout_and_set_retries(self):
         service = TalkerChat.from_config(ENDPOINT, RELIABILITY, RESPONSE_FORMATS["json_schema"])
@@ -238,12 +293,21 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(DECIDE.messages([asked, made, result])[1:], alone)
         worded = [asked, {"role": "assistant", "content": "Sure."}, checked, thanks]
         self.assertEqual(WORD.messages(context)[1:], [*worded, {"role": "user", "content": "Update: Earl Grey."}])
-        relay = Layout(TEXTS, TEXTS.json_rules).relay(
-            "Help with the menu.", "Earl Grey is available.", "Playback note.", single_answer=True
+        layout = Layout(TEXTS)
+        relay = layout.relay("Help with the menu.", "Earl Grey is available.", "Playback note.", single_answer=True)
+        interrupted = layout.relay(
+            "Help with the menu.", "Your payment arrived.", "Playback note.", interrupted="Pay today."
+        )
+        self.assertEqual(
+            [message["content"] for message in interrupted.messages(CONTEXT)[-3:]],
+            [
+                "Playback note.",
+                TEXTS.writer_notes.unfinished.format(text="Pay today."),
+                f"<current_update>\n{TEXTS.update_label}Your payment arrived.\n</current_update>",
+            ],
         )
         messages = relay.messages(CONTEXT)
         self.assertIn(TEXTS.writer_notes.amounts, messages[0]["content"])
-        self.assertIn(TEXTS.writer_notes.ready_cue, messages[0]["content"])
         self.assertEqual(
             messages[-5:],
             [
@@ -260,7 +324,7 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         for label in (TEXTS.progress_label, None):
             with self.subTest(progress_label=label):
                 prompts = TEXTS.model_copy(update={"progress_label": label})
-                progress = Layout(prompts, prompts.json_rules).progress(
+                progress = Layout(prompts).progress(
                     "Help with the menu.", "Checking today's availability.", "Playback note."
                 )
                 rendered = (
@@ -315,9 +379,11 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(texts(await run(service)), "Hi.")
 
     async def test_output_cut_by_the_token_limit_is_unusable(self):
-        service, _ = talker(decision("wait", finish="length"), make=routing)
-        await run(service)
-        self.assertEqual(service.calls.events, [("finished", "delegate")])  # unusable output parses as delegate
+        for response in (decision("wait", finish="length"), [chunk(" <think"), chunk(finish="length")]):
+            with self.subTest(response=response):
+                service, _ = talker(response, make=routing)
+                self.assertEqual(texts(await run(service)), "")
+                self.assertEqual(service.calls.events, [("finished", "delegate")])
 
     async def test_a_result_before_anything_is_said_cuts_the_call(self):
         call = routing(cut=True)
@@ -436,8 +502,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
     async def test_white_space_before_a_call_is_never_said(self):
         service, _ = tool_talker([chunk("\n"), *tool_call("wait")])
         frames = await run(service)
-        # NvidiaLLMService holds leading white space while it looks for <think>, and flushes it at the stream's end.
-        self.assertEqual(texts(frames).strip(), "")
+        self.assertEqual(texts(frames), "")
         self.assertEqual([event[:2] for event in service.calls.events][0], ("finished", "wait"))
 
     async def test_a_call_first_reply_stops_ttfb_at_its_first_chunk(self):

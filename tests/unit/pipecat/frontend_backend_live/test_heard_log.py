@@ -159,6 +159,7 @@ class TranscriptTests(unittest.TestCase):
 
     def test_the_latest_result_playback_survives_a_long_note_and_newer_acknowledgment(self):
         proposal = "The refund is forty dollars. It goes back to your card in five days. Proceed?"
+        heard_proposal = proposal.replace(". It", ".  It")
         prefix = "The refund is forty dollars."
         for interrupted in (False, True):
             with self.subTest(interrupted=interrupted):
@@ -176,7 +177,7 @@ class TranscriptTests(unittest.TestCase):
                     log,
                     proposal_line,
                     Outcome.CUT if interrupted else Outcome.HEARD,
-                    prefix=prefix if interrupted else proposal,
+                    prefix=prefix if interrupted else heard_proposal,
                 )
                 log.context("X" * MAX_TRANSCRIPT_CHARS)
                 present(log, Line(LineKind.REPLY, "Take your time.", number=2), Outcome.HEARD)
@@ -187,7 +188,8 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual([turn for _, turn in context["caller_turns"]], ["Yes."])
                 actual, _ = context["playback"]
                 self.assertEqual(actual["results"][0]["task_ref"], "W1.1")
-                self.assertEqual(actual["recorded_sentence_prefix"], prefix if interrupted else proposal)
+                self.assertEqual(actual["recorded_sentence_prefix"], prefix if interrupted else heard_proposal)
+                self.assertEqual(actual["complete_conveyance"], not interrupted)
                 text = text_of(payload)
                 header, result, omitted, acknowledgment, caller = text.splitlines()
                 self.assertEqual((header, omitted, caller), (WORDS.header, WORDS.omitted, line(WORDS.caller, "Yes.")))
@@ -195,7 +197,7 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual(result["line_id"], 1)
                 self.assertEqual(result["work_refs"], ["refund"])
                 self.assertEqual(result["results"], [{"delegation_id": "D1", "item_id": "proposal"}])
-                self.assertEqual(result["recorded_sentence_prefix"], prefix if interrupted else proposal)
+                self.assertEqual(result["recorded_sentence_prefix"], prefix if interrupted else heard_proposal)
                 self.assertEqual(result["complete_conveyance"], not interrupted)
                 self.assertNotIn("generated_text", result)
                 if interrupted:

@@ -51,11 +51,9 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
 
                 restore_attachment(replacement.voice, export_attachment(old.voice))
                 reader = replacement.voice.reader
-                for event in response_opened(proof):
-                    reader.restore_delegation_event("D3", event)
-                reader.restore_work_provenance("D3", update)
-                reader.restore_progress("D3", update["item"])
-                reader.restore_delegation_event("D3", tool)
+                for event in (*response_opened(proof), update, tool):
+                    if not reader.on_delegation_replay("D3", event, stream_lost=False, has_app_calls=False):
+                        reader.on_delegation_event("D3", event)
                 if fresh_update:
                     reader.on_delegation_event(
                         "D3", tagged(message(words, phase="commentary", item_id="fresh"), scoped)

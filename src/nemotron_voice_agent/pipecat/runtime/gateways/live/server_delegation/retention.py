@@ -16,7 +16,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import Protocol
 from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
 
 if TYPE_CHECKING:
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationRequestState
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationRequestState
 
 MAX_ITEMS = 512
 MAX_BYTES = 2 * 1024 * 1024
@@ -133,18 +133,9 @@ class DeliveryMailbox:
         self, request_ref: str, state: DelegationRequestState, delegation_id: str | None = None
     ) -> Entry | None:
         """Retain a private transport fact in the same ordered, bounded journal as the response frames."""
-        previous = self.entries[-1] if self.entries else None
-        replaces_submission = bool(
-            state in {"accepted", "failed", "cancelled"}
-            and previous is not None
-            and previous.request_state == "submitted"
-            and previous.request_ref == request_ref
-            and previous.delegation_id == delegation_id
-        )
         return self._append(
             (request_ref, "request", state),
             Entry(delegation_id, {}, request_state=state, request_ref=request_ref),
-            replace_last=replaces_submission,
         )
 
     @staticmethod
@@ -160,15 +151,26 @@ class DeliveryMailbox:
         )
         return len(json.dumps(payload, ensure_ascii=False).encode())
 
-    def _append(self, key: tuple, entry: Entry, *, replace_last: bool = False) -> Entry | None:
+    def _append(self, key: tuple, entry: Entry) -> Entry | None:
         if key in self.keys:
             return None
         if self.exhausted:
             raise MailboxFull()
-        extra_bytes = self._size(entry)
-        if replace_last:
-            extra_bytes -= self._size(self.entries[-1])
-        while len(self.entries) + (not replace_last) > MAX_ITEMS or self.bytes + extra_bytes > MAX_BYTES:
+        size = self._size(entry)
+        while True:
+            previous = self.entries[-1] if self.entries else None
+            replaced_bytes = 0
+            if (
+                entry.request_state in {"accepted", "failed", "cancelled"}
+                and previous is not None
+                and previous.request_state == "submitted"
+                and previous.request_ref == entry.request_ref
+                and previous.delegation_id == entry.delegation_id
+            ):
+                replaced_bytes = self._size(previous)
+            extra_bytes = size - replaced_bytes
+            if len(self.entries) + (not replaced_bytes) <= MAX_ITEMS and self.bytes + extra_bytes <= MAX_BYTES:
+                break
             if entry.event.get("type") == WORK_STATUS_EVENT:
                 return None
             if not self._work_status:
@@ -179,7 +181,7 @@ class DeliveryMailbox:
         # and the resulting disposition remains a retained record subject to the same item limit.
         self.keys.add(key)
         self.bytes += extra_bytes
-        if replace_last:
+        if replaced_bytes:
             self.entries[-1] = entry
         else:
             self.entries.append(entry)

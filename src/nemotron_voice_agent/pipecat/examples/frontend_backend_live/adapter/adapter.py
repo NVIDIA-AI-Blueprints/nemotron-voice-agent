@@ -13,8 +13,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from loguru import logger
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.utils.context.llm_context_summarization import LLMContextSummarizationUtil
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.pipeline_host import PipelineHost
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.readiness import EndpointReadiness
@@ -38,7 +36,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     RESPONSE_FORMATS,
     JsonSchema,
     PromptPart,
-    ResponseFormat,
+    RoutingFormat,
     TalkerChat,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Voice
@@ -53,7 +51,8 @@ if TYPE_CHECKING:
         ServiceReadiness,
     )
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import Frontend
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationPort, MediaConnection, SessionPort
+    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import MediaConnection, SessionPort
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 LIVE_AUDIO_IN_RATE = PIPELINE_AUDIO_IN_SAMPLE_RATE
 
@@ -96,7 +95,7 @@ class CascadeAdapterSettings:
     live: LiveConfig
     talkers: Callable[[str], type[TalkerChat]]
     turn_end: SmartTurn
-    response_formats: Callable[[str], ResponseFormat]
+    response_formats: Callable[[str], RoutingFormat]
     message_text: Callable[[dict], str]
 
     @classmethod
@@ -137,7 +136,7 @@ class CascadeAdapter(PipelineHost):
         item_text: Callable[[dict], str],
         user_params,
         talker: type[TalkerChat] = TalkerChat,
-        response_format: ResponseFormat = RESPONSE_FORMATS[JsonSchema.name],
+        response_format: RoutingFormat = RESPONSE_FORMATS[JsonSchema.name],
         preset_routing: str = "",
     ):
         """Hold everything the session needs; nothing runs until :meth:`start`."""
@@ -245,13 +244,8 @@ class CascadeAdapter(PipelineHost):
         await self.run_pipeline(self.frontend.worker, self.frontend.processors)
 
     def context_tokens(self) -> int | None:
-        """Return Pipecat's token estimate of the talker's next routing request, for the session's context meter."""
-        if self.voice is None:
-            return None
-        voice = self.voice
-        routing = voice.layout.routing("\n\n".join(voice.instructions), voice.worknote.line())
-        messages = routing.messages(voice.conversation(routing=True))
-        return LLMContextSummarizationUtil.estimate_context_tokens(LLMContext(messages))
+        """Return the frontend's token estimate for the session's context meter."""
+        return self.voice.context_tokens() if self.voice is not None else None
 
     def context_window_tokens(self) -> int | None:
         """Return the talker's memory budget (``memory.context_tokens``), for the session's context meter."""
@@ -316,8 +310,8 @@ class CascadeAdapter(PipelineHost):
 
     def resume_pending(self) -> None:
         """Route proven pending obligations after the host admits this attachment generation."""
-        if self.voice is not None and self.voice._due():
-            self.voice.request_run()
+        if self.voice is not None:
+            self.voice.resume_pending()
 
     async def history(self) -> dict | None:
         """Return the adapter's half of ``GET /v1/live/sessions/{id}/history``; ``None`` before the start."""

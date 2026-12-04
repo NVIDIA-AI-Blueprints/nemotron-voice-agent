@@ -131,6 +131,11 @@ class PrimarySocketView:
         """Whether the client is still connected, as the transport checks before it writes."""
         return self.ws.client_state
 
+    @property
+    def application_state(self) -> WebSocketState:
+        """The server-side state of the WebSocket."""
+        return self.ws.application_state
+
     async def receive(self) -> dict:
         """Return the client's next frame, keeping a close's code; a receive that fails is a lost connection."""
         try:
