@@ -1,12 +1,12 @@
 # Configure Services
 
-The Nemotron Voice Agent keeps every built-in LLM, ASR, and TTS service in one catalog, [`services.yaml`](../../services.yaml), at the repository root. Each example picks the services it offers in [`examples_registry.yaml`](../../examples_registry.yaml). Editable knobs, such as reasoning on/off and the reasoning budget, live in [`settings.yaml`](../../settings.yaml).
+The Nemotron Voice Agent keeps every built-in LLM, ASR, and TTS service in one catalog, [`services.yaml`](../../services.yaml), at the repository root. Each example picks the services it offers under `pipecat.examples.<example>.services` or `livekit.examples.<example>.services` in [`examples_registry.yaml`](../../examples_registry.yaml). Editable knobs, such as reasoning on/off and the reasoning budget, live in [`settings.yaml`](../../settings.yaml).
 
-This guide covers the **mechanics**: how the catalog is laid out, how the active recipe selects entries, and how to extend it.
+This guide covers the **mechanics**: how the catalog is laid out, how the active recipe selects entries, and how to extend it. For the differences in the LiveKit example, refer to [Use the Catalog with LiveKit](#use-the-catalog-with-livekit).
 
-## Required credentials
+## Required Credentials
 
-Set one key per recipe family. Do not mix them.
+Set the keys for your recipe in the repository's `.env`.
 
 | Recipe family | Required `.env` key |
 | --- | --- |
@@ -14,10 +14,15 @@ Set one key per recipe family. Do not mix them.
 | Server (`<example>/server`) | `NVIDIA_API_KEY` |
 | Performance Server (`generic-assistant/server-perf`) | `NVIDIA_API_KEY` |
 | Single-GPU (`<example>/single-gpu`) | `HF_TOKEN` |
+| Dynamo (`<example>/dynamo`) | `NVIDIA_API_KEY` for the speech NIMs and `HF_TOKEN` for the Lightning weights |
 
-`NVIDIA_API_KEY` is required for cloud-only, Server, and Performance Server. Those recipes also expose NVIDIA Cloud catalog entries in the Services tab. Server and Performance Server additionally need `docker login nvcr.io` before `up`. Single-GPU requires `HF_TOKEN` for Hugging Face model downloads and does not use `NVIDIA_API_KEY`.
+The LiveKit profiles `generic-assistant-livekit`, `generic-assistant-livekit/server`, and `generic-assistant-livekit/single-gpu` use the same keys as Cloud, Server, and Single-GPU.
 
-## Catalog layout
+For Server, Performance Server, and Dynamo, run `docker login nvcr.io` before `up`. The stock Single-GPU recipe uses `HF_TOKEN` for Hugging Face downloads.
+
+When you supply `NVIDIA_API_KEY`, Pipecat lists NVIDIA Cloud entries alongside the available self-hosted services. Performance Server uses the same catalog for benchmarking and disables browser session setup. LiveKit uses built-in NVIDIA Cloud endpoints only in its Cloud recipe.
+
+## Catalog Layout
 
 `services.yaml` has one section per self-hosted stack:
 
@@ -46,40 +51,52 @@ server:
       nvcf: {}
 ```
 
-## How the active recipe selects entries
+## How the Active Recipe Selects Entries
 
-Each Compose app service sets `SERVICE_RECIPE` to `cloud`, `server`, or `single-gpu`, so containers skip recipe detection (status probes still run). Host-native runs (`uv run python src/server.py`) leave it unset, which means `auto`: the backend probes the example's `server` and `single-gpu` endpoints in parallel (cached for 5 seconds), picks the section with more reachable entries, and lists only the reachable entries of each slot. When nothing is reachable, it uses NVIDIA Cloud if `NVIDIA_API_KEY` is set, and otherwise lists the `server` section. Start the sidecars, then start the app. Set `SERVICE_RECIPE` to pin a section.
+Most Pipecat Compose app services set `SERVICE_RECIPE` to `cloud`, `server`, or `single-gpu`. The Dynamo services (`generic-assistant-dynamo` and `multilingual-assistant-dynamo`) and host-native runs (`uv run nva-pipecat`) read this setting from the environment, including the repository's `.env`. They default to `auto`. When switching from Cloud to Dynamo, remove `SERVICE_RECIPE=cloud` from `.env` to restore automatic detection. With an explicit recipe, Pipecat skips detection and continues checking service status.
+
+In `auto`, Pipecat probes the `server` and `single-gpu` endpoints in parallel and caches reachability results for 5 seconds. It selects the section with the most reachable entries, preferring `server` on a tie. If a slot in that section has no reachable entries, Pipecat keeps all entries in that slot so the session readiness check can report the unavailable service.
+
+For host-native runs with local models, start only the named model services so Compose does not also launch an app on the same port. The following table shows which entries each recipe lists.
 
 | `SERVICE_RECIPE` | Self-hosted entries | NVIDIA Cloud entries |
 | --- | --- | --- |
-| `auto` (unset) | reachable entries of the detected section, or the whole `server` section when nothing is reachable and `NVIDIA_API_KEY` is not set | `server` entries with `nvcf`, when `NVIDIA_API_KEY` is set |
-| `cloud` | none | `server` entries with `nvcf` |
+| `auto` (unset) | Reachable entries per slot in the detected section. If none in a slot are reachable, all entries in that slot. If no endpoint in either section is reachable, no self-hosted entries when `NVIDIA_API_KEY` is set, or the example's `server` entries otherwise. | `server` entries with `nvcf`, when `NVIDIA_API_KEY` is set |
+| `cloud` | none | `server` entries with `nvcf`, when `NVIDIA_API_KEY` is set |
 | `server` | `server` section | `server` entries with `nvcf`, when `NVIDIA_API_KEY` is set |
 | `single-gpu` | `single-gpu` section | `server` entries with `nvcf`, when `NVIDIA_API_KEY` is set |
 
 `NVIDIA_API_KEY` counts as set only when it is a real key. Empty, unset, and the Compose placeholder `not-needed` hide NVIDIA Cloud entries. With an explicit recipe, the catalog lists every entry of the section except hidden offline ones. The backend checks the selected services when a session starts and reports a clear error when one is not running.
 
-## Per-example services and defaults
+## Per-Example Services and Defaults
 
-Each example lists the catalog keys it offers per slot under `services` in `examples_registry.yaml`. The slot order is the UI order, and the list order is the order inside each slot. A slot reads the catalog category of the same name. To add a slot that reuses another category, map it under `categories`. The first key that is available for the active recipe becomes the default, with self-hosted entries preferred over NVIDIA Cloud.
+Each Pipecat example lists the catalog keys it offers per slot under `pipecat.examples.<example>.services` in `examples_registry.yaml`. The LiveKit example reads `livekit.examples.<example>.services`, as [Use the Catalog with LiveKit](#use-the-catalog-with-livekit) describes. The slot order is the UI order, and the list order is the order inside each slot. A slot reads the catalog category of the same name. To add a slot that reuses another category, map it under `categories`. The first key that is available for the active recipe becomes the default, with self-hosted entries preferred over NVIDIA Cloud.
 
 ```yaml
-multilingual-assistant:
-  services:
-    llm: [nemotron-lightning, nemotron-super]
-    asr: [nemotron-asr-streaming-multilingual, parakeet-rnnt]
-    tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
+pipecat:
+  examples:
+    multilingual-assistant:
+      services:
+        llm: [nemotron-lightning, nemotron-super]
+        asr: [nemotron-asr-streaming-multilingual, parakeet-rnnt]
+        tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
 ```
 
 On `server` and `single-gpu`, the multilingual ASR default is the self-hosted `nemotron-asr-streaming-multilingual`. On `cloud`, that key has no `nvcf`, so the default becomes `parakeet-rnnt`. To change a default, move the key to the front of its list.
 
 The [Examples table](../../README.md#-examples) links to each example README. Each README lists the models selected for every supported profile.
 
-## Switching services in the UI
+## Use the Catalog with LiveKit
 
-The Services tab lists the active recipe's entries for the example. Click an entry to make it the active selection for that category. Each self-hosted card shows its endpoint's status: **Starting…** while it loads, **Ready** once its HTTP readiness check or TCP port probe passes, and **Error** if it goes offline after the app server has seen it, until it is ready again. A TCP probe confirms the port is open, not that the model is loaded. Offline entries that the app server has never seen are hidden, unless that would leave the slot empty. In that case they show **Not running**. Until you click an entry, the first visible one is used, so a scaled-down Lightning does not stay the default. An entry you clicked stays selected while its card is visible, including when it shows **Starting…** or **Error**. Click another entry to change it. Statuses refresh every five seconds with any `SERVICE_RECIPE`, so a sidecar started later appears without a page refresh. Selections and settings last for the browser tab: they survive disconnect and reconnect, and a page refresh resets them to the example's server defaults. Custom services added through the UI live in browser localStorage, so they survive a refresh.
+The Generic Assistant on LiveKit reads the same `services.yaml` entries and the same `SERVICE_RECIPE` values (`cloud`, `server`, and `single-gpu`). Each agent service in [`docker/livekit/docker-compose.yaml`](../../docker/livekit/docker-compose.yaml) sets its recipe. The example has no `auto` recipe, and an unset `SERVICE_RECIPE` means `cloud`. The Cloud recipe offers only entries with an `nvcf` key.
 
-## Editable settings
+The defaults are the first keys of each slot under `livekit.examples.generic-assistant.services` in `examples_registry.yaml`. To pick another catalog key, set `LLM_SERVICE`, `ASR_SERVICE`, or `TTS_SERVICE` in `.env`, and then recreate the agent service. These variables set the defaults. The **SERVICES** tab of the example's web UI changes the services and their `settings.yaml` settings for a session, and adds custom endpoints when `LIVEKIT_UI_CUSTOM_ENDPOINTS=1` turns them on, as [Services Tab](../../src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#services-tab) describes. The example does not support ASR entries that use the Transcribe HTTP API, such as `nemotron-transcribe`. For the commands and the Server and Single GPU sidecar setup, refer to [Configure Models](../../src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#configure-models) in the LiveKit example README.
+
+## Switching Services in the UI
+
+In Pipecat, the **Services** tab lists the active recipe's entries for the example. Click an entry to make it the active selection for that category. Each self-hosted card shows its endpoint's status: **Starting…** while it loads, **Ready** once its HTTP readiness check or TCP port probe passes, and **Error** if it goes offline after the app server has seen it, until it is ready again. A TCP probe confirms the port is open, not that the model is loaded. Offline entries that the app server has never seen are hidden, unless that would leave the slot empty. In that case they show **Not running**. Until you click an entry, the first visible one is used, so a scaled-down Lightning does not stay the default. An entry you clicked stays selected while its card is visible, including when it shows **Starting…** or **Error**. Click another entry to change it. Statuses refresh every five seconds with any `SERVICE_RECIPE`, so a sidecar started later appears without a page refresh. Selections and settings last for the browser tab: they survive disconnect and reconnect, and a page refresh resets them to the example's server defaults. Custom services added through the UI live in browser localStorage, so they survive a refresh.
+
+## Editable Settings
 
 An entry with `settings: <profile>` shows the controls of that `settings.yaml` profile inside the service's card in the Services tab. Click the card to expand them. Values are kept per example, per slot, and per service, so they survive switching between Self-hosted and NVIDIA Cloud. Numbers with `min` and `max` render as a slider with a value box, other numbers as a value box, enums as a dropdown, and booleans as a toggle. The backend validates each value against its `type` or `options` and falls back to the default for invalid or missing values. It clamps a number outside `min`/`max` to the nearest bound. It then writes the value at `path`: inside `extra_params` for an LLM entry, or into the ASR or TTS entry field of that name, such as `synthesis_mode`. `path` defaults to the setting name, so only nested fields set it. A setting with `requires` is sent only while that setting is true. A setting with `below` stays at least `reserve` under the named setting while that setting is set. When that leaves less than its `min`, the backend turns its `requires` setting off, and the Services tab shows that setting as off.
 
@@ -116,25 +133,33 @@ A setting's default comes from, in order: the example's `settings` for that slot
 
 NIM and vLLM name the budget differently (`reasoning_budget` and `thinking_token_budget`), so each serving engine has its own profile. When NVIDIA Cloud needs a different profile than the self-hosted endpoint, set `settings` inside the entry's `nvcf` block. For example, the Bolt E4B entry uses `nemotron-bolt-4b` for its NIM and vLLM endpoints, which read `thinking_token_budget`, and `nvcf: {settings: nemotron-bolt-4b-nvcf}` for NVIDIA Cloud, which reads `reasoning_budget`. Keys that start with `x-` are shared YAML anchors, not profiles. Supported types are `bool`, `int`, `float`, and `enum`.
 
-The Frontend/Backend thinker reads the same `llm` entries as the talker through `categories`, and the registry sets its defaults:
+The Frontend/Backend Live backend LLM uses the `thinker-llm` slot. It reads the same `llm` entries as the talker through `categories`, and the registry sets its defaults:
 
 ```yaml
-frontend-backend-agent:
-  services:
-    llm: [nemotron-lightning]
-    thinker-llm: [nemotron-lightning]
-  categories:
-    thinker-llm: llm
-  settings:
-    thinker-llm:
-      nemotron-lightning:
-        enable_thinking: true
-        reasoning_budget: 1024
+pipecat:
+  examples:
+    frontend-backend-live:
+      services:
+        llm: [nemotron-lightning]
+        thinker-llm: [nemotron-super, nemotron-lightning]
+      categories:
+        thinker-llm: llm
+      settings:
+        thinker-llm:
+          nemotron-super:
+            temperature: 0.0
+            max_tokens: 4096
+            enable_thinking: true
+          nemotron-lightning:
+            temperature: 0.7
+            max_tokens: 4096
+            enable_thinking: true
+            reasoning_budget: 256
 ```
 
-## Adding a self-hosted service
+## Adding a Self-Hosted Service
 
-To configure a specific local model, check its Docker Compose file under [`docker/`](../../docker/) for the **service name**, **port**, and the **profile** that launches it, then point a catalog entry at that endpoint. For example, Nemotron ASR Streaming (English) is defined in [`docker/docker-compose.nemotron-asr.yaml`](../../docker/docker-compose.nemotron-asr.yaml):
+To configure a specific local model, check its Docker Compose file under [`docker/sidecars/`](../../docker/sidecars/) for the **service name**, **port**, and the **profile** that launches it, then point a catalog entry at that endpoint. For example, Nemotron ASR Streaming (English) is defined in [`docker/sidecars/docker-compose.nemotron-asr.yaml`](../../docker/sidecars/docker-compose.nemotron-asr.yaml):
 
 ```yaml
 services:
@@ -142,7 +167,7 @@ services:
     image: nvcr.io/nim/nvidia/nemotron-asr-streaming:1.4.0
     profiles:
       - generic-assistant/server
-      - frontend-backend-agent/server
+      - frontend-backend-live/server
     ports:
       - "50152:50052"   # host:container (gRPC)
     environment:
@@ -151,23 +176,24 @@ services:
 
 The matching entry under `server` points at that Compose service name and **container** port (`50052`). For host-native runs, the backend rewrites it to the published host port automatically. Here `nemotron-asr-streaming-english:50052` becomes `localhost:50152`.
 
-Every speech sidecar publishes its own host ports, so alternatives can run side by side and the Services tab switches between them. A new sidecar needs unused host ports in its Compose file and a matching row in `LOCAL_SPEECH_PORTS` in [`src/utils.py`](../../src/utils.py), which drives both the host rewrite and the readiness check.
+Every speech sidecar publishes its own host ports, so alternatives can run side by side and the Services tab switches between them. A gRPC speech sidecar needs unused host ports in its Compose file and a matching row in `LOCAL_SPEECH_PORTS` in [`src/nemotron_voice_agent/pipecat/runtime/utils.py`](../../src/nemotron_voice_agent/pipecat/runtime/utils.py), which drives both the host rewrite and the readiness check. HTTP-only speech sidecars use `_HOST_RUNTIME_PORT_OVERRIDES` for the host port and `health_path` on their catalog entry for readiness, as LLMs do.
 
-| Sidecar | gRPC host port | Health host port |
+| Sidecar | gRPC host port | HTTP host port |
 | --- | --- | --- |
 | `nemotron-asr-streaming-english` | `50152` | `9001` |
 | `nemotron-asr-streaming-multilingual` | `50252` | `9101` |
 | `parakeet-ctc-asr` | `50352` | `9201` |
 | `parakeet-rnnt-asr` | `50452` | `9301` |
+| `nemotron-transcribe` | — | `9002` |
 | `magpie-multilingual-tts-service` | `50151` | `9000` |
 | `chatterbox-tts-service` | `50251` | `9100` |
 | `magpie-zeroshot-tts-service` | `50351` | `9200` |
 
-When two containers serve the same model for different profiles, give them the same Compose network alias so one catalog entry covers both. Every NeMo-Speech.cpp variant answers on `nemo-speech`, and both single-GPU Lightning containers answer on `nvidia-llm-vllm`.
+When two containers serve the same model for different profiles, give them the same Compose network alias so one catalog entry covers both. Every NeMo-Speech.cpp ASR variant answers on `nemo-speech-asr`, every NeMo-Speech.cpp TTS container answers on `nemo-speech`, and both single-GPU Lightning containers answer on `nvidia-llm-vllm`.
 
-To run models locally for a **new example**, add your example's profile (e.g. `my-example/server`) to the relevant service(s) under `docker/`, add the app service with `SERVICE_RECIPE` in `docker-compose.yml`, and list the catalog keys under the example's `services` in `examples_registry.yaml`. See [Deployment Profiles](../01-getting-started.md#docker-based-deployment) for the profile list.
+To run models locally for a **new example**, add your example's profile (for example `my-example/server`) to the relevant service(s) under `docker/sidecars/`, add the app service with `SERVICE_RECIPE` in `docker/pipecat/docker-compose.yaml`, and list the catalog keys under `pipecat.examples.<example>.services` in `examples_registry.yaml`. Refer to [Deployment Profiles](../01-getting-started.md#docker-based-deployment) for the profile list.
 
-## Adding an NVIDIA Cloud service
+## Adding an NVIDIA Cloud Service
 
 Add `nvcf` to the matching `server` entry. Refresh the browser for host-run development, or restart the app container. `services.yaml` is bind-mounted.
 
@@ -201,4 +227,12 @@ server:
 
 ASR entries can set `speaker_diarization_supported: true` to show the **Diarization** control in the UI, and `speaker_diarization_max_speakers` to cap the speaker count. For details, refer to [Enable Speaker Labels](enable-speaker-labels.md).
 
-`streaming_url` is an optional self-hosted LLM field that points at a StreamingInput WebSocket. The Services tab shows a **Streaming Input** toggle for it when the example lists `streaming_input` under `capabilities`. For details, refer to [Configure LLM](configure-llm.md).
+`streaming_url` is an optional self-hosted LLM field that points at an OpenAI Realtime text session WebSocket. The Services tab shows a **Streaming Input** toggle for it when the example lists `streaming_input` under `capabilities`. For details, refer to [Configure LLM](configure-llm.md).
+
+## Frontend/Backend Live Backend Endpoints
+
+For the Live backend model, `api` defaults to `chat-completions`. Keep that default for the bundled NIM and vLLM recipes and for model profiles that require a reasoning budget or seed. Backend requests to the Responses API do not carry those two settings.
+
+Use `api: openai-responses` with an endpoint that honors `parallel_tool_calls: false`, streams the round's events, and reports output cutoffs with `response.incomplete`. The worker's default timeout is 45 seconds for the first event and 30 seconds between events. You can configure these limits under `core.backend.llm` or `core.backend.llm-agent.worker`.
+
+A top-level `api` on a `server` entry also applies to its NVIDIA Cloud variant. Set `api` inside `nvcf` to override it for that variant. The backend uses `NVIDIA_API_KEY` by default. For a catalog endpoint with its own credentials, set `api_key_env` to the name of the variable that holds the key.

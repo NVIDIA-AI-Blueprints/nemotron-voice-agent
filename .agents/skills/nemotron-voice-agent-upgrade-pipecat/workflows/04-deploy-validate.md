@@ -7,16 +7,16 @@ report DEFERRED with the recipe list left to validate.
 ## Step 1: Pick surface
 
 Validate at least one cloud-only recipe end-to-end, plus every example whose `pipeline.py` changed. Order by
-cost: `generic-assistant` (fast) → `omni-assistant`, `omni-assistant-subagents` → `frontend-backend-agent`,
+cost: `generic-assistant` (fast) → `omni-assistant`, `omni-assistant-subagents` → `frontend-backend-live`,
 `multilingual-assistant`.
 
 ## Step 2: Host-native smoke (fastest)
 
 ```bash
 test -f .env || cp .env.example .env   # NVIDIA_API_KEY
-uv sync --dev
+uv sync --locked
 uv run <entrypoint>                     # discover via EXAMPLE_SELECTION; confirm pipeline builds + binds
-cd client && npm ci && npm run build    # client must compile against the bumped @pipecat-ai/* + RTVI APIs
+cd clients/pipecat && npm ci && npm run build    # client must compile against the bumped @pipecat-ai/* + RTVI APIs
 ```
 
 Watch for server import/transport/runner/RTVI-setup errors and client `tsc`/build errors on renamed RTVI APIs.
@@ -34,12 +34,13 @@ Add `--profile tracing` for spans. Validate a websocket/on-prem path too if tran
 
 ## Step 4: Live session loop
 
-Per example (browser `client/` or benchmarking harness):
+Per example (browser `clients/pipecat/` or benchmarking harness):
 
 - **Connect**: start a WebRTC session and confirm the transport handshake (most version-sensitive: SmallWebRTC /
   serializer / runner).
 - **Exercise**: VAD/turn fires → ASR transcript → LLM response → TTS playback → RTVI messages render. Also
-  `omni_assistant_subagents` (subagent bus routing) and `frontend_backend_agent` (planner, tools, TTS filter).
+  `omni_assistant_subagents` (subagent bus routing) and
+  `frontend_backend_live` (talker replies, delegations, task cards).
 - **Observe**: server/Compose logs + browser console for frame exceptions, RTVI mismatches, transport drops,
   observer errors.
 - **Fix & re-run** (max 3/example): diagnose (query `pipecat-docs` MCP if unclear) → fix code/`.env` →

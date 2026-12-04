@@ -51,7 +51,7 @@ root `benchmark` dependency group (shared by every tool under
    Docker Compose, because `benchmark.py` and `simulate_concurrency.sh` run
    on the host, not inside the app container.
 
-2. Start the voice-agent server ([Docker compose](../../docs/01-getting-started.md) or `uv run python src/server.py`).
+2. Start the voice-agent server ([Docker compose](../../docs/01-getting-started.md) or `uv run nva-pipecat`).
 3. Add WAV files into `dataset/`. The benchmark cycles through them as the simulated user's utterances each turn. Prepare each file so the benchmark can time turns correctly:
 
    - **Record the query or reuse existing audio**, using generic queries or ones that match your specific use case.
@@ -59,10 +59,10 @@ root `benchmark` dependency group (shared by every tool under
    - **Trim all trailing silence from the end** (for example in Audacity). This is critical for the client-side latency measurement. The benchmark times from the end of the WAV to when the bot's response arrives, so the end of the file must coincide with the end of the spoken query. The scripts insert silence *between* files automatically, so do not pad the files yourself.
    - **Save as 16 kHz, mono, linear PCM (`int16`) WAV.** This matches the pipeline's input format.
 
-   If you do not trim the trailing silence, the client-side end-to-end latency is lower because the client keeps waiting through that silence before it starts measuring. The client-side E2E numbers are then wrong, but the **RTVI-based, server-reported metrics stay reliable** (`server_e2e`, `asr_ttfb`, `tts_ttfb`, and `llm_processing_time`) because they are measured at the server from the actual end-of-speech and turn events rather than from the end of the file. See [What it measures](#what-it-measures).
+   If you do not trim the trailing silence, the client-side end-to-end latency is lower because the client keeps waiting through that silence before it starts measuring. The client-side E2E numbers are then wrong, but the **RTVI-based, server-reported metrics stay reliable** (`server_e2e`, `asr_ttfb`, `tts_ttfb`, `llm_ttfat`, and `llm_processing_time`) because they use server-side pipeline events rather than the end of the file. Refer to [What it measures](#what-it-measures).
 
 `simulate_concurrency.sh` auto-dispatches `benchmark.py` through `uv run`
-when the root `pyproject.toml` is detected, so the commands below work
+when `pyproject.toml` is detected, so the commands below work
 straight from a fresh `uv sync --group benchmark`.
 
 ### Realtime Endpoint
@@ -124,7 +124,7 @@ while errors during session configuration remain fatal. Item-level failures do
 not end the session; the current turn records their details in its `error`
 metric while the response continues.
 
-### Prompt override for perf runs
+### Prompt Override for Performance Runs
 
 By default, `generic-assistant/server-perf` uses the same default prompt
 as the normal Generic Assistant server profile.
@@ -142,20 +142,19 @@ docker compose --profile generic-assistant/server-perf up -d
 This catalog defaults to `prompt_1000_tokens`. Available prompt entries are
 `prompt_200_tokens`, `prompt_1000_tokens`, and `prompt_5000_tokens`.
 
-## Reproducing the recommended scaling setup
+## Reproducing the Recommended Scaling Setup
 
 The recommended scaling setup uses four Blackwell GPUs with `1 GPU` for ASR,
 `1 GPU` for TTS, and `2 GPUs` for the `Nemotron 3.5 Lightning 30B` LLM.
 
 This setup is available as the dedicated Compose recipe
-`generic-assistant/server-perf`. It automatically applies the published
-scaling configuration:
+`generic-assistant/server-perf`. It applies the following settings. Do not assume they match the historical four-B200 reference run.
 
 - Generic Assistant inherits the existing `nemotron-lightning` default from
   [`examples_registry.yaml`](../../examples_registry.yaml)
-- `nvidia-llm`: `NIM_MODEL_PROFILE=vllm-nvfp4-tp2-pp1-18.0`, GPUs `2,3`, alias
+- `nvidia-llm-perf`: `NIM_MODEL_PROFILE=vllm-nvfp4-tp2-pp1-18.0`, GPUs `2,3`, alias
   `nvidia-llm`
-- `nemotron-asr-streaming-english`:
+- `nemotron-asr-streaming-english-perf`:
   `NIM_TAGS_SELECTOR=type=en-US,mode=str,batch_size=128`, GPU `0`, alias
   `nemotron-asr-streaming-english`
 - `magpie-multilingual-tts-service-perf`:
@@ -165,10 +164,7 @@ scaling configuration:
   `USE_SILERO_VAD_TURN_DETECTION=true`, `SILERO_VAD_STOP_SECS=0.5`,
   `AUDIO_OUT_10MS_CHUNKS=40`
 
-> **Hardware-specific profile:** `vllm-nvfp4-tp2-pp1-18.0` was selected from
-> `list-model-profiles` and benchmarked on two NVIDIA RTX PRO 6000 Blackwell
-> GPUs. The checked-in pin is an RTX PRO 6000 benchmark baseline, not a portable
-> recommendation. Before running this performance recipe on any other hardware,
+> **Hardware-specific profile:** The repository history records that `vllm-nvfp4-tp2-pp1-18.0` was selected on two NVIDIA RTX PRO 6000 Blackwell GPUs. The profile comparison is not included in the checkout. Treat the pin as hardware-specific. Before running this performance recipe on any other hardware,
 > including H100, replace the pin by following these steps:
 >
 > 1. Run `list-model-profiles` with the deployed image on the actual LLM GPUs.
@@ -186,31 +182,48 @@ scaling configuration:
 > and [environment variable](https://docs.nvidia.com/nim/large-language-models/latest/reference/environment-variables.html)
 > documentation.
 
-Deploy it with:
+1. Set `NVIDIA_API_KEY` in the repository's `.env`.
+2. [Log in to the NGC registry](../../docs/01-getting-started.md#log-in-to-the-ngc-registry).
+3. Start the benchmark recipe from the repository root. Do not start a browser recipe alongside it.
 
-```bash
-docker compose --profile generic-assistant/server-perf up -d
-```
+   ```bash
+   docker compose --profile generic-assistant/server-perf up -d
+   ```
 
-After the stack is healthy, run the sweep from this directory:
+4. Check service status with `docker compose --profile generic-assistant/server-perf ps`. Wait for the model services to finish loading.
+5. Change to `benchmarking_tools/scaling-perf`.
+6. Run a single-client smoke test. Pass `--skip-bot-intro` because this recipe disables the welcome message. Use `--insecure` only for the local server's self-signed certificate.
 
-```bash
-./simulate_concurrency.sh --clients "1 2 4 8 16" --insecure
-```
+   ```bash
+   uv run python3 benchmark.py --protocol rtvi --skip-bot-intro --insecure
+   ```
+
+7. Run the sweep.
+
+   ```bash
+   ./simulate_concurrency.sh --protocol rtvi --clients "1 2 4 8 16" --skip-bot-intro --insecure
+   ```
+
+8. Return to the repository root.
+9. Stop the benchmark recipe.
+
+   ```bash
+   docker compose --profile generic-assistant/server-perf down
+   ```
 
 ## Run
 
-From this directory:
+Run these examples from this directory. The RTVI commands target a local server that sends a welcome message, even when `OPENAI_REALTIME_WS_URL` is set. For `generic-assistant/server-perf`, use the smoke test and sweep above.
 
 ```bash
 # Single RTVI client (1 process)
-uv run python3 benchmark.py --insecure
+uv run python3 benchmark.py --protocol rtvi --insecure
 
 # Concurrent RTVI run (4 parallel processes, single concurrency level)
-./simulate_concurrency.sh --clients 4 --insecure
+./simulate_concurrency.sh --protocol rtvi --clients 4 --insecure
 
 # RTVI scaling sweep (one run per concurrency level, cooldown between levels)
-./simulate_concurrency.sh --clients "1 2 4 8 16" --insecure
+./simulate_concurrency.sh --protocol rtvi --clients "1 2 4 8 16" --insecure
 
 # Single Realtime client
 uv run python3 benchmark.py --protocol realtime --ws-url "$OPENAI_REALTIME_WS_URL"
@@ -248,7 +261,7 @@ wrapper and `benchmark.py` unless the description states otherwise:
 
 `Ctrl-C` is graceful — workers stop, partial results stay on disk.
 
-## Output layout
+## Output Layout
 
 **Where to look first:** open `results.txt` for `simulate_concurrency.sh` runs
 (single-level or sweeps). For direct `uv run python3 benchmark.py` runs, check
@@ -284,7 +297,7 @@ perf_suite_<timestamp>/
     └── client_<i>_<unix_ms>/...
 ```
 
-## What it measures
+## What It Measures
 
 Per-client (the core target of this tool):
 
@@ -294,18 +307,38 @@ Per-client (the core target of this tool):
 - **audio glitch** detection — flagged when the output buffer underruns
   (i.e. the player would have to insert silence to keep up).
 
-Pulled from the server over RTVI (each value is reported per turn,
-weighted-averaged across all turns/clients in a run):
+Pulled from the server over RTVI (each metric is weighted-averaged by sample
+count across all clients in a run):
 
 | Metric | Meaning |
 |--------|---------|
-| `llm_ttft` | Time-to-first-token from the LLM |
+| `llm_ttfb` | Time from the LLM request to the first LLM output, including reasoning output |
+| `llm_thinking_time` | Time between the first LLM output and first answer token |
+| `llm_ttfat` | Time from the LLM request to the first answer token, or to the start of a tool call (`llm_ttfb` plus thinking time) |
 | `tts_ttfb` | Time-to-first-byte from the TTS |
+| `tts_leading_silence` | Silence before the first audible sample in the TTS response |
+| `tts_ttfa` | Time from the TTS request to the first playable audio |
 | `asr_ttfb` | Time-to-first-byte from the ASR |
 | `server_e2e` | Server-side end-to-end (user-stop → first bot speech) |
-| `vad_smart_turn` | VAD + smart-turn analyzer time |
+| `turn_taking_latency` | Time from the acoustic VAD-stop signal to the LLM request, including ASR finalization and whichever turn strategy is configured |
+| `text_aggregation` | Time from the first LLM token to the first complete sentence sent to TTS |
 | `llm_processing_time` | LLM end-to-end (request → final token) |
 | `llm_tokens_per_sec` | Completion tokens / `llm_processing_time` |
+
+The LLM metrics (`llm_ttfb`, `llm_ttfat`, `llm_processing_time`, and
+`llm_tokens_per_sec`) have one sample per LLM request, not one per user turn.
+A turn that calls a tool makes two LLM requests, so it adds two samples to each
+LLM metric: one for the tool call and one for the follow-up answer.
+`llm_ttfb` and `llm_ttfat` are both counted per LLM request. The
+`llm_thinking_time` and `tts_leading_silence` columns use Pipecat's direct
+breakdown fields rather than recomputing differences between independently
+aggregated samples. Existing result files that use the former `llm_ttft` key
+remain readable. To measure latency per user turn, use `server_e2e`.
+Speech-to-speech LLM services do not report `llm_ttfat`.
+Pipecat's RTVI token-usage entries do not include a processor identity, so
+`llm_tokens_per_sec` pairs each usage record with the next LLM processing
+record. It is reliable for the benchmark's single-LLM Generic Assistant path.
+Do not treat it as per-model throughput in a pipeline with multiple LLMs.
 
 The Nemotron Realtime gateway maps Pipecat token accounting to the standard
 `response.done.response.usage` object. It also places response-scoped server

@@ -1,9 +1,9 @@
 ---
 name: nemotron-voice-agent-upgrade-pipecat
-description: Upgrade the Nemotron Voice Agent to a new Pipecat (pipecat-ai) version. Reads release notes for every release in range, diffs old vs new, discovers every example pipeline and Pipecat call site, implements changes, then runs multi-agent gap analysis until clean. Generic across Pipecat versions.
-version: "2.3.1"
+description: Upgrade the Nemotron Voice Agent to a new Pipecat (pipecat-ai) version. Use when bumping pipecat-ai or the Pipecat browser client packages, or migrating this repository's pipelines to changed Pipecat APIs. Reads release notes for every release in range, diffs old vs new, discovers every example pipeline and Pipecat call site, implements changes, then runs multi-agent gap analysis until clean. Not for deploying the stack or changing `.env`, catalogs, or prompts (use nemotron-voice-agent-deploy), or for bumping non-Pipecat dependencies.
 license: CC-BY-4.0 AND Apache-2.0
 metadata:
+  version: "2.4.0"
   author: NVIDIA Voice Agent Team <nemotron-voice-agent@nvidia.com>
   tags: [upgrade, migration, pipecat, voice-agent, nemotron]
 ---
@@ -14,7 +14,7 @@ Autonomously migrate this repo to a new `pipecat-ai` version. Repo root is the w
 
 ## When to Use This Skill
 
-Use this skill to migrate this repository to a new `pipecat-ai` version. It reads the release notes for every release in range, diffs old vs new across the Python (`pyproject.toml`/`uv.lock`) and client (`client/package.json`) surfaces, updates every example pipeline and Pipecat call site in lockstep, and runs the gap-analysis loop until validation is clean.
+Use this skill to migrate this repository to a new `pipecat-ai` version. It reads the release notes for every release in range, diffs old vs new across the Python (`pyproject.toml`/`uv.lock`) and client (`clients/pipecat/package.json`) surfaces, updates every example pipeline and Pipecat call site in lockstep, and runs the gap-analysis loop until validation is clean.
 
 Do not use this skill to deploy the stack or change `.env`, catalogs, or prompts (use `nemotron-voice-agent-deploy`), or to bump non-Pipecat dependencies.
 
@@ -35,7 +35,7 @@ package and reads each one's own release notes:
 
 - **Server (Python)** in `pyproject.toml`/`uv.lock`: every `pipecat*` dependency (for example, `pipecat-ai-subagents`,
   `pipecat-ai-flows`, …).
-- **Client (npm)** in `client/package.json`: every `@pipecat-ai/*` dependency (for example, `client-js`, `client-react`,
+- **Client (npm)** in `clients/pipecat/package.json`: every `@pipecat-ai/*` dependency (for example, `client-js`, `client-react`,
   `*-transport`, …).
 
 Extras and every dependency change are derived from these notes and the lockfiles. Nothing about specific
@@ -70,18 +70,16 @@ signatures, trust the actual installed or new source. Use the MCP for intent and
   the installed package and new source. Pipecat reorganizes its module tree between versions.
 - **Generic**: works for any transition. Discover changes and hardcode nothing.
 - **Examples are the unit of work**: 5 examples (`generic`, `multilingual`, `omni_assistant`,
-  `omni_assistant_subagents`, `frontend_backend_agent`), each with its own `pipeline.py`. One agent per example + one
-  cross-cutting agent for `src/examples/shared/` and `src/server.py`.
+  `omni_assistant_subagents`, `frontend_backend_live`), each with its own `pipeline.py`. One
+  agent per example + one cross-cutting agent for `src/nemotron_voice_agent/pipecat/shared/` and `src/nemotron_voice_agent/pipecat/runtime/server.py`.
 - **Custom service subclasses require parent-API review**: explicitly inspect
-  `src/examples/shared/nvidia_word_tts.py` (`NvidiaWordTTSService`) and
-  `src/examples/omni_assistant/nvidia_omni_multimodal_service.py`, plus the downstream
-  `SubagentsSpeakerOmniService` in
-  `src/examples/omni_assistant_subagents/subagents/speaker/agent.py`. Diff their upstream
-  parent services before validating overrides, lifecycle methods, settings, frames, and
-  private compatibility contracts.
+  `src/nemotron_voice_agent/pipecat/shared/nvidia_word_tts.py` (`NvidiaWordTTSService`) and `SubagentsSpeakerOmniService` in
+  `src/nemotron_voice_agent/pipecat/examples/omni_assistant_subagents/subagents/speaker/agent.py`, which subclasses Pipecat's
+  `NvidiaOmniLLMService`. Diff their upstream parent services before validating overrides, lifecycle methods,
+  settings, frames, and private compatibility contracts.
 - **Server + client move together (RTVI contract)**: the RTVI wire protocol couples the Python server to the
-  `@pipecat-ai/*` client packages, so they must be upgraded in lockstep. Bump `client/package.json` to versions
-  compatible with the target `pipecat-ai`, migrate `client/src/` RTVI usage (renamed events/messages), and gate
+  `@pipecat-ai/*` client packages, so they must be upgraded in lockstep. Bump `clients/pipecat/package.json` to versions
+  compatible with the target `pipecat-ai`, migrate `clients/pipecat/src/` RTVI usage (renamed events/messages), and gate
   on `npm` lint+build. Discover the client packages and do not assume which exist.
 - **Iterative convergence**: gap analysis loops until a pass finds zero gaps.
 - **Validation gates**: `uv sync`, import smoke tests, `ruff`, `pytest`, Compose deploy. Human input only for

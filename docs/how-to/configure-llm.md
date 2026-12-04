@@ -10,22 +10,22 @@ Models are declared in the root [`services.yaml`](../../services.yaml), and each
 
 ## Models
 
-Five models back the examples. Each is served by the self-hosted Compose service(s) below. Nemotron 3.5 Lightning, Nemotron 3.5 Bolt E4B, and Nemotron 3 Nano Omni are also available from the cloud catalog with no sidecar. Nemotron 3.5 Super VL is self-hosted only, and the examples use it as a text LLM. Nemotron 3.5 Bolt 74B is self-hosted on single-GPU hosts only, and the examples use it as a text LLM.
+Five models back the examples. Each is served by the self-hosted Compose service(s) below. Nemotron 3.5 Lightning, Nemotron 3.5 Super VL, Nemotron 3.5 Bolt E4B, and Nemotron 3 Nano Omni are also available from the cloud catalog with no sidecar. The examples use Nemotron 3.5 Super VL as a text LLM. Nemotron 3.5 Bolt 74B is self-hosted on single-GPU hosts only, and the examples use it as a text LLM.
 
 | Model | Self-hosted compose service | Modelcard |
 |-------|-----------------------------|-----------|
-| **Nemotron 3.5 Lightning 30B A3B**: fast, efficient text LLM | [`docker-compose.nemotron35-lightning-nim.yaml`](../../docker/docker-compose.nemotron35-lightning-nim.yaml) (NIM), [`docker-compose.nemotron35-lightning.yaml`](../../docker/docker-compose.nemotron35-lightning.yaml) (vLLM) | [modelcard](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b/modelcard) |
-| **Nemotron 3.5 Super VL 120B A12B**: higher-capability alternative for complex tasks, available self-hosted | [`docker-compose.nemotron35-super-vl.yaml`](../../docker/docker-compose.nemotron35-super-vl.yaml) (`nemotron-35-super-vl` NIM, `nemotron-35-super-vl-vllm` vLLM) | [Hugging Face](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4) |
-| **Nemotron 3.5 Bolt 74B A9B**: higher-capability alternative, available self-hosted on single-GPU hosts only | [`docker-compose.nemotron35-bolt.yaml`](../../docker/docker-compose.nemotron35-bolt.yaml) (`nemotron-35-bolt-vllm` vLLM) | [Hugging Face](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB) |
-| **Nemotron 3.5 Bolt E4B**: compact conversational and tool-calling small language model (SLM) with a low time to first token (TTFT), 8B total and 4B effective | [`docker-compose.nemotron35-bolt-e4b.yaml`](../../docker/docker-compose.nemotron35-bolt-e4b.yaml) (`nemotron-35-bolt-e4b` NIM, `nemotron-35-bolt-e4b-vllm` vLLM) | [modelcard](https://build.nvidia.com/nvidia/nemotron-3.5-bolt-e4b) |
-| **Nemotron 3 Nano Omni 30B A3B**: audio-input model that does ASR and the LLM in one, used by the Omni examples | [`docker-compose.nemotron3-omni-nim.yaml`](../../docker/docker-compose.nemotron3-omni-nim.yaml) (NIM), [`docker-compose.nemotron3-omni.yaml`](../../docker/docker-compose.nemotron3-omni.yaml) (vLLM) | [modelcard](https://build.nvidia.com/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning) |
+| **Nemotron 3.5 Lightning 30B A3B**: fast, efficient text LLM | [`docker-compose.nemotron35-lightning-nim.yaml`](../../docker/sidecars/docker-compose.nemotron35-lightning-nim.yaml) (NIM), [`docker-compose.nemotron35-lightning.yaml`](../../docker/sidecars/docker-compose.nemotron35-lightning.yaml) (vLLM), [`docker-compose.dynamo-lightning.yaml`](../../docker/sidecars/docker-compose.dynamo-lightning.yaml) (NVIDIA Dynamo) | [modelcard](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b/modelcard) |
+| **Nemotron 3.5 Super VL 120B A12B**: higher-capability alternative for complex tasks | [`docker-compose.nemotron35-super-vl.yaml`](../../docker/sidecars/docker-compose.nemotron35-super-vl.yaml) (`nemotron-35-super-vl` NIM, `nemotron-35-super-vl-vllm` vLLM) | [Hugging Face](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4) |
+| **Nemotron 3.5 Bolt 74B A9B**: higher-capability alternative, available self-hosted on single-GPU hosts only | [`docker-compose.nemotron35-bolt.yaml`](../../docker/sidecars/docker-compose.nemotron35-bolt.yaml) (`nemotron-35-bolt-vllm` vLLM) | [Hugging Face](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB) |
+| **Nemotron 3.5 Bolt E4B**: compact conversational and tool-calling small language model (SLM) with a low time to first token (TTFT), 8B total and 4B effective | [`docker-compose.nemotron35-bolt-e4b.yaml`](../../docker/sidecars/docker-compose.nemotron35-bolt-e4b.yaml) (`nemotron-35-bolt-e4b` NIM, `nemotron-35-bolt-e4b-vllm` vLLM) | [modelcard](https://build.nvidia.com/nvidia/nemotron-3.5-bolt-e4b) |
+| **Nemotron 3 Nano Omni 30B A3B**: audio-input model that does ASR and the LLM in one, used by the Omni examples | [`docker-compose.nemotron3-omni-nim.yaml`](../../docker/sidecars/docker-compose.nemotron3-omni-nim.yaml) (NIM), [`docker-compose.nemotron3-omni.yaml`](../../docker/sidecars/docker-compose.nemotron3-omni.yaml) (vLLM) | [modelcard](https://build.nvidia.com/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning) |
 
 Each model is exposed as one or more **catalog keys** in `services.yaml`:
 
 | Model | Catalog keys |
 |-------|--------------|
-| Nemotron 3.5 Lightning | `nemotron-lightning` |
-| Nemotron 3.5 Super VL | `nemotron-super` (self-hosted only) |
+| Nemotron 3.5 Lightning | `nemotron-lightning`, `nemotron-lightning-dynamo` (NVIDIA Dynamo) |
+| Nemotron 3.5 Super VL | `nemotron-super` |
 | Nemotron 3.5 Bolt 74B | `nemotron-bolt-74b` (self-hosted single-GPU only) |
 | Nemotron 3.5 Bolt E4B | `nemotron-bolt-4b` |
 | Nemotron 3 Nano Omni | `nemotron-omni-nvfp4` |
@@ -38,8 +38,8 @@ The multilingual assistant exposes only locales supported by the selected ASR, T
 
 | Built-in LLM | Supported language bases |
 | --- | --- |
-| Nemotron 3.5 Lightning (`nemotron-lightning`) | English (`en`), German (`de`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`) |
-| Nemotron 3.5 Super VL (`nemotron-super`, self-hosted) | English (`en`), German (`de`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`), Chinese (`zh`) |
+| Nemotron 3.5 Lightning (`nemotron-lightning`, `nemotron-lightning-dynamo`) | English (`en`), German (`de`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`) |
+| Nemotron 3.5 Super VL (`nemotron-super`) | English (`en`), German (`de`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`), Chinese (`zh`) |
 | Nemotron 3.5 Bolt 74B (`nemotron-bolt-74b`, self-hosted single-GPU) | English (`en`), German (`de`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`) |
 | Nemotron 3.5 Bolt E4B (`nemotron-bolt-4b`) | English (`en`), German (`de`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`) |
 
@@ -47,16 +47,17 @@ The source of truth for the built-in capability metadata is the NVIDIA [Nemotron
 
 > **Known limitation (Japanese and Chinese on single-GPU).** Magpie TTS on NeMo-Speech.cpp does not advertise `ja-JP` or `zh-CN`. On `multilingual-assistant/single-gpu`, Voice Settings does not show Japanese or Chinese with any built-in LLM, including Nemotron 3.5 Bolt E4B and Nemotron 3.5 Bolt 74B.
 
-> **Multilingual conversation quality.** Nemotron 3.5 Lightning's conversation quality is weaker in some languages. For multilingual deployments where language fidelity matters, start the **Nemotron 3.5 Super VL** sidecar (see [Run Nemotron 3.5 Super VL](#run-nemotron-35-super-vl)) and select `nemotron-super` in the Services tab. The Generic and Multilingual assistants list it after Lightning. It stays more reliably in the target language and reads more naturally across languages.
+> **Multilingual conversation quality.** Nemotron 3.5 Lightning's conversation quality is weaker in some languages. For multilingual deployments where language fidelity matters, use **Nemotron 3.5 Super VL** on NVIDIA Cloud or start its sidecar (see [Run Nemotron 3.5 Super VL](#run-nemotron-35-super-vl)) and select `nemotron-super` in the Services tab. The Generic and Multilingual assistants list it after Lightning. It stays more reliably in the target language and reads more naturally across languages.
 
 ## Hardware Requirements and Deployment Configs
 
-You can self-host the LLM two ways, and the repo wires the right one per profile:
+You can self-host the LLM three ways, and the repo wires the right one per profile:
 
 - **NIM** (`nvidia-llm`, `nvidia-llm-omni`, `nemotron-35-super-vl`, `nemotron-35-bolt-e4b`): a prebuilt, optimized inference microservice with automatic, hardware-aware model-profile selection. It is used by `*/server` recipes.
 - **vLLM** (`nvidia-llm-vllm*`, `nvidia-llm-vllm-omni`, `nemotron-35-super-vl-vllm`, `nemotron-35-bolt-vllm`, `nemotron-35-bolt-e4b-vllm`): serves weights directly. The `*/single-gpu` recipes select the serving precision automatically from the host and GPU.
+- **NVIDIA Dynamo** (`dynamo-frontend`, `dynamo-lightning-worker`): routes requests from a frontend to vLLM workers. It is used by the `*/dynamo` recipes. Refer to [Run Nemotron 3.5 Lightning on NVIDIA Dynamo](#run-nemotron-35-lightning-on-nvidia-dynamo).
 
-Both expose the same OpenAI-compatible API, so the pipeline and the request tuning below behave identically against either.
+All three expose the same OpenAI-compatible API, so the pipeline and the request tuning below behave identically against each of them.
 
 > Check the [NIM for LLMs support matrix](https://docs.nvidia.com/nim/large-language-models/latest/reference/support-matrix.html) for cascaded models and the [NIM for VLMs support matrix](https://docs.nvidia.com/nim/vision-language-models/2.0.4-variant/support-matrix.html) for Omni before choosing a profile.
 
@@ -84,6 +85,8 @@ The `*/single-gpu` vLLM services select the model checkpoint and precision from 
 | Bolt E4B on DGX Spark or Jetson Thor | BF16 with NVFP4 DFlash | Free unified memory minus headroom, capped at `0.75`. Requires at least 24 GiB usable. On Thor, FlashInfer compiles one kernel at a time (`MAX_JOBS=1`). | Bolt E4B + ASR + TTS -> `0`, Lightning scaled to zero |
 | Bolt E4B on Hopper, Ada, or Ampere (SM80+) | BF16 | Free VRAM minus headroom, capped at `0.90`. Requires at least 24 GiB usable. | Bolt E4B + ASR + TTS -> `0`, Lightning scaled to zero |
 
+The `frontend-backend-live/single-gpu` recipe runs Lightning in its own service, `nvidia-llm-vllm-lightning-frontend-backend`, on vLLM's Model Runner V1 (`VLLM_USE_V2_MODEL_RUNNER: "0"`). On a Blackwell workstation or DGX Spark, it serves NVFP4 without DFlash or DSpark.
+
 These values are startup checks used by the planner, not guarantees that every workload will fit. Model weights, KV cache, speech services, context length, and concurrency must all fit within the selected budget.
 
 Server recipes use model-specific NIM profiles and scaling controls instead of the single-GPU VRAM planner. Standard `*/server` services leave `NIM_MODEL_PROFILE` unset so NIM automatically chooses a compatible profile for the visible GPU. The dedicated `generic-assistant/server-perf` benchmark instead pins an NVFP4 TP2 profile for two Blackwell LLM GPUs.
@@ -101,7 +104,7 @@ Update each service's `device_ids` under `deploy.resources.reservations.devices`
 
 ### Run Nemotron 3.5 Super VL
 
-Super VL is an optional sidecar. It is not part of any example profile, so add its profile next to the example's. Lightning stays the default LLM; select `nemotron-super` in the Services tab to use Super.
+Super VL is available from NVIDIA Cloud (`nemotron-super` with `NVIDIA_API_KEY` set) and as a self-hosted sidecar. The `frontend-backend-live/server` recipe starts the server NIM for its backend. For the other examples, the sidecar is optional, so add its profile next to the example's. Lightning stays their default LLM; select `nemotron-super` in the Services tab to use Super.
 
 ```bash
 # Server: NIM on GPUs 1 and 2. Lightning can keep running on GPU 0.
@@ -155,6 +158,52 @@ The single-GPU vLLM service and the server NIM read the **Reasoning Budget** fro
 
 **Conversational Mode** is a setting of the `nemotron-bolt-4b` settings profile, not of the service. It is on by default for every Bolt E4B endpoint, including NVIDIA Cloud, the server NIM, and the single-GPU service. Turn it off for a session in the Services tab. The model's own chat template defaults it to off, so a client that calls the endpoint directly gets it off unless the request sets `chat_template_kwargs.conversational_mode`.
 
+### Run Nemotron 3.5 Lightning on NVIDIA Dynamo
+
+[NVIDIA Dynamo](https://docs.nvidia.com/dynamo/) is an open source inference framework that serves an engine such as vLLM behind one OpenAI-compatible frontend. The frontend routes each request to one of several engine workers, so you can scale the LLM across GPUs and hosts without changing the pipeline. When a worker stops, its in-flight chat completions move to another worker.
+
+The `generic-assistant/dynamo` and `multilingual-assistant/dynamo` recipes serve Lightning with Dynamo and pair it with the ASR and TTS NIMs from the matching `/server` recipe. The `dynamo-frontend` service routes requests to the vLLM workers, and the recipe starts one worker, `dynamo-lightning-worker`, on GPU `0`. The workers register through file-based discovery on the shared `dynamo_kv` volume, so the recipe needs no etcd or NATS.
+
+Leave `SERVICE_RECIPE` unset or set it to `auto` in `.env`. Start one recipe. The following command starts the Generic Assistant. To use the Multilingual Assistant, substitute `multilingual-assistant/dynamo`.
+
+```bash
+docker compose --profile generic-assistant/dynamo up -d
+```
+
+Each worker runs with `--endpoint-types chat,realtime`, so one engine serves chat completions at `http://dynamo-frontend:8000/v1` and OpenAI Realtime text sessions at `ws://dynamo-frontend:8000/v1/realtime`. The `nemotron-lightning-dynamo` entry declares them as its `base_url` and `streaming_url`. With **Streaming Input** off, the pipeline sends chat completions. With it on, `NvidiaStreamingLLMService` streams ASR updates into the session as prefill, as it does for the [vLLM services](#deployment-tuning-parameters). The Multilingual Assistant has no **Streaming Input**, so it always sends chat completions.
+
+- **Image.** `docker/sidecars/dynamo/Dockerfile` installs a pinned `ai-dynamo` nightly on top of `vllm/vllm-openai`. Realtime text sessions with function tools are not in a Dynamo release yet. Change `DYNAMO_VERSION` and the image tag in `docker/sidecars/docker-compose.dynamo-lightning.yaml` together.
+- **Supported GPUs.** The worker runs on Ada (compute capability 8.9), Hopper, and Blackwell GPUs. On other GPUs, it exits with `Unsupported GPU compute capability for the Dynamo recipe`.
+- **GPU memory.** The ASR and TTS NIMs share GPU `0`, so the worker takes a `0.45` share of GPU memory. The LLM needs about 28 GB, so the default share needs a GPU with at least 64 GB. Change `GPU_MEMORY_UTILIZATION` in the worker's `environment` to change the share.
+- **Routing.** The frontend spreads requests across the workers in turn (`--router-mode round-robin`). Each realtime session stays on the worker that it starts on. Dynamo supports only `round-robin` and `random` for realtime sessions so far ([ai-dynamo/dynamo#10320](https://github.com/ai-dynamo/dynamo/issues/10320)). When a worker stops, `--migration-limit 2` moves its in-flight chat completions to another worker.
+- **Multi-speaker mode.** Dynamo does not accept `response_format` in `chat_completion_options` yet, so multi-speaker mode works only with **Streaming Input** off.
+- **Startup.** Wait for `dynamo-frontend` and the ASR and TTS NIMs to show `healthy`. Before connecting, [verify the self-hosted Dynamo model in the Services tab](../01-getting-started.md#deployment-steps). The app can offer NVIDIA Cloud services while the local models start.
+
+#### Add Dynamo Workers
+
+Each worker is one container on its own GPUs. To add one, create `docker-compose.override.yaml` in the repository root. Docker Compose merges it into every `docker compose` command. Each entry extends the stock worker and sets its GPU and memory share. The `!override` tag replaces the stock GPU list and needs Docker Compose 2.24.4 or later.
+
+```yaml
+services:
+  dynamo-lightning-worker-1:
+    extends:
+      file: docker/sidecars/docker-compose.dynamo-lightning.yaml
+      service: dynamo-lightning-worker
+    environment:
+      GPU_MEMORY_UTILIZATION: "0.9"
+    deploy:
+      resources:
+        reservations:
+          devices: !override
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+```
+
+Repeat the entry with a new name and GPU for each worker, then run `docker compose --profile generic-assistant/dynamo up -d`. The worker registers with the frontend when its model is loaded. Confirm the count with `curl -s localhost:18005/v1/models/nvidia/nemotron-3.5-lightning-30b-a3b/ready`. The response counts each worker once per endpoint type, chat and realtime, so two workers report `"workers":4`.
+
+Workers on other hosts need a discovery service that spans hosts. Run etcd, and set `DYN_DISCOVERY_BACKEND=etcd` and `ETCD_ENDPOINTS` on the frontend and every worker, and `DYN_TCP_RPC_HOST` to each worker's routable address. Refer to the [Dynamo runtime configuration](https://docs.nvidia.com/dynamo/reference/components/runtime-configuration). To run Dynamo on Kubernetes, refer to the [Dynamo Kubernetes installation guide](https://docs.nvidia.com/dynamo/kubernetes-deployment/start-here/installation-guide).
+
 ### Deployment Tuning Parameters
 
 Single-GPU Compose services select precision and VRAM utilization automatically. Use `.env` only for the optional headroom or utilization override. Standard NIM Server deployments also use hardware-aware automatic profile selection. Only specialized recipes such as `server-perf` pin a profile. For Server deployments, the stock Compose files expose only the NIM settings shown as environment variables below. Use a Compose override for controls that the stock files fix or omit.
@@ -172,13 +221,17 @@ Single-GPU Compose services select precision and VRAM utilization automatically.
 
 **Lightning vLLM sizing (`nvidia-llm-vllm-lightning`).** The Single-GPU service loads `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` on every supported GPU. Blackwell workstations, DGX Spark, and Jetson Thor serve native NVFP4. Hopper and Ada serve the same checkpoint as W4A16 through Marlin (`--quantization modelopt_fp4`).
 
-**Streaming input.** The Lightning vLLM service also serves a text StreamingInput WebSocket at `ws://nvidia-llm-vllm:8000/v1/streaming-session`, next to chat completions. The single-GPU Super VL service (`nemotron-35-super-vl-vllm`), the Bolt 74B service (`nemotron-35-bolt-vllm`), and the Bolt E4B service (`nemotron-35-bolt-e4b-vllm`) serve the same endpoint on their own ports. The single-GPU `nemotron-lightning`, `nemotron-super`, `nemotron-bolt-74b`, and `nemotron-bolt-4b` entries declare it as `streaming_url`. When an example lists `streaming_input` under `capabilities` in `examples_registry.yaml`, each of those cards shows a **Streaming Input** toggle, and turning it on sends the session to that URL. The Generic Assistant then prefills every ASR update while the user speaks, so the answer starts from a warm KV cache. The toggle appears only for self-hosted vLLM entries with a `streaming_url`.
+**Streaming input.** The Lightning vLLM service also serves OpenAI Realtime text sessions at `ws://nvidia-llm-vllm:8000/v1/realtime`, next to chat completions. The single-GPU Super VL service (`nemotron-35-super-vl-vllm`), the Bolt 74B service (`nemotron-35-bolt-vllm`), and the Bolt E4B service (`nemotron-35-bolt-e4b-vllm`) serve the same endpoint on their own ports. The single-GPU `nemotron-lightning`, `nemotron-super`, `nemotron-bolt-74b`, and `nemotron-bolt-4b` entries declare it as `streaming_url`. When an example lists `streaming_input` under `capabilities` in `examples_registry.yaml`, each of those cards shows a **Streaming Input** toggle, and turning it on sends the session to that URL. The toggle appears for supported self-hosted entries with a `streaming_url`, including [Dynamo](#run-nemotron-35-lightning-on-nvidia-dynamo). Streaming Input sends text to the model sidecar. It does not connect a voice client to the app's [Realtime gateway](use-realtime-gateway.md) or [Live gateway](use-live-gateway.md). With Streaming Input enabled, the sidecar does not stream reasoning text.
+
+With streaming ASR, the Generic Assistant sends partial transcripts to the LLM, which can start processing the prompt while the user speaks. Whole-turn Transcribe sends its first transcript after the user finishes speaking. If early prefill fails, the assistant sends the turn text when it commits the turn.
 
 The streaming server holds the latest word until another word arrives or the turn commits. If an ASR correction changes previously queued prompt tokens, the engine request restarts with the updated prompt. Voice activity detection (VAD) stopping does not guarantee that prefill is complete: final ASR updates or pending chunks can still require processing.
 
+The sessions follow the text protocol of [NVIDIA Dynamo](#run-nemotron-35-lightning-on-nvidia-dynamo), so `NvidiaStreamingLLMService` connects to either server. **Max Tokens** maps to `max_output_tokens`. The OpenAI Realtime protocol caps a finite limit at 4096, so a larger or empty **Max Tokens** is sent as `inf`. The other LLM settings, such as **Temperature**, **Reasoning**, and **Reasoning Budget**, and the multi-speaker `response_format` travel in the `session.chat_completion_options.update` extension. Reasoning text is not streamed, only the answer and tool calls.
+
 **Omni vLLM sizing (`nvidia-llm-vllm-omni`).** The Single-GPU service selects NVFP4, FP8, or BF16 from the supported GPU compute capability. On DGX Spark and Jetson Thor, it also caps free memory using the host's `MemAvailable` value before calculating utilization. Increase `VLLM_VRAM_HEADROOM_MIB` when more memory must remain available for TTS or the system.
 
-**Pick a NIM model profile.** Standard `*/server` leaves `NIM_MODEL_PROFILE` unset, and NIM chooses a compatible profile from the detected GPU and manifest. Use `NIM_MODEL_PROFILE` only for an explicitly pinned custom deployment. The `server-perf` recipe pins `vllm-nvfp4-tp2-pp1-18.0`, selected and benchmarked on two RTX PRO 6000 Blackwell GPUs. This is an RTX PRO 6000 benchmark baseline, not a portable recommendation. Before running the recipe on another target such as H100, list profiles using the deployed image and actual GPU assignment, benchmark compatible TP2 candidates for TTFT, inter-token latency, and throughput per GPU, then replace the pin with the winner's exact ID or full description. Leave the variable unset when portability is preferred.
+**Pick a NIM model profile.** Standard `*/server` leaves `NIM_MODEL_PROFILE` unset, and NIM chooses a compatible profile from the detected GPU and manifest. Use `NIM_MODEL_PROFILE` only for an explicitly pinned custom deployment. The `server-perf` recipe pins `vllm-nvfp4-tp2-pp1-18.0`. The repository history records its selection on two RTX PRO 6000 Blackwell GPUs. Treat the pin as hardware-specific, not a portable recommendation. Before running the recipe on another target such as H100, list profiles using the deployed image and actual GPU assignment, benchmark compatible TP2 candidates for TTFT, inter-token latency, and throughput per GPU, then replace the pin with the winner's exact ID or full description. Leave the variable unset when portability is preferred.
 
 For standard `*/server`, inspect the image on its visible LLM GPU:
 
@@ -215,7 +268,7 @@ docker run --rm --gpus '"device=0"' \
 
 Nemotron LLMs support a chain-of-thought "thinking" mode. Catalog entries reference a [`settings.yaml`](../../settings.yaml) profile that exposes **Reasoning**, **Reasoning Budget**, **Temperature**, **Top P**, **Max Tokens**, and **Seed** under the active LLM in the Services tab. Omni uses `nemotron-omni-nim` / `nemotron-omni-vllm`, whose temperature range goes up to 2.0; its `OMNI_TEMPERATURE`, `OMNI_TOP_P`, and `OMNI_MAX_TOKENS` env values still apply until a user sets the parameter.
 
-For spoken pipelines, prefer reasoning **OFF**, since thinking adds latency before the first spoken token. Turn it **ON** for complex tool/agent tasks where the quality gain outweighs the delay. Each serving engine names the budget field differently: `nemotron-nim` sends `reasoning_budget` and `nemotron-vllm` sends `thinking_token_budget`. Lightning uses `nemotron-nim` on the server NIM and NVIDIA Cloud, and `nemotron-vllm` on the single-GPU vLLM service. Super VL and Bolt 74B use `nemotron-super`, which has no **Reasoning Budget**. Bolt E4B adds **Conversational Mode** and picks its budget field per endpoint (refer to [Run Nemotron 3.5 Bolt E4B](#run-nemotron-35-bolt-e4b)). When **Max Tokens** is set, every **Reasoning Budget** stays 64 tokens under it, and under 192 **Max Tokens** the backend turns **Reasoning** off for the session, so reasoning cannot use up the tokens for the spoken answer. The Frontend/Backend thinker reads the same `nemotron-lightning` entry as the talker, and its `settings` in `examples_registry.yaml` turn reasoning **ON** with a 1024-token budget. Its 4096 max tokens default lives in the example's `pipeline.py`, like the talker's 2048. Change a profile's `default`, the entry's `extra_params`, or the example's registry `settings` to change the default for every session. See [Configure Services](configure-services.md#editable-settings) for the schema.
+For spoken pipelines, prefer reasoning **OFF**, since thinking adds latency before the first spoken token. Turn it **ON** for complex tool/agent tasks where the quality gain outweighs the delay. Each serving engine names the budget field differently: `nemotron-nim` sends `reasoning_budget` and `nemotron-vllm` sends `thinking_token_budget`. Lightning uses `nemotron-nim` on the server NIM and NVIDIA Cloud, and `nemotron-vllm` on the single-GPU vLLM service and on NVIDIA Dynamo. Self-hosted Super VL and Bolt 74B use `nemotron-super`, which has no **Reasoning Budget**. On NVIDIA Cloud, `nvcf: {settings: nemotron-super-nvcf}` gives Super VL `nemotron-nim` with a 1,024-token **Reasoning Budget**, plus **Reasoning Effort** (`low`, `medium`, or `high`, `medium` by default), which the backend sends as `reasoning_effort` only while **Reasoning** is on. Bolt E4B adds **Conversational Mode** and picks its budget field per endpoint (refer to [Run Nemotron 3.5 Bolt E4B](#run-nemotron-35-bolt-e4b)). When **Max Tokens** is set, every **Reasoning Budget** stays 64 tokens under it, and under 192 **Max Tokens** the backend turns **Reasoning** off for the session, so reasoning cannot use up the tokens for the spoken answer. For the Live example, refer to [Default Models](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#default-models) and [Configure Services](configure-services.md#editable-settings) for the model and settings used by each recipe.
 
 > **Known limitation (Reasoning OFF with tool calling).** With reasoning **OFF** (`enable_thinking: false`), smaller models such as **Nemotron 3.5 Lightning 30B A3B** can occasionally emit tool-selection planning text (function names, argument math, or prompt rules) as normal assistant `content` before or instead of the structured tool call, which TTS then speaks aloud. Once this planning text enters the conversation history, subsequent turns in the same session can continue repeating that pattern. Start a new session to clear the conversation context, or enable **Reasoning** / switch to **Nemotron 3.5 Super VL** for tool-heavy sessions.
 
@@ -227,7 +280,7 @@ For spoken pipelines, prefer reasoning **OFF**, since thinking adds latency befo
 
 ### Reasoning Parser & Tool Calling (Self-Hosted)
 
-Cloud (NVCF) endpoints enable the parsers server-side. **Self-hosted NIM and vLLM do not enable them by default**, so the repo's `docker/docker-compose.nemotron3*.yaml` files set them for you. The parser names depend on the model:
+Cloud (NVCF) endpoints enable the parsers server-side. **Self-hosted NIM and vLLM do not enable them by default**, so the repo's `docker/sidecars/docker-compose.nemotron3*.yaml` files set them for you. The parser names depend on the model:
 
 | Capability | Flag | Why |
 |------------|------|-----|
@@ -236,6 +289,7 @@ Cloud (NVCF) endpoints enable the parsers server-side. **Self-hosted NIM and vLL
 
 - **NIM** receives them through `NIM_PASSTHROUGH_ARGS`, which is already fixed in the Lightning, Super VL, and Bolt E4B Compose files.
 - **Raw vLLM** (single-GPU or Omni) takes the same flags directly on `vllm serve`.
+- **NVIDIA Dynamo** parses tool calls and reasoning in the frontend, so the worker in `docker-compose.dynamo-lightning.yaml` sets `--dyn-tool-call-parser qwen3_coder` and `--dyn-reasoning-parser nemotron_v3` instead of `--enable-auto-tool-choice --tool-call-parser`.
 
 ## Tuning LLM Request Parameters
 
@@ -266,5 +320,6 @@ llm:
 - [Troubleshooting guide](../06-troubleshooting.md): self-hosted startup/runtime failures (tool-parser `HTTP 400`, reasoning leaking into speech, `nemotron_v3` parser not found, CUDA-graph / precision aborts) and cloud rate limits (`HTTP 429`).
 - [Configure Services](configure-services.md): how the catalog is loaded, switched, and overridden.
 - [NIM for LLMs documentation](https://docs.nvidia.com/nim/large-language-models/latest/): [support matrix](https://docs.nvidia.com/nim/large-language-models/latest/reference/support-matrix.html), [model profiles and selection](https://docs.nvidia.com/nim/large-language-models/latest/deployment/model-profiles-and-selection.html), [GPU memory / OOM troubleshooting](https://docs.nvidia.com/nim/large-language-models/latest/troubleshooting/memory.html).
+- [NVIDIA Dynamo documentation](https://docs.nvidia.com/dynamo/): [architecture](https://docs.nvidia.com/dynamo/design-docs/overall-architecture), [vLLM backend](https://docs.nvidia.com/dynamo/backends/v-llm), [router](https://docs.nvidia.com/dynamo/components/router), [request migration](https://docs.nvidia.com/dynamo/user-guides/fault-tolerance/request-migration), [support matrix](https://docs.nvidia.com/dynamo/resources/support-matrix).
 - [vLLM documentation](https://docs.vllm.ai/en/latest/): `vllm serve` flags, quantization, and the OpenAI-compatible server reference.
 - [Pipecat NVIDIA LLM service](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/nvidia/llm.py): `NvidiaLLMService`.

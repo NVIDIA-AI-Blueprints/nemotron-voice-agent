@@ -4,26 +4,28 @@ Sidecars are the only per-example difference. Apply the same auth and preflight 
 
 `*/server` and `generic-assistant/server-perf` are **workstation only**. They are not supported on DGX Spark or Jetson Thor. On those hosts use `*/single-gpu` or cloud.
 
-Every app service sets `SERVICE_RECIPE`. `server` and `single-gpu` pick that section of the root `services.yaml`, and `cloud` uses the `server` entries that declare `nvcf`. `examples_registry.yaml` lists the services each example offers.
+Every app service except the `*-dynamo` ones sets `SERVICE_RECIPE`. `server` and `single-gpu` pick that section of the root `services.yaml`, and `cloud` uses the `server` entries that declare `nvcf`. `examples_registry.yaml` lists the services each example offers.
 
 | Recipe | App | Sidecars |
 | --- | --- | --- |
 | `generic-assistant` | `generic-assistant` | None |
 | `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
 | `generic-assistant/server-perf` | `generic-assistant-server-perf` | `nvidia-llm-perf`, `nemotron-asr-streaming-english-perf`, `magpie-multilingual-tts-service-perf` |
-| `generic-assistant/single-gpu` | `generic-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech` (ASR + TTS) |
+| `generic-assistant/single-gpu` | `generic-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-asr` (ASR), `nemo-speech-tts` (TTS) |
+| `generic-assistant/dynamo` | `generic-assistant-dynamo` | `dynamo-frontend`, `dynamo-lightning-worker` (one vLLM worker on GPU `0`. To add workers, follow `docs/how-to/configure-llm.md#add-dynamo-workers`), `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service`. Workstation only. Needs `NVIDIA_API_KEY` and `HF_TOKEN`. The app leaves `SERVICE_RECIPE` unset and picks the reachable `server` entries. |
 | `multilingual-assistant` | `multilingual-assistant` | None |
 | `multilingual-assistant/server` | `multilingual-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-multilingual`, `magpie-multilingual-tts-service` |
-| `multilingual-assistant/single-gpu` | `multilingual-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-multilingual` (multilingual ASR + TTS) |
+| `multilingual-assistant/single-gpu` | `multilingual-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-asr-multilingual` (multilingual ASR), `nemo-speech-tts` (TTS) |
+| `multilingual-assistant/dynamo` | `multilingual-assistant-dynamo` | `dynamo-frontend`, `dynamo-lightning-worker` (one vLLM worker on GPU `0`. To add workers, follow `docs/how-to/configure-llm.md#add-dynamo-workers`), `nemotron-asr-streaming-multilingual`, `magpie-multilingual-tts-service`. Workstation only. Needs `NVIDIA_API_KEY` and `HF_TOKEN`. Chat completions only. |
 | `omni-assistant` | `omni-assistant` | None |
 | `omni-assistant/server` | `omni-assistant-server` | `nvidia-llm-omni`, `magpie-multilingual-tts-service` |
 | `omni-assistant/single-gpu` | `omni-assistant-single-gpu` | `nvidia-llm-vllm-omni`, `nemo-speech-tts` (TTS only) |
 | `omni-assistant-subagents` | `omni-assistant-subagents` | None |
 | `omni-assistant-subagents/server` | `omni-assistant-subagents-server` | `nvidia-llm-omni`, `magpie-multilingual-tts-service` |
 | `omni-assistant-subagents/single-gpu` | `omni-assistant-subagents-single-gpu` | `nvidia-llm-vllm-omni`, `nemo-speech-tts` (TTS only). **Not supported on Jetson Thor.** |
-| `frontend-backend-agent` | `frontend-backend-agent` | `booking-server` |
-| `frontend-backend-agent/server` | `frontend-backend-agent-server` | `booking-server`, `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
-| `frontend-backend-agent/single-gpu` | `frontend-backend-agent-single-gpu` | `booking-server`, `nvidia-llm-vllm-lightning-frontend-backend`, `nemo-speech-frontend-backend` (ASR + TTS, network alias `nemo-speech`) |
+| `frontend-backend-live` | `frontend-backend-live` | None |
+| `frontend-backend-live/server` | `frontend-backend-live-server` | `nvidia-llm`, `nemotron-35-super-vl`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
+| `frontend-backend-live/single-gpu` | `frontend-backend-live-single-gpu` | `nvidia-llm-vllm-lightning-frontend-backend`, `nemo-speech-asr-frontend-backend` (ASR, network alias `nemo-speech-asr`), `nemo-speech-tts` (TTS, network alias `nemo-speech`) |
 
 `NVIDIA_API_KEY` is required for cloud-only, `*/server`, and `generic-assistant/server-perf`. `HF_TOKEN` is required for `*/single-gpu`. NVIDIA Cloud entries appear only when `NVIDIA_API_KEY` is set. Host-native `uv run` leaves `SERVICE_RECIPE` unset and picks the section whose sidecars are reachable.
 
@@ -43,7 +45,8 @@ Do not treat these as extra preflights.
   - Webcam config: `curl -fk https://<host>:7860/api/webcam-config`
   - Missing webcam/attachment UI → `EXAMPLE_SELECTION` is not `omni-assistant-subagents`, or the registry lost those capabilities.
   - Webcam uploads fail silently → page is not HTTPS (`PIPELINE_TLS=true`) and not `http://localhost`.
-  - Media analyzer never runs after upload → speaker did not set `selected_input_source=uploaded_attachment`. Look for `Speaker Omni queued media analysis trigger`. If absent, `src/examples/omni_assistant_subagents/prompts.yaml` was overridden.
+  - Media analyzer never runs after upload → speaker did not set `selected_input_source=uploaded_attachment`. Look for `Speaker Omni queued media analysis trigger`. If absent, `src/nemotron_voice_agent/pipecat/examples/omni_assistant_subagents/prompts.yaml` was overridden.
   - `ModuleNotFoundError: pipecat_subagents` → rebuild: `docker compose --profile omni-assistant-subagents build`.
-- **Frontend/Backend:** every recipe includes `booking-server`. Also check `docker compose logs --tail 200 booking-server`.
+- **Frontend/Backend Live:** the recipes serve the Live API at `/v1/live` when `.env` sets `LIVE_API_TOKEN`, or `LIVE_ENABLED=true` to serve it without a token. Each recipe's app service sets `EXAMPLE_SELECTION` to `frontend-backend-live`, so do not override it in `.env` or the shell. With `all`, or more than one Uvicorn worker, no Live route is served. Check it with `curl -fk https://<host>:7860/v1/live/info`, adding `-H "Authorization: Bearer <LIVE_API_TOKEN>"` when a token is set. Without a token, `<host>` must be an IP address, `localhost`, or a name in `allowed_hosts` under `live.settings` in `examples_registry.yaml`. The backend adapter comes from `core.backend.adapter` in the `config` block of the `frontend-backend-live` entry in `examples_registry.yaml` (`llm` by default, or `llm-agent` or `harness`, each together with `core.delegation.result_format: speak_display`). Restart the app service after you change it.
+  - `frontend-backend-live/server`: the talker runs on the Lightning NIM on GPU `0`, and the backend defaults to the Nemotron 3.5 Super VL NIM (`nemotron-super`) with reasoning enabled, which the recipe starts on GPUs `1` and `2`. The workstation needs three GPUs. When the Super VL NIM is not running, the backend runs on the Lightning NIM.
 - **`generic-assistant/server-perf`:** four-GPU Blackwell layout, pinned NVFP4 TP2 LLM profile, 200 Uvicorn workers, not a browser UI session. On older hardware, select a compatible TP2 profile first. See `benchmarking_tools/scaling-perf/README.md`.
