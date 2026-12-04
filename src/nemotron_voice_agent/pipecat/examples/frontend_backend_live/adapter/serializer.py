@@ -71,11 +71,11 @@ class LiveFrameSerializer(FrameSerializer):
 
     async def serialize(self, frame: Frame) -> str | bytes | None:
         """Send reply audio through the session, the socket's one writer; the transport itself sends nothing."""
-        if isinstance(frame, OutputAudioRawFrame):
-            await self.send(frame.audio, frame.sample_rate)
+        if isinstance(frame, OutputAudioRawFrame) and not await self.send(frame.audio, frame.sample_rate):
+            raise ConnectionError("The primary WebSocket did not send the audio frame")
         return None
 
-    async def send(self, pcm: bytes, sample_rate: int) -> None:
-        """Send mono PCM16 at ``sample_rate`` to the caller as ``session.output_audio.delta``."""
+    async def send(self, pcm: bytes, sample_rate: int) -> bool:
+        """Return whether mono PCM16 at ``sample_rate`` was sent as ``session.output_audio.delta``."""
         audio = await self._codec.encode(pcm, sample_rate, self.rate, self._output_resampler)
-        await self.session.send_output_audio(audio)
+        return await self.session.send_output_audio(audio)

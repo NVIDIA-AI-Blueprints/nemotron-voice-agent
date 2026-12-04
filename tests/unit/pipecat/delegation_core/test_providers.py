@@ -33,6 +33,8 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import is_user_message
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
     CallerDialogue,
+    RoutedInput,
+    WorkerAnswer,
     WorkerData,
     WorkerDraft,
     WorkRecords,
@@ -135,40 +137,70 @@ class TranslationTests(unittest.TestCase):
             responses_items_to_messages(None, [{"type": "function_call_output", "call_id": "call_1"}])
 
     def test_worker_handoff_keeps_caller_input_and_playback_in_order(self):
+        earlier = WorkerAnswer(
+            {"role": "assistant", "type": "message", "content": "Unplug the device, wait, and plug it back in."}
+        )
         caller = CallerDialogue(
             text_of("Serialized frontend transcript"),
             {
-                "caller_turns": [(1, "Read my options."), (4, "Actually,"), (5, "just the second one.")],
+                "caller_turns": [(1, "The light is still flashing."), (4, "Okay,"), (5, "should I unplug it?")],
                 "notes": [],
                 "playback": [
-                    {"sequence": 2, "kind": "result", "recorded_sentence_prefix": "The first option"},
+                    {"sequence": 2, "kind": "result", "recorded_sentence_prefix": "Here is what to try."},
                     {"sequence": 3, "kind": "result", "recorded_sentence_prefix": ""},
                     {
                         "sequence": 6,
                         "kind": "result",
-                        "recorded_sentence_prefix": "The second option is available.",
+                        "recorded_sentence_prefix": "I can check the connection first.",
                         "complete_conveyance": True,
                     },
                 ],
             },
         )
-        state = WorkRecords({**text_of("Task state: reading options"), "role": "developer"})
-        instructions, message = responses_items_to_messages("Use the current request.", [caller, state])
+        state = WorkRecords({**text_of("Task state: checking the device"), "role": "developer"})
+        call = {"type": "function_call", "call_id": "check", "name": "check_device", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "check", "output": "Device is offline."}
+        instructions, tool_call, tool_output, message = responses_items_to_messages(
+            "Use the current request.", [call, result, earlier, caller, state]
+        )
         self.assertEqual(instructions, {"role": "system", "content": "Use the current request."})
+        self.assertEqual(tool_call["tool_calls"][0]["id"], "check")
+        self.assertEqual(tool_output, {"role": "tool", "tool_call_id": "check", "content": "Device is offline."})
         self.assertEqual(
             message,
             {
                 "role": "user",
                 "content": (
-                    "Recorded conversation in this handoff\nCaller: Read my options.\n"
-                    "Assistant (recorded partial playback): The first option\n"
+                    "Earlier worker answer (may not have played):\nUnplug the device, wait, and plug it back in.\n\n"
+                    "Recorded conversation in this handoff\nCaller: The light is still flashing.\n"
+                    "Assistant (recorded partial playback): Here is what to try.\n"
                     "Playback evidence: A worker answer was ready, with no recorded speech to the caller.\n\n"
-                    "Caller input in this handoff\nCaller: Actually,\nCaller: just the second one.\n\n"
-                    "Recorded playback after this caller input\nAssistant: The second option is available.\n\n"
-                    "Task state: reading options"
+                    "Caller input in this handoff\nCaller: Okay,\nCaller: should I unplug it?\n\n"
+                    "Recorded playback after this caller input\nAssistant: I can check the connection first.\n\n"
+                    "Task state: checking the device"
                 ),
             },
         )
+
+        scoped = RoutedInput(
+            text_of("Scoped input"),
+            {
+                "task_input": "Review two options.",
+                "source_message_ids": ["D1", "D2"],
+                "source_excerpts": [{"source_message_id": "D2", "sequence": 3, "text": "Take the second."}],
+                "playback": [
+                    {
+                        "source_message_id": "D1",
+                        "sequence": 5,
+                        "recorded_sentence_prefix": "It is available.",
+                        "complete_conveyance": True,
+                    }
+                ],
+            },
+            starts_request=True,
+        )
+        (message,) = responses_items_to_messages(None, [scoped])
+        self.assertLess(message["content"].index("Take the second."), message["content"].index("It is available."))
 
     def test_hosted_tools_are_dropped_and_functions_converted(self):
         function = {

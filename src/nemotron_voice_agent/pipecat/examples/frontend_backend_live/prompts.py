@@ -40,10 +40,10 @@ class WriterNotes(StrictSettings):
 
     told: StrictStr
     newer: StrictStr
-    heard_label: StrictStr = "What the caller already heard:\n"
     heard_task_label: StrictStr | None = None
     pending: StrictStr = "<pending_work>\nStill working:\n{work}\n</pending_work>"
     unfinished: StrictStr
+    earlier_results: StrictStr
     outcome: StrictStr = "Outcome of the caller's request:\n{text}"
     amounts: StrictStr | None = None
     ready_cue: StrictStr | None = None
@@ -68,8 +68,6 @@ class CallHints(StrictSettings):
     """Descriptions of the frontend model calls' JSON output fields."""
 
     talker: StrictStr
-    answer: StrictStr
-    progress: StrictStr
     lead_in: StrictStr
 
 
@@ -120,6 +118,8 @@ class PromptSet(StrictSettings):
     commentary: StrictStr
     answer: StrictStr
     progress: StrictStr
+    speech_hold_note: StrictStr | None = None
+    speech_check_in: StrictStr | None = None
     work_in_progress: StrictStr
     no_work_in_progress: StrictStr
     answer_ready_label: StrictStr
@@ -144,30 +144,13 @@ class PromptSet(StrictSettings):
     writer_frame_after: StrictStr
     runtime_label: StrictStr
     decision_cue: StrictStr
-    json_rules: StrictStr
-    writer_batch_rules: StrictStr
+    writer_rules: StrictStr
     routing_json_rules: StrictStr
     tool_frame_before: StrictStr | None = None
     tool_routing: StrictStr | None = None
     tool_rules: StrictStr | None = None
     tools: RoutingTools = RoutingTools()
     empty_turn_note: StrictStr
-
-    @field_validator("writer_batch_rules")
-    @classmethod
-    def check_writer_batch_rules(cls, template: str) -> str:
-        """Check that the batch rules can include the reply's field names."""
-        try:
-            fields = {
-                (name, spec, conversion)
-                for _, name, spec, conversion in Formatter().parse(template)
-                if name is not None
-            }
-            if fields != {("keys", "", None)}:
-                raise ValueError("missing {keys}")
-        except ValueError as exc:
-            raise ValueError("writer_batch_rules must format with {keys}") from exc
-        return template
 
     @field_validator("notice_update")
     @classmethod
@@ -288,6 +271,24 @@ def load_prompts() -> Prompts:
     path = resolve_prompt_catalog_path(__file__)
     groups = load_yaml_file(path, required=True).get("agent_prompts")
     groups = groups if isinstance(groups, Mapping) else {}
+    cascade = groups.get("Cascade")
+    retired = {
+        "json_rules",
+        "writer_batch_rules",
+        "call_hints.answer",
+        "call_hints.progress",
+        "writer_notes.heard_label",
+    }
+    if isinstance(cascade, Mapping):
+        missing = {"writer_notes.earlier_results"} - cascade.keys()
+        if "json_rules" in cascade and "writer_rules" not in cascade:
+            missing.add("writer_rules")
+        if missing or retired.intersection(cascade):
+            active = {key: entry for key, entry in cascade.items() if key not in retired}
+            if missing:
+                shipped = load_yaml_file(Path(__file__).with_name("prompts.yaml"), required=True)
+                active.update({key: shipped["agent_prompts"]["Cascade"][key] for key in missing})
+            groups = {**groups, "Cascade": active}
     return _loaded(path, groups)
 
 

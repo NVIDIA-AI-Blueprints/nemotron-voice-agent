@@ -276,7 +276,7 @@ def routing_context(note: dict, *, starts_request: bool = True) -> WorkerData:
     )
 
 
-def with_parts(items: list[dict], *texts: str) -> list[dict]:
+def with_parts(items: list[dict], *texts: str, snapshot: tuple[str, str] | None = None) -> list[dict]:
     """Append a separate immutable host-context snapshot without rewriting caller messages.
 
     Each constructed snapshot owns its identity. A later task can omit an old snapshot without presenting changed
@@ -285,7 +285,7 @@ def with_parts(items: list[dict], *texts: str) -> list[dict]:
     parts = [{"type": "input_text", "text": text} for text in texts if text]
     if not parts:
         return items
-    records = WorkRecords(type="message", role="developer", id=uid("backend_context"), content=parts)
+    records = WorkRecords(type="message", role="developer", id=uid("backend_context"), content=parts, snapshot=snapshot)
     return [*deepcopy(items), records]
 
 

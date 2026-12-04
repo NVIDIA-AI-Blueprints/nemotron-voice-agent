@@ -818,6 +818,13 @@ class WorkerRun:
         self.foreground.turn = _Turn(prompt, self.native.usage, session_id=session_id, started_round=self.round)
         self.door.invocation = self.foreground.turn
         self.door.invocation_active = lambda: session.prompt_state(prompt).phase == "dispatched"
+
+        async def invocation_ended() -> None:
+            # Deliver a terminal tool receipt only after the native prompt ends.
+            async with asyncio.timeout(self.settings.stop_timeout_seconds):
+                await session.ended(prompt)
+
+        self.door.invocation_ended = invocation_ended
         self.door.admission_changed()
         self.task.trace("harness.prompt_sent", round=self.round, prompt=prompt)
         if self._borrowed is not None:
@@ -842,7 +849,7 @@ class WorkerRun:
         while self.foreground.boundary is None:
             if self.stopped or self.foreground.suspended or self._released.is_set():
                 return
-            if recovery := InputRecovery.when_ready(self):
+            if not self.task.waiting_for_reply() and (recovery := InputRecovery.when_ready(self)):
                 self.foreground.boundary = recovery.finish
                 break
             event, self.foreground.pending = self.foreground.pending, None
@@ -993,6 +1000,14 @@ class WorkerRun:
         return
         yield
 
+    async def _finish_question(self) -> AsyncIterator[dict]:
+        if await self.stop() != "stopped":
+            async for event in self.fail_round("the native turn did not stop after its question"):
+                yield event
+            return
+        async for event in self.close_round(None):
+            yield event
+
     async def _finish_timeout(self) -> AsyncIterator[dict]:
         """Fail the task whose turn ran past ``turn_timeout_seconds``; :meth:`events` cancels the turn."""
         async for event in self.fail_round(f"the turn ran past {self.settings.turn_timeout_seconds:g} s"):
@@ -1008,6 +1023,10 @@ class WorkerRun:
         """
         turn = self.foreground.turn
         if self.stopped or self.foreground.suspended or self._released.is_set():
+            return
+        if self.task.waiting_for_reply():
+            async for event in self._finish_question():
+                yield event
             return
         turn_usage = self.turn_usage(turn)
         failure = self._turn_failure(turn)
@@ -1359,12 +1378,17 @@ class WorkerRun:
     def call_settled(self, event: CallSettled) -> None:
         """Read the end of a call the bridge ran."""
         self.foreground.running.discard(event.call_id)
-        self._ready_app()
+        if self.task.waiting_for_reply() and not self.foreground.running:
+            self.foreground.boundary = self._finish_question
+        else:
+            self._ready_app()
 
     def wake(self, event: Wake) -> None:
         """End the round on a stop; else take waiting steering, closing the round first only when it holds calls."""
         if self.stopped or self.foreground.suspended or self._released.is_set():
             self.foreground.boundary = self._finish_stopped
+        elif self.task.waiting_for_reply():
+            return
         elif self._borrowed is not None and self._borrowed.steer_requested:
             self.foreground.boundary = self._borrowed.finish_steer
         elif self.foreground.calls:

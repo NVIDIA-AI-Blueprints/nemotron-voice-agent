@@ -214,6 +214,7 @@ class ClientSocket:
     """The server side of a primary WebSocket whose client keeps its events in a :class:`Collector`, and sends none."""
 
     client_state = WebSocketState.CONNECTED
+    application_state = WebSocketState.CONNECTED
 
     def __init__(self, collector: Collector):
         self.send_json = collector.send
@@ -234,6 +235,7 @@ class FakeWebSocket:
         self.closed = False
         self.sent_at_close: list[str] | None = None
         self.client_state = WebSocketState.CONNECTED
+        self.application_state = WebSocketState.CONNECTED
 
     async def accept(self):
         return None
@@ -254,6 +256,7 @@ class FakeWebSocket:
         if not self.closed:
             self.sent_at_close = [event["type"] for event in self.from_server]
         self.closed = True
+        self.application_state = WebSocketState.DISCONNECTED
 
     def send(self, message):
         self.to_server.put_nowait(json.dumps(message))

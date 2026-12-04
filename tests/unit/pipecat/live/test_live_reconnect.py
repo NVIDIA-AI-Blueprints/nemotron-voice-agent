@@ -47,7 +47,6 @@ class RestorableAdapter(FakeAdapter):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.restored = None
-        self.finals_seen = []
         self.attachments = []
         self.pending_calls = []
         self.fingerprint = "matching-config"
@@ -62,9 +61,6 @@ class RestorableAdapter(FakeAdapter):
         self.restored = snapshot
         if self.fail.get("restore"):
             raise self.fail["restore"]
-
-    def restore_final(self, delegation_id):
-        self.finals_seen.append(delegation_id)
 
     async def set_attachment(self, conversation_id, attached):
         self.attachments.append((conversation_id, attached))

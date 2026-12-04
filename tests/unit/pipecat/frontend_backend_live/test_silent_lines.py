@@ -31,11 +31,14 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_li
     PlaybackOutput,
     PlaybackText,
     SentenceAudioPositions,
+    SentenceSynthesisFailed,
     SilentSentences,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome, SpokenLines
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import RESPONSE_KEY
-from tests.unit.pipecat.frontend_helpers import AudioSink
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Voice
+from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT
+from tests.unit.pipecat.frontend_helpers import CONFIG, PROMPTS, AudioSink, Port
 
 
 class Settled:
@@ -97,11 +100,25 @@ def audio(ms=100, *, extra_samples=0):
     return TTSAudioRawFrame(audio=b"\x10\x10" * (24 * ms + extra_samples), sample_rate=24000, num_channels=1)
 
 
-async def speak(*sentences, chunk_ms=200, cut=False, rejected=(), blocked=0, output=None, report_sections=False):
+async def speak(
+    *sentences,
+    chunk_ms=200,
+    cut=False,
+    rejected=(),
+    blocked=0,
+    output=None,
+    report_sections=False,
+    playout=None,
+    before_cut=None,
+):
     """Return the playout receipt using Pipecat's actual recorded transcript."""
     settled = Settled(report_sections=report_sections)
-    spoken = SpokenLines(settled, observe=lambda *a, **k: None)
-    spoken.handed(Line(LineKind.REPLY, "Hi. How can I help?", number=1, item_ends=((3, ("first",)), (19, ("second",)))))
+    if playout is None:
+        spoken = SpokenLines(settled, observe=lambda *a, **k: None)
+        speech = Line(LineKind.REPLY, "Hi. How can I help?", number=1, item_ends=((3, ("first",)), (19, ("second",))))
+    else:
+        spoken, speech = playout
+    spoken.handed(speech)
     line = [response(LLMFullResponseStartFrame()), TTSStartedFrame(), *sentences]
     assistant = LLMAssistantAggregator(LLMContext())
     interruption = InterruptionFrame()
@@ -118,6 +135,8 @@ async def speak(*sentences, chunk_ms=200, cut=False, rejected=(), blocked=0, out
     @played.event_handler("on_after_process_frame")
     async def cut_after_marker(_, frame):
         if cut and frame is sentences[-1]:
+            if before_cut is not None:
+                before_cut()
             await output.queue_frame(interruption)
             await output.queue_frame(EndWorkerFrame())
 
@@ -135,6 +154,51 @@ async def speak(*sentences, chunk_ms=200, cut=False, rejected=(), blocked=0, out
 
 
 class SilentLinesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_next_turn_carries_confirmed_sentences_before_playout_settles(self):
+        prompts = PROMPTS.cascade
+        result = {"delegation_id": "del_1", "item_id": "answer_1"}
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+                voice = Voice(
+                    config=CONFIG,
+                    prompts=prompts,
+                    lines=PROMPTS.lines,
+                    empty_turn_note=prompts.empty_turn_note,
+                    delegation=Port(),
+                    item_text=lambda _: "",
+                )
+                line = Line(LineKind.RESULT, "Hi. How can I help?", results=True, number=1, publication_items=(result,))
+                early = []
+
+                def record_caller(line=line, voice=voice, early=early):
+                    self.assertIsNone(line.outcome)
+                    voice.heard_log.caller("Yes, thanks.")
+                    early.append(voice.heard_log.delegation_input()[0][0][CALLER_CONTEXT])
+
+                await speak(
+                    audio(),
+                    text("Hi."),
+                    audio(),
+                    text("How can I help?") if complete else TTSStartedFrame(),
+                    chunk_ms=100,
+                    cut=True,
+                    playout=(voice.spoken, line),
+                    before_cut=record_caller,
+                )
+                [context] = early
+                [before_cut] = context["playback"]
+                self.assertLess(before_cut["sequence"], context["caller_turns"][0][0])
+                self.assertEqual(before_cut["recorded_sentence_prefix"], line.text if complete else "Hi.")
+                self.assertEqual(before_cut["complete_conveyance"], complete)
+                self.assertEqual(before_cut["results"], [result])
+                [after_cut] = voice.heard_log.delegation_input()[0][0][CALLER_CONTEXT]["playback"]
+                if complete:
+                    self.assertEqual(after_cut, before_cut)
+                else:
+                    self.assertEqual(after_cut["playback_state"], "interrupted")
+                    self.assertEqual(after_cut["recorded_sentence_prefix"], "Hi.")
+                    self.assertFalse(after_cut["complete_conveyance"])
+
     async def test_only_a_sentence_that_got_audio_passes_its_text_on(self):
         for name, (sentences, outcome) in {
             "a sentence with no audio goes no further; the next is heard": (
@@ -249,6 +313,22 @@ class SilentLinesTests(unittest.IsolatedAsyncioTestCase):
                     await speak(*sentences, report_sections=True),
                     [(Outcome.SYNTHESIS_FAILED, words, frozenset((section,)))],
                 )
+        for first_ms, rejected in ((0, ()), (30, (1,)), (100, (1,)), (100, ())):
+            with self.subTest(first_ms=first_ms, rejected=rejected):
+                first = text("Hi.")
+                first.context_id = "first"
+                outcome = Outcome.PLAYBACK_FAILED if rejected else Outcome.SYNTHESIS_FAILED
+                played = await speak(
+                    *((audio(first_ms),) if first_ms else ()),
+                    SentenceSynthesisFailed(first.context_id),
+                    first,
+                    audio(),
+                    text("How can I help?"),
+                    chunk_ms=100,
+                    rejected=rejected,
+                    report_sections=True,
+                )
+                self.assertEqual(played, [(outcome, "How can I help?", frozenset(("second",)))])
 
     async def test_zero_written_audio_retries_only_on_an_available_output(self):
         class ClosedOutput(Output):

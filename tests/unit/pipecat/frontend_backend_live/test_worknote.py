@@ -212,6 +212,27 @@ class WorkNoteTests(unittest.TestCase):
                     self.assertFalse(entry.retired)
                     self.assertEqual(entry.ready, 1)
                     self.assertEqual(entry.request, self.note.prompts.typed_request_label)
+                    self.note.answered("D1", item_id="new-answer")
+                    self.assertEqual(
+                        self.note.pending_for_reply(frozenset()),
+                        "- the original task — result for a later reply\n"
+                        f"- {self.note.prompts.typed_request_label} — result for a later reply",
+                    )
+                    recorded = {"D1": "Earlier caller request"}
+                    self.assertEqual(
+                        self.note.pending_for_reply(frozenset(), recorded_requests=recorded),
+                        "- Earlier caller request — result for a later reply\n"
+                        f"- {self.note.prompts.typed_request_label} — result for a later reply",
+                    )
+                    self.assertEqual(
+                        self.note.pending_for_reply(
+                            frozenset({("D1", "original-answer")}),
+                            recorded_requests=recorded,
+                            projected_requests={"D1": "Pending caller request"},
+                        ),
+                        f"- {self.note.prompts.typed_request_label} — result for a later reply",
+                    )
+                    self.note.said("D1", item_id="new-answer")
                 self.note.said("D1", item_id="original-answer")
                 self.assertIs(self.note.entries["D1"], entry)
                 self.assertEqual(self.note.open(), [entry] if reopen else [])
@@ -308,6 +329,16 @@ class BranchWorkNoteTests(unittest.TestCase):
         deferred = "request A and B together — Original lookup — result for a later reply"
         self.assertIn(deferred, self.note.pending_for_reply(frozenset()))
         self.assertNotIn(deferred, self.note.pending_for_reply(frozenset((("D3", "answer-A"),))))
+        for projected, request_label in (
+            ({}, "Earlier caller request"),
+            ({"D3": "Projected request"}, "Projected request"),
+        ):
+            with self.subTest(projected=projected):
+                pending = self.note.pending_for_reply(
+                    frozenset(), projected_requests=projected, recorded_requests={"D3": "Earlier caller request"}
+                )
+                self.assertIn(f"{request_label} — Original lookup — result for a later reply", pending)
+                self.assertNotIn(deferred, pending)
 
         self.note.answered("D4", attribution=current, item_id="new-A")
         self.assertIn(label, self.note.line().split("\n\n")[1])
@@ -355,6 +386,7 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.note.reopen("D3")
         self.assertEqual(self.note.entries["D3"].request, self.note.prompts.typed_request_label)
         self.assertEqual(self.note.entries["D3"].ready, 1)
+        self.assertIn("request A and B together — result for a later reply", self.note.pending_for_reply(frozenset()))
         self.assertEqual(self.note.branches["B"].progress, "still working B")
         self.note.said("D3", attribution=self.attr("A"), item_id="old-A")
         self.assertEqual(self.note.entries["D3"].ready, 0)

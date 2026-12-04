@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The talker: Pipecat's ``NvidiaLLMService`` with the voice's structured decision."""
+"""Pipecat's ``NvidiaLLMService`` for routing decisions and spoken replies."""
 
 from __future__ import annotations
 
@@ -16,19 +16,21 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from loguru import logger
 from openai.types.chat import ChatCompletionChunk
+from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.frames.frames import (
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMTextFrame,
     UserStartedSpeakingFrame,
-    UserStoppedSpeakingFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext, standard_message_text
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.nvidia.llm import NvidiaLLMService
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
+from pipecat.utils.text.tagged_llm_text_parser import TaggedLLMTextParsedOutputChunkKind, TaggedLLMTextParser
 from pydantic import TypeAdapter, ValidationError
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import (
@@ -38,7 +40,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision
     TalkerDecision,
     decision_from_output_text,
     decision_schema,
-    section_keys,
+    speech_from_output_text,
     unusable_decision,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.tool_handlers import build_handlers
@@ -47,7 +49,6 @@ from nemotron_voice_agent.pipecat.shared.strict_settings import Tool
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
-    from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
         ModelEndpoint,
@@ -60,6 +61,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 512
 
 _out_of_band = contextvars.ContextVar("talker_out_of_band", default=False)
 _current_call: contextvars.ContextVar[TalkerCall | None] = contextvars.ContextVar("talker_call", default=None)
+_reply_read: contextvars.ContextVar[Reply | None] = contextvars.ContextVar("reply_read", default=None)
 
 
 class Reply(Protocol):
@@ -82,14 +84,15 @@ class ResponseFormat(Protocol):
     def request_fields(self, spec: CallSpec) -> dict:
         """Return the fields a call in the pipeline adds to its request after its messages."""
 
-    def schema(self, spec: CallSpec) -> dict | None:
-        """Return the ``response_schema`` a call run out of band passes to ``run_inference``, or ``None``."""
+    def reply(self, streams: bool, spec: CallSpec) -> Reply:
+        """Return a reader for one reply; ``streams``: a routing ``speak``'s words go to speech as they arrive."""
+
+
+class RoutingFormat(ResponseFormat, Protocol):
+    """A response format with matching routing instructions."""
 
     def routing_texts(self, prompts: PromptSet) -> RoutingTexts:
         """Return the texts a routing call frames its instructions in, with their sources."""
-
-    def reply(self, streams: bool, spec: CallSpec) -> Reply:
-        """Return a reader for one reply; ``streams``: a ``speak``'s words go to speech as they arrive."""
 
 
 class JsonDecision:
@@ -103,7 +106,7 @@ class JsonDecision:
 
     def reply(self, streams: bool, spec: CallSpec) -> JsonReply:
         """Return a reader of the JSON decision."""
-        return JsonReply(streams, sections=spec.sections)
+        return JsonReply(streams)
 
 
 class JsonSchema(JsonDecision):
@@ -116,13 +119,9 @@ class JsonSchema(JsonDecision):
         return {
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "voice_decision", "strict": True, "schema": self.schema(spec)},
+                "json_schema": {"name": "voice_decision", "strict": True, "schema": decision_schema(spec)},
             }
         }
-
-    def schema(self, spec: CallSpec) -> dict:
-        """Return the decision schema: the spec's actions, and its hint for ``speech``."""
-        return decision_schema(spec)
 
 
 class NoFormat(JsonDecision):
@@ -134,11 +133,8 @@ class NoFormat(JsonDecision):
         """Return no fields."""
         return {}
 
-    def schema(self, spec: CallSpec) -> None:
-        """Return ``None``: no schema."""
 
-
-RESPONSE_FORMATS: dict[str, ResponseFormat] = {each.name: each for each in (JsonSchema(), NoFormat())}
+RESPONSE_FORMATS: dict[str, RoutingFormat] = {each.name: each for each in (JsonSchema(), NoFormat())}
 
 
 class ToolCalls:
@@ -154,9 +150,6 @@ class ToolCalls:
     def request_fields(self, spec: CallSpec) -> dict:
         """Return the routing tools and ``tool_choice`` "auto", on this request alone: every call reads the context."""
         return {"tools": self.tools, "tool_choice": "auto"}
-
-    def schema(self, spec: CallSpec) -> None:
-        """Return ``None``: a routing call never runs out of band."""
 
     def routing_texts(self, prompts: PromptSet) -> RoutingTexts:
         """Return the texts its :attr:`entries` name."""
@@ -185,10 +178,9 @@ def routing_tools(prompts: PromptSet) -> ToolsSchema:
 class JsonReply:
     """The JSON decision as it streams: a routing ``speak``'s words go out once its action has decoded."""
 
-    def __init__(self, streams: bool, *, sections: int = 0):
+    def __init__(self, streams: bool):
         """Read the ``action`` and ``speech`` fields as they decode; ``streams``: a ``speak`` goes out as it does."""
-        self.sections = sections
-        self.streams = streams and not sections
+        self.streams = streams
         self.action, self.speech = JsonStringFieldStreamer("action"), JsonStringFieldStreamer("speech")
         self.raw = self.verb = self.held = ""
 
@@ -209,7 +201,46 @@ class JsonReply:
 
     def decision(self, metadata: dict, finish: str | None) -> TalkerDecision:
         """Return the reply's first JSON object as a decision; a reply the token limit cut is ``incomplete_output``."""
-        return decision_from_output_text(self.raw, metadata, finish_reason=finish, sections=self.sections)
+        return decision_from_output_text(self.raw, metadata, finish_reason=finish)
+
+
+class WriterText:
+    """The Writer returns one plain text reply without a schema or tools."""
+
+    name = "text"
+
+    def request_fields(self, spec: CallSpec) -> dict:
+        """Return no additional request fields."""
+        return {}
+
+    def reply(self, streams: bool, spec: CallSpec) -> WriterReply:
+        """Collect the complete reply before handing it to the voice."""
+        return WriterReply()
+
+
+class WriterReply:
+    """Collect Writer text until the model finishes or fails."""
+
+    def __init__(self):
+        """Start with no received text or refusal."""
+        self.raw = ""
+        self.invalid = False
+
+    def feed(self, delta: ChoiceDelta) -> str:
+        """Keep the text buffered and remember any refusal or unexpected tool call."""
+        text = delta.content
+        if isinstance(text, str):
+            self.raw += text
+        self.invalid |= (text is not None and not isinstance(text, str)) or bool(delta.refusal or delta.tool_calls)
+        return ""
+
+    def decision(self, metadata: dict, finish: str | None) -> TalkerDecision:
+        """Return the complete speech or an unusable decision for fallback."""
+        return speech_from_output_text(self.raw, metadata, finish_reason=finish, invalid=self.invalid)
+
+
+WRITER_TEXT = WriterText()
+WRITER_SPEC = CallSpec("writer", ("speak",), "")
 
 
 @dataclass
@@ -309,10 +340,6 @@ class TalkerCall:
         """Return the fields the call's request adds after its messages: its format's ``response_format``, or tools."""
         return self.format.request_fields(self.spec)
 
-    def response_schema(self) -> dict | None:
-        """Return the call's decision schema for ``run_inference``, at the level of the model's services entry."""
-        return self.format.schema(self.spec)
-
 
 class Calls(Protocol):
     """What the talker asks of the session's voice: which call each run is, and what happens when it ends."""
@@ -356,9 +383,6 @@ class Calls(Protocol):
     def caller_started(self) -> None:
         """Note that the caller started speaking."""
 
-    def caller_stopped(self) -> None:
-        """Note that the caller stopped speaking."""
-
 
 def _bare(chunk: ChatCompletionChunk) -> ChatCompletionChunk:
     """Return a copy of ``chunk`` with no words, calls or usage, which Pipecat reads as the reply's start alone."""
@@ -373,13 +397,13 @@ class DecisionReplyMixin:
     """Ask each talker run for the voice's decision; stream a routing ``speak`` and hold the rest for the voice."""
 
     calls: Calls
-    response_format: ResponseFormat
+    response_format: RoutingFormat
 
     def bind(self, calls: Calls) -> None:
         """Ask ``calls``, the session's voice, which call each run makes, and tell it how each one ends."""
         self.calls = calls
 
-    def routing_format(self, prompts: PromptSet) -> ResponseFormat:
+    def routing_format(self, prompts: PromptSet) -> RoutingFormat:
         """Return how a routing call asks for its decision: in JSON, at the services entry's level."""
         return self.response_format
 
@@ -389,18 +413,12 @@ class DecisionReplyMixin:
         call = _current_call.get()
         if call is not None:
             params["messages"] = call.request.messages(params["messages"])
+            if call.format is WRITER_TEXT:
+                for name in ("response_format", "tools", "tool_choice", "parallel_tool_calls"):
+                    params.pop(name, None)
             if _out_of_band.get():
                 params["stream"] = False
                 params.pop("stream_options", None)
-                if schema := call.response_schema():
-                    model = self.settings.model or ""
-                    if self.supports_response_schema and self.model_supports_response_schema(model):
-                        params["response_format"] = {
-                            "type": "json_schema",
-                            "json_schema": {"name": "response", "schema": schema, "strict": True},
-                        }
-                    else:
-                        logger.warning(f"{self}: response schema is not supported by model {model} and is ignored")
             else:
                 params.update(call.request_fields())
             logger.debug(f"{call.role} request: {json.dumps(params['messages'], ensure_ascii=False)}")
@@ -415,7 +433,7 @@ class DecisionReplyMixin:
             _current_call.reset(current)
 
     async def run_call(self, call: TalkerCall, context: LLMContext) -> TalkerDecision:
-        """Return a buffered Writer decision using the same cutoff policy as its streamed reply."""
+        """Read the provider's completion status for a buffered Writer reply."""
         out_of_band, current = _out_of_band.set(True), _current_call.set(call)
         try:
             # Use Pipecat's request path before NvidiaLLMService wraps its response in a stream.
@@ -424,14 +442,23 @@ class DecisionReplyMixin:
             _current_call.reset(current)
             _out_of_band.reset(out_of_band)
         choice = response.choices[0] if response.choices else None
-        reply = choice.message.content if choice is not None else None
-        finish = getattr(choice, "finish_reason", None)
+        message = choice.message if choice is not None else None
+        reply = message.content if message is not None else None
+        finish = choice.finish_reason if choice is not None else None
+        if isinstance(reply, str):
+            parser = TaggedLLMTextParser("<think>", "</think>")
+            reply = "".join(
+                part.text
+                for part in (*parser.parse_next_chunk(reply), *parser.flush())
+                if part.kind is TaggedLLMTextParsedOutputChunkKind.TEXT
+            )
         duration_ms = round((time.monotonic() - call.started) * 1000, 3)
         logger.debug(
             f"{call.role} reply (one-shot, finish_reason={finish or 'unknown'}, {duration_ms} ms in all): "
             f"{json.dumps(reply, ensure_ascii=False)}"
         )
-        return decision_from_output_text(reply or "", {}, finish_reason=finish, sections=call.spec.sections)
+        invalid = bool(message is not None and (message.refusal or message.tool_calls))
+        return speech_from_output_text(reply, {}, finish_reason=finish, invalid=invalid)
 
     async def get_chat_completions(self, context: LLMContext) -> AsyncIterator[ChatCompletionChunk]:
         """Run the call the voice chooses for this run: no request, a line with no model call, or the decision."""
@@ -466,18 +493,19 @@ class DecisionReplyMixin:
             await self.push_frame(LLMMessagesAppendFrame(messages=messages))
 
     async def process_frame(self, frame, direction: FrameDirection):
-        """Tell the voice when the caller starts and stops speaking, and when an interruption passes the talker."""
+        """Tell the voice when the caller starts speaking or an interruption passes the talker."""
         if isinstance(frame, InterruptionFrame) and direction is FrameDirection.DOWNSTREAM:
             frame.metadata[RESPONSE_KEY] = self.calls.interrupted()
         elif isinstance(frame, UserStartedSpeakingFrame):
             self.calls.caller_started()
-        elif isinstance(frame, UserStoppedSpeakingFrame):
-            self.calls.caller_stopped()
         await super().process_frame(frame, direction)
 
     async def push_frame(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
-        """Number each response's start and end frames, so what reads them after the output knows the response."""
+        """Number response boundaries and collect text Pipecat flushes while reading the stream."""
         if direction is FrameDirection.DOWNSTREAM:
+            if isinstance(frame, LLMTextFrame) and (reply := _reply_read.get()) is not None:
+                reply.feed(ChoiceDelta(content=frame.text))
+                return
             if isinstance(frame, LLMFullResponseStartFrame):
                 frame.metadata[RESPONSE_KEY] = self.calls.response_started()
             elif isinstance(frame, LLMFullResponseEndFrame):
@@ -500,13 +528,17 @@ class DecisionReplyMixin:
             while True:
                 try:
                     async with asyncio.timeout_at(call.deadline):
-                        chunk = await anext(chunks)
+                        token = _reply_read.set(reply)
+                        try:
+                            chunk = await anext(chunks)
+                        finally:
+                            _reply_read.reset(token)
                 except StopAsyncIteration:
                     break
                 choice = chunk.choices[0] if chunk.choices else None
                 finish = (choice.finish_reason if choice is not None else None) or finish
                 delta = choice.delta if choice is not None else None
-                if delta is None or not (delta.content or delta.tool_calls):
+                if delta is None or (delta.content in (None, "") and not (delta.tool_calls or delta.refusal)):
                     opened = opened or choice is not None
                     yield chunk
                     continue
@@ -566,7 +598,7 @@ class TalkerChat(DecisionReplyMixin, NvidiaLLMService):
 
     routing_entries = JsonDecision.entries
 
-    def __init__(self, *, reliability: ReliabilityConfig, response_format: ResponseFormat, **kwargs):
+    def __init__(self, *, reliability: ReliabilityConfig, response_format: RoutingFormat, **kwargs):
         """Create the service, asking at ``response_format``'s level."""
         self.reliability, self.response_format = reliability, response_format
         super().__init__(**kwargs)
@@ -574,7 +606,7 @@ class TalkerChat(DecisionReplyMixin, NvidiaLLMService):
 
     @classmethod
     def from_config(
-        cls, endpoint: ModelEndpoint, reliability: ReliabilityConfig, response_format: ResponseFormat
+        cls, endpoint: ModelEndpoint, reliability: ReliabilityConfig, response_format: RoutingFormat
     ) -> TalkerChat:
         """Return the talker on a services entry's model endpoint, with the frontend's reliability settings."""
         extra = dict(endpoint.extra_params)
@@ -651,10 +683,10 @@ class Request:
     calls: bool = False
     include_history: bool = True
     history: tuple[dict, ...] | None = None
-    history_prefixes: dict[int, str] = field(default_factory=dict)
+    cut_mark: str = ""
     latest_turn_start: dict | None = None
-    tail_before_latest: bool = True
     background: str = ""
+    unfinished: str = ""
     keep_user_turns: bool = False
 
     def messages(self, messages: Sequence[dict]) -> list[dict]:
@@ -677,11 +709,13 @@ class Request:
                         f"{old['role']}: " + "\n  ".join(old["content"].splitlines()) for old in joined
                     )
                     joined = [{"role": "user", "content": f"Earlier dialogue, for context only:\n{dialogue}"}]
-                if self.tail_before_latest and tail:
+                    previous = None
+                if tail:
                     joined.append({"role": "user", "content": tail})
                     tail, previous = "", "developer"
             role, content = message.get("role"), standard_message_text(message)
-            content = self.history_prefixes.get(id(message), "") + content
+            if role == "assistant":
+                content = content.removesuffix(self.cut_mark)
             if role == "tool" or message.get("tool_calls"):
                 previous = role
                 if self.calls:
@@ -695,6 +729,8 @@ class Request:
                 joined.append({"role": role, "content": content})
         if self.background:
             joined.append({"role": "user", "content": self.background})
+        if self.unfinished:
+            joined.append({"role": "user", "content": self.unfinished})
         if tail:
             joined.append({"role": "user", "content": tail})
         return [{"role": "system", "content": self.system}, *joined]
@@ -743,9 +779,9 @@ class RoutingTexts:
 class Layout:
     """The request each call of the talker sends (:class:`Request`)."""
 
-    def __init__(self, prompts: PromptSet, json_rules: str, *, preset_routing: str = ""):
-        """Lay requests out in ``prompts``' words, the decision rules ``json_rules`` after each call's instructions."""
-        self.prompts, self.json_rules = prompts, json_rules
+    def __init__(self, prompts: PromptSet, *, preset_routing: str = ""):
+        """Lay requests out using the configured prompt text."""
+        self.prompts = prompts
         self.preset_routing = preset_routing
         self.routing_texts = RoutingTexts.named(prompts, *JsonDecision.entries)
 
@@ -802,7 +838,6 @@ class Layout:
         source_outcome: bool = False,
         single_task: bool = False,
         single_answer: bool = False,
-        sections: int = 0,
     ) -> Request:
         """Return the Writer's instructions and a distinct final message for the current update."""
         parts = self.answer_parts(
@@ -810,7 +845,6 @@ class Layout:
             routing_question=routing_question,
             source_outcome=source_outcome,
             with_context=bool(note) or single_task,
-            sections=sections,
         )
         notes = self.prompts.writer_notes
         cue = None
@@ -838,6 +872,11 @@ class Layout:
             label = self.prompts.update_label
         return self._writer(self.progress_parts([PromptPart("instructions", instructions)]), label + update, note)
 
+    def speech_check_in(self, instructions: str, note: str) -> Request:
+        """Ask only for a check-in while the queue still holds the caller's results."""
+        parts = self._writer_parts([PromptPart("instructions", instructions)], ("speech_check_in",))
+        return self._writer(parts, note, "")
+
     def answer_parts(
         self,
         instructions: Sequence[PromptPart],
@@ -845,7 +884,6 @@ class Layout:
         routing_question: bool = False,
         source_outcome: bool = False,
         with_context: bool = False,
-        sections: int = 0,
     ) -> list[PromptPart]:
         """Return the system instructions of an answer or a routing question in their request order."""
         if routing_question and self.prompts.routing_question:
@@ -856,29 +894,19 @@ class Layout:
             rules = ("commentary", "answer")
             if with_context and self.prompts.answer_cue:
                 rules += ("answer_cue",)
-        return self._writer_parts(instructions, rules, sections=sections)
+        return self._writer_parts(instructions, rules)
 
     def progress_parts(self, instructions: Sequence[PromptPart]) -> list[PromptPart]:
         """Return the progress system instructions in their request order."""
         return self._writer_parts(instructions, ("progress",))
 
-    def _writer_parts(
-        self, instructions: Sequence[PromptPart], rules: Sequence[str], *, sections: int = 0
-    ) -> list[PromptPart]:
-        format_part = PromptPart("agent_prompts.Cascade.json_rules", self.json_rules, "\n")
-        if sections:
-            keys = ", ".join(json.dumps(key) for key in ("action", *section_keys(sections)))
-            format_part = PromptPart(
-                "agent_prompts.Cascade.writer_batch_rules",
-                self.prompts.writer_batch_rules.format(keys=keys),
-                "\n",
-            )
+    def _writer_parts(self, instructions: Sequence[PromptPart], rules: Sequence[str]) -> list[PromptPart]:
         return [
             self._part("writer_frame_before"),
             *instructions,
             self._part("writer_frame_after"),
             *(self._part(name, "\n" if index == 0 or name == "answer_cue" else "") for index, name in enumerate(rules)),
-            format_part,
+            self._part("writer_rules", "\n"),
         ]
 
     def _part(self, name: str, sep: str = "") -> PromptPart:
@@ -893,9 +921,10 @@ class Layout:
         current = f"<current_update>\n{update}\n</current_update>" if update else ""
         return Request(
             system,
-            "\n\n".join(filter(None, (current, resume))),
-            tail_before_latest=False,
+            current,
+            cut_mark=self.prompts.cut_mark,
             background=note.strip(),
+            unfinished=resume,
             keep_user_turns=True,
         )
 
@@ -908,7 +937,7 @@ def floored(decision: TalkerDecision, *, work_open: bool, holding: str) -> Talke
     if action == "delegate" or (action == "speak" and decision.speech.strip()):
         return decision
     if action == "wait":
-        return TalkerDecision("wait", "", decision.diagnostics)
+        return decision
     return TalkerDecision("wait", "", {**decision.diagnostics, "recovery": "empty_speak"})
 
 

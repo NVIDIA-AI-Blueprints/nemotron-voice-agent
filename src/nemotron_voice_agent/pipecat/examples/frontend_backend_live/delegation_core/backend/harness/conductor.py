@@ -19,6 +19,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     IncompleteDecision,
     Place,
     PlacementExpired,
+    UncorrectedDecision,
 )
 
 from . import usage
@@ -275,6 +276,8 @@ class HarnessConductor:
                 await self._retire(cancel=False)
             return
         if turn.rejection is not None:
+            if turn.failure is None:
+                raise UncorrectedDecision(turn.rejection)
             raise turn.rejection
         completion = self.settings.agent.completion(ended)
         if completion.outcome == "succeeded" and turn.control_completed:

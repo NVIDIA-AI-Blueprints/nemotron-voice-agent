@@ -81,10 +81,6 @@ class PromptFileTests(unittest.TestCase):
                 {**json_only, "notice_update": {"content": "Status: {unknown}"}},
                 r"notice_update\n  Value error, notice_update must format with \{request\} and \{text\}",
             ),
-            "batch rules without their keys": (
-                {**json_only, "writer_batch_rules": entry},
-                r"writer_batch_rules\n  Value error, writer_batch_rules must format with \{keys\}",
-            ),
             "an unknown nested entry": (
                 {**json_only, "work_texts.extra": entry, "tools.extra": entry},
                 "work_texts.extra\n  Extra inputs(?s:.*)tools.extra\n  Extra inputs are not permitted",
@@ -118,6 +114,27 @@ class PromptFileTests(unittest.TestCase):
                 load_prompts()
         with self.assertRaisesRegex(KeyError, r"agent_prompts\.Cascade was not found in .*other\.yaml"):
             self.load("custom:\n  content: not the talker prompt\n")
+
+    def test_an_older_writer_catalog_uses_plain_text(self):
+        cascade = dict(GROUPS["Cascade"])
+        del cascade["writer_rules"]
+        del cascade["writer_notes.earlier_results"]
+        cascade.update(
+            dict.fromkeys(
+                (
+                    "json_rules",
+                    "writer_batch_rules",
+                    "call_hints.answer",
+                    "call_hints.progress",
+                    "writer_notes.heard_label",
+                ),
+                {"content": "Old JSON instructions."},
+            )
+        )
+        loaded = self.load(yaml.safe_dump({"agent_prompts": {**GROUPS, "Cascade": cascade}}))
+        self.assertEqual(loaded.cascade.writer_rules, LOADED.cascade.writer_rules)
+        self.assertEqual(loaded.cascade.writer_notes.earlier_results, LOADED.cascade.writer_notes.earlier_results)
+        self.assertEqual(loaded.cascade.routing, LOADED.cascade.routing)
 
     def test_reconnect_note_requires_plain_text_placeholders(self):
         for note in (

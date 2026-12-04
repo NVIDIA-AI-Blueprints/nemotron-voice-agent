@@ -202,19 +202,31 @@ class ResponseWriter:
             routing_question=routing_question,
         )
 
-    def message(self, text: str, phase: Phase, *, source_item: bool = False, routing_question: bool = False) -> dict:
+    def message(
+        self,
+        text: str,
+        phase: Phase,
+        *,
+        source_item: bool = False,
+        routing_question: bool = False,
+        individual_playback: bool = False,
+    ) -> dict:
         """Write an assistant message, explicitly scoped to its response for source-level notices."""
         item_id = uid("msg")
         opened = {"id": item_id, "type": "message", "status": "in_progress", "role": "assistant", "phase": phase}
-        index = self._added({**opened, "content": []}, source_item=source_item, routing_question=routing_question)
         empty = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
-        where = {"item_id": item_id, "output_index": index, "content_index": 0}
-        self._emit("response.content_part.added", **where, part=empty)
-        self._emit("response.output_text.delta", **where, delta=text, logprobs=[])
-        self._emit("response.output_text.done", **where, text=text, logprobs=[])
         item = output_message(item_id, text, phase)
-        self._emit("response.content_part.done", **where, part=item["content"][0])
-        self._done({**item, "_index": index}, source_item=source_item, routing_question=routing_question)
+        attribution = self._attribution
+        if individual_playback and attribution is not None:
+            attribution = replace(attribution, individual_playback=True)
+        with self.attributed(attribution):
+            index = self._added({**opened, "content": []}, source_item=source_item, routing_question=routing_question)
+            where = {"item_id": item_id, "output_index": index, "content_index": 0}
+            self._emit("response.content_part.added", **where, part=empty)
+            self._emit("response.output_text.delta", **where, delta=text, logprobs=[])
+            self._emit("response.output_text.done", **where, text=text, logprobs=[])
+            self._emit("response.content_part.done", **where, part=item["content"][0])
+            self._done({**item, "_index": index}, source_item=source_item, routing_question=routing_question)
         return item
 
     def function_call(self, call: dict) -> dict:

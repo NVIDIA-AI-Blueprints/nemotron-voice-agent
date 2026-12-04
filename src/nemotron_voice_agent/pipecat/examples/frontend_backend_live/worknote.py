@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
@@ -104,6 +104,9 @@ class PendingResult:
     parent: OpenWork
     branch: BranchWork | None
     task_ref: str | None
+    request_refs: tuple[str, ...]
+    request: str
+    task_label: str | None
 
 
 @dataclass(frozen=True)
@@ -143,6 +146,7 @@ class WorkNote:
         self.entries: dict[str, OpenWork] = {}
         self.branches: dict[str, BranchWork] = {}
         self._confirmed_requests: dict[str, tuple[int, str]] = {}
+        self._request_turns: dict[str, tuple[tuple[int, str], ...]] = {}
         self._scoped: set[str] = set()
         self._ready_items: dict[tuple[str, str], PendingResult] = {}
         self._settled_items: set[tuple[str, str]] = set()
@@ -250,6 +254,7 @@ class WorkNote:
         self._confirmed_requests = {
             source: part for source, part in self._confirmed_requests.items() if source in retained
         }
+        self._request_turns = {source: turns for source, turns in self._request_turns.items() if source in retained}
 
     @staticmethod
     def _inherit_progress(entry: BranchWork, previous: BranchWork, *, inherit_request: bool) -> None:
@@ -340,12 +345,17 @@ class WorkNote:
         for branch, entry in self.branches.items():
             entry.progress_offers = max(entry.progress_offers, received.get(branch, 0))
 
-    def restore_request_wording(self, confirmed: dict[str, str], ownership: WorkOwnership) -> None:
+    def restore_request_wording(
+        self, confirmed: dict[str, tuple[tuple[int | None, str], ...]], ownership: WorkOwnership
+    ) -> None:
         """Restore exact accepted wording after replay establishes its Core scope."""
-        for source, wording in confirmed.items():
+        for source, turns in confirmed.items():
             if source not in self._confirmed_requests:
                 self._made += 1
-                self._confirmed_requests[source] = (self._made, wording)
+                self._confirmed_requests[source] = (self._made, " ".join(words for _, words in turns))
+            identified = tuple((sequence, words) for sequence, words in turns if sequence is not None)
+            if len(identified) == len(turns):
+                self.remember_request_turns(source, identified)
         self._sync_request_sources(ownership)
 
     def branch_ended(self, branch_ref: str) -> None:
@@ -359,6 +369,10 @@ class WorkNote:
     def __contains__(self, delegation_id: str) -> bool:
         """Return whether the delegation is open in the note."""
         return delegation_id in self.entries
+
+    def request_confirmed(self, delegation_id: str) -> bool:
+        """Return whether the delegation was accepted for the retained work."""
+        return delegation_id in self._confirmed_requests
 
     def reserve(self, request: str) -> str | None:
         """Reserve an entry for a request about to be delegated, so no turn decided meanwhile reads "none"."""
@@ -568,8 +582,24 @@ class WorkNote:
                 entry.news = False
                 entry.revision += 1
             if item_id is not None:
+                task_ref = attribution.task_ref if attribution is not None else None
+                source = self._fact_entry(delegation_id, attribution) or entry
+                refs = (
+                    self._request_refs(source) if isinstance(source, BranchWork) and source.id == delegation_id else ()
+                )
+                if not refs:
+                    confirmed = self._confirmed_requests.get(delegation_id)
+                    # A reopened transport can still be indexed by its earlier caller turn.
+                    if confirmed is None or confirmed in entry.parts:
+                        refs = (delegation_id,)
+                request = entry.request if entry.id == delegation_id else self.result_request(delegation_id, None)
                 self._ready_items[delegation_id, item_id] = PendingResult(
-                    entry, branch, attribution.task_ref if attribution is not None else None
+                    entry,
+                    branch,
+                    task_ref,
+                    refs,
+                    request,
+                    self._task_labels(delegation_id).get(task_ref) if task_ref is not None else None,
                 )
         if branch is not None:
             branch.ready += 1
@@ -771,42 +801,57 @@ class WorkNote:
         projected_requests: Mapping[str, str] | None = None,
     ) -> str:
         """Describe work outside this reply using current execution and publication facts."""
+        recorded_requests = recorded_requests or {}
+        projected_requests = projected_requests or {}
+
+        def deferred_row(result: PendingResult, current_task: str = "") -> str:
+            source_labels = dict.fromkeys(
+                label
+                for ref in result.request_refs
+                if (label := projected_requests.get(ref) or recorded_requests.get(ref))
+            )
+            request = " / ".join(source_labels)
+            if not request and not current_task:
+                request = shorten(result.request) or self.prompts.typed_request_label
+            label = " — ".join(filter(None, (request, result.task_label or current_task)))
+            return f"- {label} — result for a later reply"
+
         published = set()
-        deferred = {}
+        deferred: dict[tuple[int, str, str | None], list[PendingResult]] = defaultdict(list)
         for identity, result in self._ready_items.items():
             scope = (id(result.branch or result.parent), identity[0], result.task_ref)
             published.add(scope)
             if identity not in selected:
-                deferred[scope] = result
+                deferred[scope].append(result)
         rows = []
         for entry in self.open():
             request_ref = sha256(entry.request.encode()).hexdigest() if entry.reserved else entry.id
             projected = " / ".join(
                 projected_requests[source]
                 for source in self._request_refs(entry) or (request_ref,)
-                if projected_requests and source in projected_requests
+                if source in projected_requests
             )
             tasks = self._tasks(entry)
             if tasks:
                 labels = self._task_labels(entry.id)
                 for task in tasks:
                     scope = (id(entry), entry.id, task.task_ref)
+                    label = labels.get(task.task_ref) or self._work_label(task.brief, len(rows) + 1)
                     if scope in deferred:
-                        state = "result for a later reply"
-                        deferred.pop(scope)
+                        rows.extend(deferred_row(result, label) for result in deferred.pop(scope))
+                        continue
                     elif scope in published or task.state in {"answered", "failed", "cancelled"}:
                         continue
                     else:
                         state = self._task_state(task)
-                    label = labels.get(task.task_ref) or self._work_label(task.brief, len(rows) + 1)
                     if projected:
                         label = f"{projected} — {label}"
                     rows.append(f"- {label} — {state}")
             scope = (id(entry), entry.id, None)
-            recorded = projected or (recorded_requests.get(request_ref) if recorded_requests is not None else None)
+            recorded = projected or recorded_requests.get(request_ref)
             if scope in deferred:
-                state = "result for a later reply"
-                deferred.pop(scope)
+                rows.extend(deferred_row(result) for result in deferred.pop(scope))
+                continue
             elif (
                 tasks
                 or scope in published
@@ -820,12 +865,7 @@ class WorkNote:
                 state = "waiting for application input" if entry.waits_for_app else "awaiting its own result"
             label = recorded or shorten(entry.request) or self.prompts.typed_request_label
             rows.append(f"- {label} — {state}")
-        for result in deferred.values():
-            parent = result.parent
-            request = shorten(parent.request) or self.prompts.typed_request_label
-            task = self._task_labels(parent.id).get(result.task_ref)
-            label = f"{request} — {task}" if task else request
-            rows.append(f"- {label} — result for a later reply")
+        rows.extend(deferred_row(result) for results in deferred.values() for result in results)
         return "\n".join(dict.fromkeys(rows))
 
     def newer_requests(self, delegation_ids: tuple[str, ...], work_refs: tuple[str, ...] = ()) -> tuple[dict, ...]:
@@ -1091,6 +1131,30 @@ class WorkNote:
         if part := self._confirmed_requests.get(delegation_id):
             return part[1]
         return ""
+
+    def remember_request_turns(self, source: str, turns: tuple[tuple[int, str], ...]) -> None:
+        """Keep the caller turn boundaries of an accepted handoff with its request identity."""
+        if turns:
+            self._request_turns[source] = turns
+
+    def request_turns(self) -> dict[int, tuple[str, tuple[tuple[int, str], ...]]]:
+        """Link each confirmed request part to its original caller turns, if retained."""
+        return {
+            order: (source, self._request_turns.get(source, ()))
+            for source, (order, _) in self._confirmed_requests.items()
+        }
+
+    def result_request_part(self, delegation_id: str, attribution: Attribution | None) -> tuple[int, str] | None:
+        """Return one confirmed input for the ready result, without restoring a work's whole chain."""
+        direct = self._confirmed_requests.get(delegation_id)
+        if attribution is None:
+            return direct
+        branch = self._branch(delegation_id, attribution)
+        if branch is None or not branch.request_known or branch.owner_revision != attribution.binding_revision:
+            return None
+        if direct is not None and direct in branch.parts:
+            return direct
+        return branch.parts[0] if len(branch.parts) == 1 else None
 
     def completed_result_source(self, attribution: Attribution) -> str | None:
         """Identify the source of one fully assigned and answered branch."""

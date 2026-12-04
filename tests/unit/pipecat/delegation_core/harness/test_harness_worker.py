@@ -48,7 +48,11 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskSpec,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData, WorkerDraft
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+    WorkerData,
+    WorkerDraft,
+    model_items,
+)
 from tests.unit.pipecat.delegation_core.harness.doubles import (
     FakeHost,
     FakeTaskContext,
@@ -654,34 +658,60 @@ class UnderTheImTests(IMCase):
         await until(lambda: len(sessions) > index and len(sessions[index].texts("prompt")) >= count)
         return sessions[index]
 
-    async def test_a_native_turn_without_a_decision_gets_one_core_repair_before_routing_fails(self):
-        for disconnected, repaired in itertools.product((False, True), repeat=2):
-            with self.subTest(disconnected=disconnected, repaired=repaired):
+    async def test_a_blocking_question_ends_the_native_turn_without_a_final_message(self):
+        im = self.session(self.runs)
+        admitted = im.admit(ask("Add a coffee."), delegation_id="D1")
+        native = await self.prompted(1)
+        run = self.runs.runs[0]
+        arguments = {"kind": "question", "message": "What size?", "wait_for_reply": True}
+        tool = asyncio.create_task(run.door.call("caller_message", arguments))
+        await until(lambda: native.cancels == 1)
+        self.assertFalse(tool.done())
+        native.end(native.last_prompt(), "cancelled")
+        receipt = json.loads(await tool)
+        self.assertTrue(receipt["wait_for_reply"])
+        events = await read_all(admitted.stream, timeout=2)
+        [question] = run.task.record.questions
+        self.assertEqual((question.open, question.dispatch, question.id), (True, "written", receipt["question_id"]))
+        self.assertEqual((answers(events), events[-1]["type"]), (["What size?"], "response.completed"))
+        self.assertEqual(len(native.texts("prompt")), 1)
+
+    async def test_a_native_turn_with_no_accepted_decision_gets_one_core_repair(self):
+        for ending, repaired in itertools.product(("missing", "disconnected", "refused"), (False, True)):
+            with self.subTest(ending=ending, repaired=repaired):
                 self.host = FakeHost(settings())
                 self.client, self.runs = self.host.runtime.client, Conducted(self.host)
                 im = self.session(self.runs)
 
-                def end_without_decision(session, disconnected):
-                    if disconnected:
+                async def end_without_decision(session, ending):
+                    if ending == "disconnected":
                         self.host.runtime.client.alive = False
                         replacement = type(self.host.runtime)()
                         replacement.client.sessions = self.client.sessions
                         self.host.runtime = replacement
                         session.end(1, None, error="connection lost", terminal_confirmed=False)
+                    elif ending == "refused":
+                        refusal = await self.runs.harness.door.call("submit_decision", {"actions": "not a plan"})
+                        self.assertEqual(json.loads(refusal)["status"], "rejected")
+                        session.end(1, usage=DECIDED)
                     else:
                         session.answer(1, "ack", "I will keep working.", usage=DECIDED)
 
                 admitted = im.admit(ask("Find a dinner table."), delegation_id="D1")
                 first = await self.prompted(1)
                 old_door = self.runs.harness.door
-                end_without_decision(first, disconnected)
+                await end_without_decision(first, ending)
                 fresh = await self.prompted(1, index=1)
                 self.assertTrue(first.retired and old_door.retired)
                 late = await submit_start(old_door, "D1", "Late decision.")
                 self.assertEqual(late, old_door.vocabulary.idle)
                 self.assertFalse(im.works)
                 retry_prompt = fresh.texts("prompt")[0]
-                self.assertIn("The previous turn ended without a complete decision.", retry_prompt)
+                if ending == "refused":
+                    self.assertIn("The previous decision was refused:", retry_prompt)
+                    self.assertIn("actions must be a JSON array", retry_prompt)
+                else:
+                    self.assertIn("The previous turn ended without a complete decision.", retry_prompt)
                 self.assertIn("Find a dinner table.", retry_prompt)
                 self.assertNotIn("decision_rejection", retry_prompt)
                 if repaired:
@@ -690,7 +720,7 @@ class UnderTheImTests(IMCase):
                     worker = await self.prompted(1, index=2)
                     worker.answer(1, "answer", "A table is available.", usage=USAGE)
                 else:
-                    end_without_decision(fresh, disconnected)
+                    await end_without_decision(fresh, ending)
                 events = await read_all(admitted.stream, timeout=2)
                 self.assertEqual(events[-1]["type"], "response.completed")
                 if not repaired:
@@ -884,7 +914,7 @@ class UnderTheImTests(IMCase):
         self.assertEqual(len(native.sent), 1)
         envelope = pending.items[-1]
         source = "D2"
-        self.assertIn(f"Caller reply references\n{source}", self.host.renderer.steering(pending))
+        self.assertIn(f"Caller input references\n{source}", self.host.renderer.steering(pending))
         self.assertEqual(run.task.input_revision, 1)
         resolution = {"resolutions": [{"question_id": "W1.1.Q1", "disposition": "answered", "input_ref": source}]}
         with self.assertRaisesRegex(ValueError, "newer applied"):
@@ -895,7 +925,8 @@ class UnderTheImTests(IMCase):
         self.assertEqual((len(self.runs.runs), len(self.client.sessions), native.cancels), (1, 1, 1))
         self.assertEqual(run.task.work.carrier, "D2")
         self.assertIn(source, native.texts("prompt")[1])
-        self.assertIn(envelope["content"][0]["text"], native.texts("prompt")[1])
+        self.assertIn(envelope.references, native.texts("prompt")[1])
+        self.assertNotIn(envelope.questions, native.texts("prompt")[1])
         await until(lambda: run.task.input_revision == 2)
         self.assertEqual(run.task.input_revision, 2)
         resolved = json.loads(await run.door.call("resolve_questions", resolution))
@@ -1041,7 +1072,8 @@ class UnderTheImTests(IMCase):
         updated = im.admit(ask(correction), delegation_id="D3")
         await until(lambda: native.cancels == 1)
         (steering,) = worker.foreground.next_prompts
-        self.assertNotIn(summary["id"], {item.get("id") for item in worker.task.history(extra=steering.items)})
+        history = worker.task.history(extra=steering.items)
+        self.assertNotIn(summary["id"], {item.get("id") for item in model_items(history)})
         native.end(1, "cancelled")
         await self.prompted(2, index=1)
         self.assertIn(correction, native.texts("prompt")[1])

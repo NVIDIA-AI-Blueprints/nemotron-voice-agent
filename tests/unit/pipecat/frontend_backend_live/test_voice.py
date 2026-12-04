@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 
 from loguru import logger
 from pipecat.frames.frames import (
+    LLMContextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
@@ -42,6 +43,7 @@ from tests.unit.pipecat.frontend_helpers import (
     TransportOutput,
     decision,
     tool_call,
+    writer_reply,
 )
 
 TEXTS, LINES, WORDS = PROMPTS.cascade, PROMPTS.lines, PROMPTS.cascade.transcript
@@ -186,7 +188,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_routing_history_uses_played_speech_instead_of_an_older_worker_answer(self):
         played, raw = "Orders are ready for pickup.", "The worker included an unvoiced pickup code."
-        async with CallHarness(decision("delegate"), decision("speak", played), decision("wait")) as call:
+        async with CallHarness(decision("delegate"), writer_reply(played), decision("wait")) as call:
             await call.delegate("Check my order.")
             call.port.answer("del_1", raw)
             await call.hear(played)
@@ -218,6 +220,80 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(last(call.request(1)), "okay go ahead")
             self.assertEqual(call.port.inputs, [])
+
+    async def test_an_explicit_hold_keeps_results_until_the_caller_is_ready_in_both_styles(self):
+        for style in ("json", "tools"):
+            with self.subTest(style=style):
+                if style == "json":
+                    delegate, hold, filler, resume = (
+                        decision("delegate"),
+                        [chunk('{"action":"wait","speech":"","hold_speech":true}', finish="stop")],
+                        decision("wait"),
+                        [chunk('{"action":"wait","speech":"","hold_speech":false}', finish="stop")],
+                    )
+                else:
+                    delegate, hold, filler, resume = (
+                        tool_call("delegate"),
+                        tool_call("wait", '{"hold_speech":true}', call_id="call_1"),
+                        tool_call("wait", call_id="call_2"),
+                        tool_call("wait", '{"hold_speech":false}', call_id="call_3"),
+                    )
+                async with CallHarness(
+                    delegate, hold, filler, resume, writer_reply("Order 42 is ready."), style=style
+                ) as call:
+                    events = observed(call)
+                    await call.delegate("Check my order.")
+                    await call.say("Can you wait?")
+                    await call.until(lambda events=events: ("speech.held", {}) in events, "the hold")
+                    call.port.answer("del_1", "Order 42 is ready.")
+                    await call.say("Mm-hmm.")
+                    await call.until(lambda events=events: len(decided(events)) == 3, "the filler routing decision")
+                    await call.quiet()
+                    self.assertEqual(len(call.chat.requests), 3)
+                    self.assertEqual(call.said(), [])
+                    self.assertEqual(len(call.port.inputs), 1)
+                    self.assertTrue(call.voice.owed)
+                    self.assertIn(TEXTS.speech_hold_note, str(call.request(2)["messages"]))
+                    await call.say("Okay, go ahead.")
+                    await call.hear("Order 42 is ready.")
+                    await call.quiet()
+                    self.assertEqual(len(call.chat.requests), 5)
+                    self.assertEqual(len(call.port.inputs), 1)
+
+    async def test_a_hold_check_in_is_offered_once_and_keeps_the_answers_queued(self):
+        config = settings(speech=CONFIG.speech.model_copy(update={"pause_check_in_seconds": 0.3}))
+        hold = [chunk('{"action":"wait","speech":"","hold_speech":true}', finish="stop")]
+        script = (
+            decision("delegate"),
+            hold,
+            writer_reply("Ready to continue?"),
+            [chunk('{"action":"delegate","speech":"","hold_speech":true}', finish="stop")],
+            writer_reply("Order 42 is ready."),
+        )
+        async with CallHarness(*script, config=config) as call:
+            events = observed(call)
+            now = 0.0
+            call.voice.clock = lambda: now
+            await call.delegate("Check my order.")
+            await call.say("Can you wait?")
+            await call.until(lambda: ("speech.held", {}) in events, "the hold")
+            call.port.answer("del_1", "Order 42 is ready.")
+            await call.stt.push_frame(ProposedUserStartedSpeakingFrame())
+            await call.until(lambda: call.voice.floor.caller_speaking, "the caller holding the floor")
+            now += 1.0
+            call.voice._cancel_speech_check_in()
+            call.voice._wake_for_speech_check_in()
+            await call.quiet()
+            self.assertEqual(len(call.chat.requests), 2)
+            await call.stt.push_frame(ProposedUserStoppedSpeakingFrame())
+            await call.hear("Ready to continue?")
+            await call.quiet(0.2)
+            self.assertEqual(len(call.chat.requests), 3)
+            self.assertNotIn("Order 42 is ready", str(call.request(2)["messages"]))
+            self.assertIn("seconds ago", last(call.request(2)))
+            self.assertTrue(call.voice.owed)
+            await call.delegate("Check my other order, too.", count=2)
+            await call.hear("Ready to continue?", "Order 42 is ready.")
 
     async def test_a_note_no_run_took_up_leaves_at_the_next_run(self):
         async with CallHarness(decision("speak", "Sure.")) as call:
@@ -304,7 +380,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(logger.remove, logger.add(logged.append, level="DEBUG", format="{message}"))
         for style in ("json", "tools"):
             first = decision("delegate") if style == "json" else tool_call("delegate", call_id="first")
-            failed = decision("speak", "Thursday at 09:15 costs $20.", finish="length")
+            failed = writer_reply("Thursday at 09:15 costs $20.", finish="length")
             with self.subTest(style=style):
                 async with CallHarness(first, failed if style == "json" else _timeout(), style=style) as call:
                     await call.say("Check the available appointments.")
@@ -312,10 +388,8 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     call.port.answer("del_1", update)
                     await call.hear(update)
                     writer = call.request(1)
-                    if style == "json":
-                        self.assertFalse(writer["stream"])
-                        self.assertEqual(enum(writer), ["speak"])
-                        self.assertTrue(writer["response_format"]["json_schema"]["strict"])
+                    self.assertFalse(writer["stream"])
+                    self.assertIsNone(writer.get("response_format"))
                     self.assertIn("You are Remy.", system(writer))
                     self.assertIn(update, last(writer))
                     self.assertEqual(len(call.port.inputs), 1)
@@ -328,7 +402,8 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             for heard in (False, True):
                 first = decision("delegate") if style == "json" else tool_call("delegate", call_id="first")
                 next_turn = decision("delegate") if style == "json" else tool_call("delegate", call_id="next")
-                script = (first, decision("speak", question), next_turn, decision("speak", question))
+                reply = writer_reply(question)
+                script = (first, reply, next_turn) if heard else (first, next_turn, reply)
                 with self.subTest(style=style, heard=heard):
                     async with CallHarness(*script, style=style) as call:
                         await call.delegate("Please check my order.")
@@ -341,7 +416,8 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
                             async def answer_while_caller_speaks():
                                 call.port.answer("del_1", question)
-                                await call.until(lambda: len(call.chat.requests) == 2, "the question worded early")
+                                await call.until(lambda: call.voice.owed, "the question queued")
+                                self.assertEqual(len(call.chat.requests), 1)
                                 self.assertEqual(call.said(), [])
 
                             await caller_speaks(call, "Okay", answer_while_caller_speaks)
@@ -367,7 +443,12 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_each_delegation_carries_what_was_heard_since(self):
         lines = ["Let me check.", "We have Earl Grey.", "One moment.", "Your order is placed."]
-        script = [decision(action, line) for action, line in zip(["delegate", "speak"] * 2, lines, strict=True)]
+        script = (
+            decision("delegate", lines[0]),
+            writer_reply(lines[1]),
+            decision("delegate", lines[2]),
+            writer_reply(lines[3]),
+        )
         async with CallHarness(*script) as call:
             await call.say("What teas do you have?")
             await call.until(lambda: call.said() == lines[:1], "the first lead-in")
@@ -408,7 +489,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(words=words):
                 seed = [*SEED, {"role": "assistant", "content": "Hi there."}]
-                async with CallHarness(decision("delegate", ""), decision("speak", words), seed=seed) as call:
+                async with CallHarness(decision("delegate", ""), writer_reply(words), seed=seed) as call:
                     await call.say("What teas?")
                     await call.until(lambda: call.port.inputs, "the delegation")
                     call.port.answer("del_1", update)
@@ -422,8 +503,8 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         async with CallHarness(
             decision("delegate", first),
             decision("delegate", second),
-            decision("speak", trains),
-            decision("speak", fares),
+            writer_reply(trains),
+            writer_reply(fares),
         ) as call:
             at_idle(call)
             await call.delegate("Check train times.")
@@ -444,15 +525,14 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             call.port.answer("del_2", fares)
             await call.hear(first, second, trains, fares)
             self.assertIn(
-                {"role": "assistant", "content": TEXTS.writer_notes.heard_label + trains},
+                {"role": "assistant", "content": trains},
                 call.request(3)["messages"],
             )
             await call.quiet()
             self.assertEqual((len(call.chat.requests), len(call.port.inputs)), (4, 2))
 
     async def test_valid_writer_silence_journals_its_items_and_preserves_a_fixed_notice(self):
-        omitted = [chunk('{"action":"speak","update_1":"","update_2":""}'), chunk(finish="stop")]
-        async with CallHarness(decision("delegate"), omitted) as call:
+        async with CallHarness(decision("delegate"), writer_reply()) as call:
             await call.say("You may omit these already-known results.")
             await call.until(lambda: call.port.inputs, "the source")
             call.port.answer("del_1", "Old address reference.", "Independent already-known balance.")
@@ -478,7 +558,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Independent already-known balance.", str(call.context.get_messages()))
 
     async def test_failed_mixed_wording_withholds_old_source_without_losing_current_independent_result(self):
-        cases = ((_timeout(), False), ([chunk("not a decision", finish="stop")], False), (_timeout(), True))
+        cases = ((_timeout(), False), (writer_reply("Incomplete.", finish="length"), False), (_timeout(), True))
         for failure, late_app_input in cases:
             with self.subTest(failure=type(failure).__name__, late_app_input=late_app_input):
                 async with CallHarness(decision("delegate"), decision("delegate"), failure) as call:
@@ -515,10 +595,9 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         corrected = "The address is now 1234 Elm Street."
         script = (
             decision("delegate"),
-            decision("speak", old),  # Prepared while the caller speaks; invalidated before speech by the correction.
             decision("delegate", lead_in),
-            decision("speak", ""),
-            decision("speak", corrected),
+            writer_reply(""),
+            writer_reply(corrected),
             decision("delegate"),
         )
         async with CallHarness(*script) as call:
@@ -526,19 +605,17 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
             async def old_result_arrives():
                 call.port.answer("del_1", old)
-                await call.until(lambda: len(call.chat.requests) == 2, "old wording prepared while caller speaks")
+                await call.until(lambda: call.voice.owed, "old result queued while caller speaks")
+                self.assertEqual(len(call.chat.requests), 1)
 
             call.output.playing.clear()
             await caller_speaks(call, "Sorry, it should be 1234, not 134. Please fix that.", old_result_arrives)
-            await call.until(lambda: len(call.chat.requests) == 4, "revised wording while its lead-in is pending")
-            writer = call.request(3)
+            await call.until(lambda: len(call.chat.requests) == 3, "wording after the correction is routed")
+            writer = call.request(2)
             self.assertEqual(
                 writer["messages"][1:3],
                 [
-                    {
-                        "role": "user",
-                        "content": "Earlier dialogue, for context only:\nuser: Confirm my delivery address.",
-                    },
+                    {"role": "user", "content": "Confirm my delivery address."},
                     {"role": "user", "content": "Sorry, it should be 1234, not 134. Please fix that."},
                 ],
             )
@@ -581,12 +658,8 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 held = asyncio.Event()
                 first = "We have tea."
                 line = f"{first} {second}"
-                joint = [
-                    chunk(json.dumps({"action": "speak", "update_1": first, "update_2": second})),
-                    chunk(finish="stop"),
-                ]
-                relay = [chunk('{"action":"speak",'), held, chunk('"speech":"Tea."}'), chunk(finish="stop")]
-                async with CallHarness(decision("delegate", ""), relay, joint) as call:
+                relay = [held, *writer_reply("Tea.")]
+                async with CallHarness(decision("delegate", ""), relay, writer_reply(line)) as call:
                     at_idle(call)
                     await call.say(asked)
                     await call.until(lambda: call.port.inputs, "the delegation")
@@ -600,20 +673,21 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     held.set()
                     await call.until(lambda line=line: call.said() == [line], "one line for both")
                     request = call.request(2)
-                    self.assertIn(
-                        TEXTS.writer_batch_rules.format(keys='"action", "update_1", "update_2"'), system(request)
-                    )
-                    update = last(request)
-                    first_update, second_update = update.split("update_1:", 1)[1].split("update_2:", 1)
-                    self.assertIn("Tea: yes.", first_update)
-                    self.assertIn(news, second_update)
+                    self.assertIsNone(request.get("response_format"))
+                    self.assertNotIn("update_1", str(request["messages"]))
+                    self.assertLess(last(request).index("Tea: yes."), last(request).index(news))
                     await call.quiet()
                     self.assertEqual(len(call.chat.requests), 3)
+                    if case == "a result":
+                        [played] = call.voice.spoken.presentations
+                        receipt = call.voice.spoken.presentation(played)
+                        self.assertEqual(receipt["recorded_sentence_prefix"], line)
+                        self.assertEqual(receipt["results"], [])
 
     async def test_a_handover_while_worded_keeps_what_was_heard(self):
         held = asyncio.Event()
-        relay = [chunk('{"action":"speak",'), held, chunk('"speech":"Yes, tea."}'), chunk(finish="stop")]
-        async with CallHarness(decision("delegate", "One moment."), relay, decision("speak", "Yes, tea.")) as call:
+        relay = [held, *writer_reply("Yes, tea.")]
+        async with CallHarness(decision("delegate", "One moment."), relay, writer_reply("Yes, tea.")) as call:
             at_idle(call)
             await call.say("Tea?")
             await call.hear("One moment.")
@@ -624,7 +698,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             held.set()
             await call.hear("One moment.", "Yes, tea.")
             for request in call.chat.requests[1:]:
-                self.assertIn(TEXTS.update_label + '{"speech": "Tea: yes."}', last(request))
+                self.assertIn(TEXTS.update_label + "Tea: yes.", last(request))
                 self.assertNotIn("One moment.", str(request["messages"]))
             self.assertEqual(call.voice.spoken.context_lines(("del_2",), ()), ())
             await call.quiet()
@@ -632,7 +706,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.context.get_messages()[-2:], [result, {"role": "assistant", "content": "Yes, tea."}])
 
     async def test_commentary_is_worded_and_thinking_stays_silent(self):
-        async with CallHarness(decision("speak", "Your table is ready.")) as call:
+        async with CallHarness(writer_reply("Your table is ready.")) as call:
             call.voice.thinking("The caller is a regular.")
             call.voice.typed("Is table 4 free?")
             call.voice.commentary("Table 4 is ready.")
@@ -644,7 +718,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("The caller is a regular.", carried(call)[0])
 
     async def test_a_result_is_worded_while_its_lead_in_plays(self):
-        async with CallHarness(decision("delegate", "Let me check."), decision("speak", "We have Earl Grey.")) as call:
+        async with CallHarness(decision("delegate", "Let me check."), writer_reply("We have Earl Grey.")) as call:
             call.output.playing.clear()
             await call.say("What teas?")
             await call.until(
@@ -657,10 +731,10 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             await call.until(lambda: len(call.chat.requests) == 2, "the relay worded while the lead-in plays")
             relay = call.request(1)
             self.assertFalse(relay["stream"])
-            self.assertEqual(enum(relay), ["speak"])
+            self.assertIsNone(relay.get("response_format"))
             self.assertNotIn("Let me check.", str(relay["messages"]))
             self.assertEqual(relay["messages"][1]["content"].splitlines()[0], "What teas?")
-            self.assertIn(TEXTS.update_label + '{"speech": "Teas: Earl Grey"}', last(relay))
+            self.assertIn(TEXTS.update_label + "Teas: Earl Grey", last(relay))
             self.assertNotIn("Playback has no recorded words yet.", str(relay["messages"]))
             self.assertEqual(sum(message["content"].count("What teas?") for message in relay["messages"]), 1)
             self.assertEqual(call.said(), [])
@@ -671,15 +745,24 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_early_wording_is_redone_with_the_played_reply(self):
         held = asyncio.Event()
-        original = decision("speak", "Earl Grey is in stock.")
-        original.insert(1, held)
+        original = [held, *writer_reply("Earl Grey is in stock.")]
         script = [
             decision("delegate", ""),
             original,
             decision("speak", "Let me see."),
-            decision("speak", "And Earl Grey."),
+            writer_reply("And Earl Grey."),
         ]
         async with CallHarness(*script) as call:
+            scheduled = runs(call)
+            at_output = asyncio.Event()
+            play_reply = asyncio.Event()
+
+            @call.output.event_handler("on_before_process_frame")
+            async def hold_reply(_, frame):
+                if isinstance(frame, TTSStartedFrame) and not at_output.is_set():
+                    at_output.set()
+                    await play_reply.wait()
+
             await call.say("What teas?")
             await call.until(lambda: call.port.inputs, "the delegation")
             call.port.answer("del_1", "Teas: Earl Grey")
@@ -690,12 +773,18 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
                 self.assertEqual(len(call.chat.requests), 2)
 
-            call.output.playing.clear()
             await caller_speaks(call, "Any news?", interrupted)
-            await call.until(lambda: call.tts.spoken == ["Let me see."], "the direct reply playing")
-            self.assertEqual(len(call.chat.requests), 3)
-            held.set()
-            call.output.playing.set()
+            try:
+                await call.until(at_output.is_set, "the direct reply waiting at output")
+                self.assertEqual(len(call.chat.requests), 3)
+                held.set()
+                before = len(scheduled)
+                await call.talker.queue_frame(LLMContextFrame(call.context))
+                await call.until(lambda: len(scheduled) > before, "a scheduled run before the reply settles")
+                self.assertIsNone(scheduled[-1])
+                self.assertEqual(len(call.chat.requests), 3)
+            finally:
+                play_reply.set()
             await call.hear("Let me see.", "And Earl Grey.")
             writer = call.request(3)
             self.assertIn({"role": "assistant", "content": "Let me see."}, writer["messages"])
@@ -704,8 +793,13 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_result_nobody_heard_is_said_again_once(self):
         # The unheard line wrote its result ahead of it; the retry moves the result to right before its new line.
-        script = (decision("delegate", ""), decision("speak", "We have tea."), decision("speak", "Tea."))
-        async with CallHarness(*script, decision("wait"), decision("speak", "Tea.")) as call:
+        script = (
+            decision("delegate", ""),
+            writer_reply("We have tea."),
+            decision("wait"),
+            writer_reply("Tea."),
+        )
+        async with CallHarness(*script) as call:
             await call.say("What teas?")
             await call.until(lambda: call.port.inputs, "the delegation")
             call.output.playing.clear()
@@ -715,21 +809,22 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             await call.until(lambda: call.tts.spoken == ["We have tea."], "the worded result on its way")
             await call.until(lambda: result in call.context.get_messages(), "the result written ahead of its line")
 
-            async def worded_again():
-                await call.until(lambda: len(call.chat.requests) == 3, "the result worded again")
-                self.assertNotIn(result, [*call.context.get_messages(), *call.voice.sent])
+            async def result_waits_for_input():
+                await call.until(lambda: result not in call.context.get_messages(), "the interrupted result requeued")
+                self.assertNotIn(result, call.voice.sent)
+                self.assertEqual(len(call.chat.requests), 2)
 
-            await caller_speaks(call, "sorry?", worded_again)
+            await caller_speaks(call, "sorry?", result_waits_for_input)
             call.output.pause_at = lambda frame: False
             call.output.playing.set()
             await call.hear("Tea.")
-            self.assertEqual(len(call.chat.requests), 5)
-            self.assertIn(TEXTS.update_label + '{"speech": "Earl Grey."}', last(call.request(2)))
-            self.assertIn("user: What teas?", call.request(3)["messages"][1]["content"])
-            self.assertEqual(last(call.request(3)), "sorry?")
+            self.assertEqual(len(call.chat.requests), 4)
+            self.assertIn("user: What teas?", call.request(2)["messages"][1]["content"])
+            self.assertEqual(last(call.request(2)), "sorry?")
+            self.assertIn(TEXTS.update_label + "Earl Grey.", last(call.request(3)))
             self.assertIn(
                 "sorry?",
-                "\n".join(message["content"] for message in call.request(4)["messages"][:-1]),
+                "\n".join(message["content"] for message in call.request(3)["messages"][:-1]),
                 "re-wording retains the actually arrived caller turn before its separate update",
             )
             await call.quiet()
@@ -760,13 +855,13 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 asyncio.get_running_loop().call_soon(self.answer, delegation_id, "Teas: Earl Grey")
                 return delegation_id
 
-        script = (decision("delegate", "Let me check."), decision("speak", "We have Earl Grey."))
+        script = (decision("delegate", "Let me check."), writer_reply("We have Earl Grey."))
         async with CallHarness(*script, port=AtOnce()) as call:
             await call.say("What teas?")
             await call.hear("Let me check.", "We have Earl Grey.")
             await call.quiet()
             self.assertEqual(len(call.chat.requests), 2)
-            self.assertIn(TEXTS.update_label + '{"speech": "Teas: Earl Grey"}', last(call.request(1)))
+            self.assertIn(TEXTS.update_label + "Teas: Earl Grey", last(call.request(1)))
             self.assertNotIn("An earlier update is queued.", str(call.request(1)["messages"]))
 
     async def test_empty_thinking_or_commentary_drops_a_lead_in(self):
@@ -790,7 +885,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_result_with_no_audio_after_retry_settles_without_more_wording(self):
         result = "Your order is ready."
         tts = ToneTTS(silent={result}, stop_frame_timeout_s=0.2)
-        script = (decision("delegate"), decision("speak", result), decision("speak", result))
+        script = (decision("delegate"), writer_reply(result))
         async with CallHarness(*script, tts=tts) as call:
             await call.say("Check my order.")
             await call.until(lambda: call.port.inputs, "the delegation")
@@ -828,7 +923,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_result_retains_confirmed_speech_after_a_failed_transport_write(self):
         first, second = "Your total is five dollars.", "Anything else?"
         output = TransportOutput(chunk_ms=50, reject_first=True)
-        script = (decision("delegate"), decision("speak", f"{first} {second}"), decision("delegate"))
+        script = (decision("delegate"), writer_reply(f"{first} {second}"), decision("delegate"))
         async with CallHarness(*script, tts=ToneTTS(word_ms=10), output=output) as call:
             await call.delegate("What do I owe?")
             call.port.answer("del_1", f"{first} {second}")
@@ -902,7 +997,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
                 tts._run_tts_per_sentence = synthesize
                 tts._synth_task_handler = AsyncMock()
                 tts._signal_synthesis_close = finish_stream
-                script = (decision("delegate"), decision("speak", result), decision("delegate"))
+                script = (decision("delegate"), writer_reply(result), decision("delegate"))
                 async with CallHarness(*script, tts=tts, output=TransportOutput(chunk_ms=50)) as call:
                     await call.delegate("What do I owe?")
                     call.port.answer("del_1", result)
@@ -945,7 +1040,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(call.run.done())
         text = "Your order is ready."
         tts = ToneTTS(silent={text}, stop_frame_timeout_s=0.2)
-        async with CallHarness(decision("delegate"), decision("speak", text), tts=tts) as call:
+        async with CallHarness(decision("delegate"), writer_reply(text), tts=tts) as call:
             await call.say("Check my order.")
             await call.until(lambda: call.port.inputs, "the original backend request")
             call.output.playing.clear()
@@ -1126,9 +1221,9 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(position=position):
                 async with CallHarness(
                     decision("delegate", ""),
-                    decision("speak", answer_text),
+                    writer_reply(answer_text),
                     decision("speak", presence),
-                    decision("speak", retry),
+                    writer_reply(retry),
                 ) as call:
                     at_idle(call)
                     await call.delegate("Check my train departure and platform.")
@@ -1147,12 +1242,9 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
                     await call.hear(cut, presence, remaining)
                     messages = call.request(3)["messages"]
                     self.assertNotIn(played, messages[-1]["content"])
-                    recorded = f"assistant: {TEXTS.writer_notes.heard_label.rstrip()}\n  {cut}"
-                    self.assertIn(recorded, messages[1]["content"])
+                    self.assertIn({"role": "assistant", "content": played}, messages)
                     self.assertIn(
-                        TEXTS.writer_notes.unfinished.format(
-                            text=f'Earlier caller request: "Check my train departure and platform."\n{retry}'
-                        ),
+                        TEXTS.writer_notes.unfinished.format(text=retry),
                         messages[-1]["content"],
                     )
                     self.assertNotIn(TEXTS.update_label, messages[-1]["content"])
@@ -1162,9 +1254,9 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
         answer = "We have Earl Grey and green tea."
         script = (
             decision("delegate", ""),
-            decision("speak", answer),
+            writer_reply(answer),
             decision("delegate", ""),
-            decision("speak", answer),
+            writer_reply(answer),
         )
         async with CallHarness(*script, tts=ToneTTS(word_ms=250)) as call:
             at_idle(call)
@@ -1185,9 +1277,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             resumed = last(call.request(3))
             self.assertNotIn("Earlier speech stopped before any words were recorded.", str(call.request(3)["messages"]))
             self.assertIn(
-                TEXTS.writer_notes.unfinished.format(
-                    text='Earlier caller request: "What teas do you have?"\nTeas: Earl Grey, green'
-                ),
+                TEXTS.writer_notes.unfinished.format(text=answer),
                 resumed,
             )
             self.assertNotIn(TEXTS.update_label, resumed)
@@ -1197,7 +1287,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
 class WorkTests(unittest.IsolatedAsyncioTestCase):
     async def test_progress_for_two_jobs_uses_only_their_current_updates(self):
         async with CallHarness(
-            decision("speak", "Checking the fare and coverage."),
+            writer_reply("Checking the fare and coverage."),
             config=settings(delegation={"progress_after_seconds": 0.1}),
         ) as call:
             work = call.voice.worknote
@@ -1218,7 +1308,7 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_quiet_spell_brings_a_progress_line(self):
         handoff, status = "Let me check.", "Still on it."
-        script = (decision("delegate", handoff), *(decision("speak", line) for line in (handoff, status, status)))
+        script = (decision("delegate", handoff), *(writer_reply(line) for line in (handoff, status, status)))
         async with CallHarness(*script, config=settings(delegation={"progress_after_seconds": 0.2})) as call:
             await call.say("Place my order.")
             await call.until(lambda: call.port.inputs, "the delegation")
@@ -1248,8 +1338,8 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
 
     async def check_progress_replacement(self, commentary, spoken):
         held = asyncio.Event()
-        progress = [chunk('{"action":"speak",'), held, chunk('"speech":"Still on it."}'), chunk(finish="stop")]
-        script = (decision("delegate"), progress, decision("speak", spoken))
+        progress = [held, *writer_reply("Still on it.")]
+        script = (decision("delegate"), progress, writer_reply(spoken))
         async with CallHarness(*script, config=settings(delegation={"progress_after_seconds": 0.2})) as call:
             await call.say("Place my order.")
             await call.until(lambda: call.port.inputs, "the delegation")
@@ -1270,7 +1360,7 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(work.entries["del_1"].news)
 
     async def test_the_greeting_is_worded_or_uses_its_fallback_and_retains_only_played_words(self):
-        for script, said in (((decision("speak", "Hi, I'm Remy."),), "Hi, I'm Remy."), ((_timeout(),), LINES.greeting)):
+        for script, said in (((writer_reply("Hi, I'm Remy."),), "Hi, I'm Remy."), ((_timeout(),), LINES.greeting)):
             with self.subTest(said=said):
                 async with CallHarness(*script, decision("wait")) as call:
                     call.talker.response_format = RESPONSE_FORMATS["none"]
@@ -1278,8 +1368,7 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
                     await call.until(lambda said=said: call.said() == [said], "the greeting")
                     greeting = call.request(0)
                     self.assertIsNone(greeting.get("response_format"))
-                    self.assertIn('Use "speak" for the action.', system(greeting))
-                    self.assertIn("When silence applies, use an empty speech string.", system(greeting))
+                    self.assertIn(TEXTS.writer_rules, system(greeting))
                     self.assertIn(LINES.intro, last(greeting))
                     await call.say("What tea do you have?")
                     await call.until(lambda: len(call.chat.requests) == 2, "routing after the greeting")
@@ -1307,12 +1396,13 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         return limit
 
     async def test_the_bound_keeps_the_newest_group_and_unsaid_items(self):
-        call = CallHarness(config=self.budget(1000, 0.8))
+        call = CallHarness()
         result = {"role": "developer", "content": TEXTS.result_label + "Order 42 is ready."}
         call.voice.kinds[id(result)] = (result, RESULT)
         call.voice.unsaid.add(id(result))
         newest = "newest " * 700
         older = {"role": "user", "content": "Earlier request."}
+        self.fit_first_turn(call, older["content"], 0.8)
         call.context.set_messages([older])
         self.assertIsNotNone(call.voice._routing([older]).request)
         call.context.set_messages(
@@ -1386,7 +1476,9 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         turns = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "One."}]
         tokens = message_tokens(SEED[0]) + sum(map(message_tokens, [*turns, {"role": "user", "content": "second"}]))
         script = (decision("speak", "One."), decision("speak", "A long reply about the scones. " * 6))
-        async with CallHarness(*script, config=self.budget(1000, (tokens + 100) / 4000)) as call:
+        context_tokens = 1200
+        config = self.budget(context_tokens, (tokens + 100) / (4 * context_tokens))
+        async with CallHarness(*script, config=config) as call:
             await call.say("first")
             await call.hear("One.")
             call.output.playing.clear()
@@ -1557,7 +1649,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
             chunk(finish="tool_calls"),
         ]
         again = tool_call("delegate", '{"lead_in": "Checking the scones."}', call_id="call_C")
-        script = (tool_call("delegate", LEAD_IN), cut, again, decision("speak", "We have Earl Grey."))
+        script = (tool_call("delegate", LEAD_IN), cut, again, writer_reply("We have Earl Grey."))
         async with CallHarness(*script, style="tools") as call:
             at_idle(call)
             events = observed(call)
