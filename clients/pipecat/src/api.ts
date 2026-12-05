@@ -393,7 +393,10 @@ export function useVoiceCatalog(
 
 export type SessionConfig = Record<string, string | Record<string, string>>;
 
-export async function createSessionConfig(config: SessionConfig): Promise<string> {
+export type SessionTicket = { ticket: string; sessionId: string };
+
+/** Validates the config server-side and returns a signed ticket that any worker can redeem to start the session. */
+export async function createSessionConfig(config: SessionConfig): Promise<SessionTicket> {
   const res = await fetch("/api/session-config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -404,75 +407,10 @@ export async function createSessionConfig(config: SessionConfig): Promise<string
     const details = body ? `: ${body.slice(0, 200)}` : "";
     throw new Error(`HTTP ${res.status}${details}`);
   }
-  const data = await res.json();
-  return data.session_id;
-}
-
-export async function createWebRTCSession(config: SessionConfig): Promise<string> {
-  const res = await fetch("/api/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const details = body ? `: ${body.slice(0, 200)}` : "";
-    throw new Error(`HTTP ${res.status}${details}`);
-  }
-
-  const data = await res.json() as { webrtcUrl?: string };
-  if (!data.webrtcUrl) {
-    throw new Error("WebRTC start did not return a connection URL");
-  }
-  return data.webrtcUrl;
-}
-
-export async function uploadAttachment(sessionId: string, file: File, kind: string) {
-  const form = new FormData();
-  form.append("file", file);
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments?kind=${encodeURIComponent(kind)}`, {
-    method: "POST",
-    body: form,
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const details = body ? `: ${body.slice(0, 200)}` : "";
-    throw new Error(`HTTP ${res.status}${details}`);
-  }
-  return res.json();
+  const data = await res.json() as { ticket: string; session_id: string };
+  return { ticket: data.ticket, sessionId: data.session_id };
 }
 
 export async function getWebcamConfig(): Promise<WebcamConfig> {
   return fetchJson<WebcamConfig>("/api/webcam-config");
-}
-
-export async function uploadWebcamFrame(sessionId: string, frame: Blob) {
-  const form = new FormData();
-  form.append("file", frame, "webcam-frame.jpg");
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/webcam/frames`, {
-    method: "POST",
-    body: form,
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const details = body ? `: ${body.slice(0, 200)}` : "";
-    throw new Error(`HTTP ${res.status}${details}`);
-  }
-  return res.json();
-}
-
-export async function uploadWebcamCapture(sessionId: string, frame: Blob, requestId: string) {
-  const form = new FormData();
-  form.append("file", frame, "focused-capture.jpg");
-  form.append("request_id", requestId);
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/webcam/capture`, {
-    method: "POST",
-    body: form,
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    const details = body ? `: ${body.slice(0, 200)}` : "";
-    throw new Error(`HTTP ${res.status}${details}`);
-  }
-  return res.json();
 }

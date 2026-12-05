@@ -7,7 +7,6 @@ import { useConnectionState } from "../hooks/useConnectionState";
 import { useApp } from "../context/useApp";
 import {
   createSessionConfig,
-  createWebRTCSession,
   serviceSettingsKey,
   useServiceCatalog,
   type DeploymentOption,
@@ -21,7 +20,10 @@ import {
 import { DevicesSection } from "./status-panel/DevicesSection";
 
 type StartBotClient = {
-  connect: (args: { wsUrl?: string; webrtcUrl?: string }) => Promise<void>;
+  connect: (args: {
+    wsUrl?: string;
+    webrtcRequestParams?: { endpoint: string; requestData?: Record<string, unknown> };
+  }) => Promise<void>;
   disconnect: () => Promise<void>;
   initDevices: () => Promise<void>;
 };
@@ -198,11 +200,6 @@ function buildSessionConfig({
   return config;
 }
 
-function sessionIdFromWebRTCUrl(url: string): string {
-  const query = url.split("?", 2)[1] ?? "";
-  return new URLSearchParams(query).get("session_id") ?? "";
-}
-
 export function Header({ onClientReset }: Readonly<HeaderProps>) {
   const client = usePipecatClient() as StartBotClient | undefined;
   const { isConnected, isConnecting } = useConnectionState();
@@ -269,24 +266,25 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
           speakerDiarizationEnabled,
         });
 
-        if (selectedTransport === "websocket") {
-          const sessionId = await createSessionConfig(config);
-          if (!mountedRef.current) return;
-          const qs = `session_id=${sessionId}`;
-          const wsProto = globalThis.location.protocol === "https:" ? "wss:" : "ws:";
-          setCurrentSessionId(sessionId);
-          await client.connect({ wsUrl: `${wsProto}//${globalThis.location.host}/api/ws?${qs}` });
-        } else {
+        // Ask for mic/camera access first: the ticket below expires within minutes.
+        if (selectedTransport !== "websocket") {
           await client.initDevices();
           if (!mountedRef.current) return;
-          const webrtcUrl = await createWebRTCSession(config);
-          if (!mountedRef.current) return;
-          const sessionId = sessionIdFromWebRTCUrl(webrtcUrl);
-          if (!sessionId) {
-            throw new Error("WebRTC session URL did not include session_id.");
-          }
-          setCurrentSessionId(sessionId);
-          await withWebRTCConnectTimeout(client.connect({ webrtcUrl }));
+        }
+        // Validate once up front so a service that is not ready fails here with its own message.
+        const { ticket, sessionId } = await createSessionConfig(config);
+        if (!mountedRef.current) return;
+        setCurrentSessionId(sessionId);
+        if (selectedTransport === "websocket") {
+          const wsProto = globalThis.location.protocol === "https:" ? "wss:" : "ws:";
+          await client.connect({
+            wsUrl: `${wsProto}//${globalThis.location.host}/api/ws?ticket=${encodeURIComponent(ticket)}`,
+          });
+        } else {
+          // The ticket carries the config, so any worker can answer the offer.
+          await withWebRTCConnectTimeout(
+            client.connect({ webrtcRequestParams: { endpoint: "/api/offer", requestData: { session_ticket: ticket } } }),
+          );
         }
       }
     } catch (err) {
