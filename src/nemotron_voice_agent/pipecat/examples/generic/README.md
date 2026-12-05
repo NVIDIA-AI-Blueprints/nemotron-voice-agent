@@ -75,6 +75,10 @@ For a host-native run, follow [Local Development Without Docker](../../../../../
 
 For whole-turn transcription instead of streaming ASR, follow [Run Transcribe With a Server Recipe](../../../../../docs/how-to/configure-asr.md#run-transcribe-with-a-server-recipe) or [Run Transcribe With a Single-GPU Recipe](../../../../../docs/how-to/configure-asr.md#run-transcribe-with-a-single-gpu-recipe). Transcribe does not supply speaker labels.
 
+## OpenAI Realtime Client Tools
+
+On the [OpenAI Realtime–compatible gateway](../../../../docs/how-to/use-realtime-gateway.md) (`WS /v1/realtime`), clients can register their own function tools through `session.tools`. The LLM receives them next to the catalog tools from [`prompts.yaml`](prompts.yaml). The client runs each call and returns the result with a `function_call_output` item, then sends `response.create` to continue. For details, refer to [Client Tools](../../../../docs/how-to/use-realtime-gateway.md#client-tools).
+
 ## Customization
 
 | Path | Role |

@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nemotron 3.5 Super VL on NVIDIA Cloud.** The Cloud endpoint exposes a Reasoning Effort setting. Frontend/Backend Live uses this endpoint as its Cloud backend default. The stock Server recipe instead starts a local Super VL NIM on GPUs `1` and `2`, with the talker and speech services on GPU `0`.
 - **LLM time to first answer token (TTFAT).** Shown per LLM in the client Metrics tab and reported in the scaling benchmark.
 
+- **Realtime gateway authentication.** Set `REALTIME_API_KEY` to require `Authorization: Bearer <key>` on `WS /v1/realtime`.
+
 ### Changed
 
 - **Audio recorder uses one flag.** Set `ENABLE_AUDIO_DUMP=true` instead of `ENABLE_ASR_AUDIO_DUMP` and `ENABLE_TTS_AUDIO_DUMP`. The recorder saves the streams it captures: a server-side stereo conversation mix, ASR input, and TTS output. Refer to [Enable the Audio Recorder](docs/how-to/enable-audio-recorder.md) for formats and storage.
@@ -29,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **NeMo-Speech.cpp upgraded to 26.10 on single-GPU hosts.** The streaming ASR and Magpie TTS services of the `*/single-gpu` recipes use `nvcr.io/nvidia/nemo-speech.cpp:26.10`, up from `0.2.0`, so they run the same image as Nemotron 3.5 Transcribe.
 - **Scaling benchmark metric names updated.** Renamed `llm_ttft` to `llm_ttfb` and `vad_smart_turn` to `turn_taking_latency`.
 - **Startup readiness checks cover all self-hosted LLMs.** The server now verifies every self-hosted LLM required by an example before starting a session.
+- **Realtime assistant events follow output.** An accepted `response.create` emits `response.created` immediately. Assistant item events follow when the reply first has speakable text or audio.
+- **Idle Realtime cancellation returns an error.** `response.cancel` returns `response_cancel_not_active` when no response is active. Cancellation remains a no-op while a committed voice turn's reply is being prepared. This exception ends when a new voice turn starts.
+
+### Fixed
+
+- **Empty Realtime replies complete.** Client-requested responses with no speakable output finish with `response.done` and an empty `output` list, allowing the next response to start. These responses finish with status `failed` if the LLM request fails.
+- **Realtime tool follow-up stays in the response.** Mixed tool results no longer finish an empty response before a requested follow-up LLM run.
+- **Realtime cancellation preserves the next reply.** A `response.cancel` or `conversation.item.truncate` immediately followed by `response.create` no longer cancels the new response or prevents it from finishing.
+- **Completed Realtime replies do not reopen.** Frames from a finished spoken reply no longer create a stray second response.
+- **Pipecat evaluation judge imports.** Service evaluation scenarios use the current package path for the judge factory after the repository restructure.
 - **Magpie TTS Multilingual NIM updated to 1.11.0.** Fixes a start-up hang on H100 GPUs, where version 1.10.1 never became ready and logged no error.
 
 ### Removed
@@ -54,6 +66,8 @@ This minor release upgrades Pipecat to 1.12.0, adopts its built-in transcript-in
 
 ### Added
 
+- **Client-executed function tools** on the OpenAI Realtime gateway for the Generic Assistant. Clients register tools through `session.tools`, receive each call as a `function_call` output item, and answer with a `function_call_output` item before sending `response.create`. Pending calls survive barge-in and close after `REALTIME_CLIENT_TOOL_TIMEOUT_SECONDS` (default 120) without an output. Pipelines opt in with the `realtime_client_tools` registry capability.
+- The Realtime gateway reports `session.model` from the connect URL's `?model=` value or `session.update`, without using it to select a pipeline.
 - **Streaming-input prefill** for the Generic Assistant. The single-GPU Lightning vLLM sidecar also serves a text StreamingInput WebSocket at `/v1/streaming-session`, and the **Streaming Input** toggle on the Lightning service card streams each ASR update into it, so the prompt is prefilled while the user is still speaking. `NvidiaStreamingLLMService` and `StreamingLLMUserAggregator` are drop-in replacements for `NvidiaLLMService` and `LLMUserAggregator`.
 - One root `services.yaml` for every example, selected by `SERVICE_RECIPE`, and editable LLM parameters such as reasoning and temperature in the Services tab.
 - Services tab controls for TTS and ASR: **Synthesis Mode** on Magpie TTS entries and **Punctuation** on the single-GPU NeMo-Speech.cpp ASR entries.

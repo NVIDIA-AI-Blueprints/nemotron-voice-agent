@@ -7,10 +7,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from nemotron_voice_agent.pipecat.runtime.gateways.realtime.conversation import ConversationState, ResponseSnapshot
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.conversation import (
+    ConversationState,
+    ResponseSnapshot,
+    new_item_id,
+)
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.events import (
     SERVER_CONTENT_PART_ADDED,
     SERVER_CONTENT_PART_DONE,
+    SERVER_FUNCTION_CALL_ARGUMENTS_DELTA,
+    SERVER_FUNCTION_CALL_ARGUMENTS_DONE,
     SERVER_ITEM_CREATED,
     SERVER_OUTPUT_AUDIO_DONE,
     SERVER_OUTPUT_AUDIO_TRANSCRIPT_DONE,
@@ -26,8 +32,8 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.events import (
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.metrics import RealtimeResponseTelemetry
 
 
-async def announce_response(conversation: ConversationState, emit: EmitFn) -> tuple[str, bool]:
-    """Ensure ``response.created`` + assistant item / content_part are on the wire.
+async def announce_response_created(conversation: ConversationState, emit: EmitFn) -> tuple[str, bool]:
+    """Ensure ``response.created`` is on the wire without announcing an output item.
 
     Returns ``(response_id, newly_created)``.
     """
@@ -40,6 +46,15 @@ async def announce_response(conversation: ConversationState, emit: EmitFn) -> tu
                 response=response_created_body(response_id),
             ),
         )
+    return response_id, created
+
+
+async def announce_response(conversation: ConversationState, emit: EmitFn) -> tuple[str, bool]:
+    """Ensure ``response.created`` + assistant item / content_part are on the wire.
+
+    Returns ``(response_id, newly_created)``.
+    """
+    response_id, created = await announce_response_created(conversation, emit)
     if not conversation.output_item_announced:
         conversation.output_item_announced = True
         item_id = conversation.assistant_item_id
@@ -80,6 +95,64 @@ async def announce_response(conversation: ConversationState, emit: EmitFn) -> tu
     return response_id, created
 
 
+async def announce_function_call(
+    conversation: ConversationState,
+    emit: EmitFn,
+    *,
+    call_id: str,
+    name: str,
+    arguments: str,
+) -> str:
+    """Publish one client tool call as a completed ``function_call`` output item.
+
+    Returns the item id. The item is also recorded on the active response so
+    ``response.done`` lists it.
+    """
+    response_id, _created = await announce_response_created(conversation, emit)
+    item_id = new_item_id()
+    output_index = len(conversation.function_call_items) + (1 if conversation.output_item_announced else 0)
+    item = {
+        "id": item_id,
+        "object": "realtime.item",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+    }
+    conversation.function_call_items.append(item)
+    await emit_with_aliases(
+        emit,
+        server_event(
+            SERVER_OUTPUT_ITEM_ADDED,
+            response_id=response_id,
+            output_index=output_index,
+            item={**item, "status": "in_progress", "arguments": ""},
+        ),
+    )
+    await emit_with_aliases(emit, server_event(SERVER_ITEM_CREATED, previous_item_id=None, item=item))
+    for event_type, payload in (
+        (SERVER_FUNCTION_CALL_ARGUMENTS_DELTA, {"delta": arguments}),
+        (SERVER_FUNCTION_CALL_ARGUMENTS_DONE, {"name": name, "arguments": arguments}),
+    ):
+        await emit_with_aliases(
+            emit,
+            server_event(
+                event_type,
+                response_id=response_id,
+                item_id=item_id,
+                output_index=output_index,
+                call_id=call_id,
+                **payload,
+            ),
+        )
+    await emit_with_aliases(
+        emit,
+        server_event(SERVER_OUTPUT_ITEM_DONE, response_id=response_id, output_index=output_index, item=item),
+    )
+    return item_id
+
+
 async def finish_response(
     conversation: ConversationState,
     emit: EmitFn,
@@ -111,6 +184,13 @@ async def emit_finish_from_snapshot(
 ) -> None:
     """Emit audio/item/response done events for a completed snapshot."""
     response_id = snap.response_id
+    function_calls = [dict(item) for item in snap.function_call_items]
+    if not snap.output_item_announced:
+        # Nothing was spoken (e.g. an empty reply to response.create, or only
+        # client tool calls), so there is no assistant message item to close.
+        await _emit_response_done(emit, {"id": response_id, "status": snap.status, "output": function_calls}, telemetry)
+        return
+
     item_id = snap.item_id
     transcript = snap.transcript
     # Item statuses are in_progress|completed|incomplete; cancelled is response-only.
@@ -175,9 +255,18 @@ async def emit_finish_from_snapshot(
                 "role": "assistant",
                 "status": item_status,
                 "content": [{"type": "output_audio", "transcript": transcript}],
-            }
+            },
+            *function_calls,
         ],
     }
+    await _emit_response_done(emit, response, telemetry)
+
+
+async def _emit_response_done(
+    emit: EmitFn,
+    response: dict[str, Any],
+    telemetry: RealtimeResponseTelemetry | None,
+) -> None:
     if telemetry is not None:
         if telemetry.usage is not None:
             response["usage"] = telemetry.usage
