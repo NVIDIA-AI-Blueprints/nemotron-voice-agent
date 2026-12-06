@@ -46,6 +46,15 @@ class IncompleteDecision(DecisionRejected):
     """A conductor turn ended before it could submit any action."""
 
 
+class UncorrectedDecision(DecisionRejected):
+    """A conductor ended after its first refusal without using its correction."""
+
+    def __init__(self, refusal: DecisionRejected):
+        """Preserve the refusal type for final outcome handling."""
+        super().__init__(str(refusal))
+        self.refusal = refusal
+
+
 class ContextBudgetExceeded(RuntimeError):
     """Required items cannot fit the worker's context budget."""
 
@@ -56,6 +65,14 @@ class PlacementExpired(str):
 
 class ToolNotExecuted(ValueError):
     """A trusted tool owner rejects an operation before its effectful callback starts."""
+
+
+class QuestionReissueRefused(ToolNotExecuted):
+    """Core could not reissue an open question with the requested identity and wording."""
+
+
+class RepeatedStatus(str):
+    """A successful Core tool receipt that reused a status publication."""
 
 
 def function_call_item(raw: dict) -> dict | None:
@@ -94,16 +111,20 @@ class PlayedResult:
     task_id: str
     item_id: str
     sequence: int
+    text: str
 
 
 @dataclass(frozen=True)
 class ToolCallContext:
-    """The applied caller turn and completed publication evidence available to an application tool."""
+    """Caller evidence and an opt-in for a separately played final answer awaiting a reply."""
 
     task_id: str
     caller_sequence: int | None
     played_results: tuple[PlayedResult, ...] = ()
     prior_publications: frozenset[str] = frozenset()
+    require_individual_playback: Callable[[], None] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
 
 @runtime_checkable
@@ -204,13 +225,14 @@ class TaskContext(Protocol):
         worker session's system prompt for a harness.
         """
 
-    def history(self, extra: Sequence[dict] = ()) -> list[dict]:
+    def history(self, extra: Sequence[dict] = (), *, steering: Sequence[Steering] = ()) -> list[dict]:
         """Return this task's view of the conversation, as Responses input items within the IM's budget.
 
         A focused task receives its exact thread, assigned sources and current responsibility. A shared task also
         receives the bounded conversation. Items retain actual message and call identities across views; private host
         bookkeeping describes current ownership and applied input independently of those conversation items.
         Required extra items count against the same budget without joining history or becoming applied input.
+        Taken steering is previewed as a group with its caller-input evidence, before recording delivery.
         """
 
     def check_history_fit(
@@ -271,6 +293,9 @@ class TaskContext(Protocol):
 
     def pending_input_ready(self) -> bool:
         """Whether owned input still waits on a live, nonstopping task with current or eligible after-call access."""
+
+    def waiting_for_reply(self) -> bool:
+        """Whether Core accepted a terminal question and this invocation must quiesce."""
 
     def tool_started(self, call: dict, source: str) -> None:
         """Report a call the backend runs as it starts; ``source`` is the label of the source that runs it.
@@ -448,6 +473,7 @@ class ConductorInput:
     control_actions: tuple[dict, ...] = ()
     available_worker_slots: int | None = None
     caller_context: Mapping[str, CallerContext] = field(default_factory=dict)
+    previous_refusal: str | None = None
 
     def routing_targets(self) -> dict:
         """List the currently presented work that accepts a steer or can be continued."""
@@ -693,7 +719,7 @@ class BackendAdapter(Protocol):
 
 @runtime_checkable
 class ResultFormatter(Protocol):
-    """A backend that can format a completed result in one isolated model call."""
+    """A backend that can recover a final result in one isolated model call."""
 
     async def format_result(self, model: str | None, payload: dict) -> dict | None:
         """Return the completed response from a tools-disabled invocation, when available."""

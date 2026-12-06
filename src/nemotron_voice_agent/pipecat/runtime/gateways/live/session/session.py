@@ -45,12 +45,11 @@ if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import (
         AdapterCloseReason,
         CoreHook,
-        DelegationEvents,
         DelegationPart,
         PrimarySocket,
         SessionParts,
     )
-    from nemotron_voice_agent.pipecat.shared.delegation_contract import SettleCallerTurn
+    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationEvents, SettleCallerTurn
 
 COMMAND_WAIT_FOR_START_SECONDS = 30
 ADAPTER_EVENTS = frozenset({"session.input_transcript.delta", "session.output_transcript.delta"})
@@ -260,14 +259,13 @@ class LiveProtocolSession:
         logger.warning(f"session={self.id} pipeline_error={message}")
         await self.reply_error(ProtocolError(message, "pipeline_error"), client_event_id)
 
-    async def send_output_audio(self, audio: bytes) -> None:
-        """Send reply audio, in the session's wire format, to the primary connection only, with no ``event_id``."""
+    async def send_output_audio(self, audio: bytes) -> bool:
+        """Send wire-format audio to the primary WebSocket."""
         if self.socket is None:
             raise RuntimeError("Reply audio events are sent only on a primary WebSocket")
-        if audio:
-            await self.publish(
-                {"type": "session.output_audio.delta", "delta": base64.b64encode(audio).decode()}, audience="primary"
-            )
+        return not audio or await self.fanout.write_primary(
+            {"type": "session.output_audio.delta", "delta": base64.b64encode(audio).decode()}
+        )
 
     async def advance_input_clock(self, ms: int) -> None:
         """Record that the caller's audio reached ``ms``."""
@@ -422,10 +420,9 @@ class AdapterView:
         if self.is_active():
             await self._session.advance_input_clock(ms)
 
-    async def send_output_audio(self, audio: bytes) -> None:
-        """Send reply audio, in the session's wire format, to the primary connection only; no ``event_id``."""
-        if self.is_active():
-            await self._session.send_output_audio(audio)
+    async def send_output_audio(self, audio: bytes) -> bool:
+        """Send audio if this attachment is still active."""
+        return self.is_active() and await self._session.send_output_audio(audio)
 
     async def report_error(self, message: str, client_event_id: str | None = None, *, fatal: bool = False) -> None:
         """Report a failure: an ``error`` for a command's or a fatal one, else a logged ``info`` notice."""
@@ -504,7 +501,7 @@ class DelegationSideView:
 
 
 class DelegationPortView:
-    """The frontend adapter's narrow view of the delegation part (:class:`gateways.live.ports.DelegationPort`)."""
+    """The frontend adapter's narrow view of the delegation part."""
 
     def __init__(self, session: LiveProtocolSession):
         """Bind the frontend's delegation authority to the same attachment as its media port."""

@@ -43,8 +43,8 @@ from nemotron_voice_agent.pipecat.shared.delegation_contract import (
     STORE,
     TERMINALS,
     TYPED_RUN,
-    WORK_PROVENANCE_KEY,
     WORK_STATUS_EVENT,
+    ReplayDelegationEvents,
     strip_provenance,
 )
 from nemotron_voice_agent.pipecat.shared.ids import uid
@@ -52,8 +52,6 @@ from nemotron_voice_agent.pipecat.shared.observe import log_observation
 
 if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import (
-        DelegationEvents,
-        DelegationRequestState,
         DelegationView,
     )
     from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.responses_client import (
@@ -63,6 +61,8 @@ if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.shared.delegation_contract import (
         AppCallDelivery,
         AppResultState,
+        DelegationEvents,
+        DelegationRequestState,
         RetainedAppCall,
         SettleCallerTurn,
     )
@@ -465,42 +465,39 @@ class ServerDelegation:
             if self.mailbox.exhausted:
                 raise MailboxFull()
             self.mailbox.revalidate_calls(set(current.get("pending_calls", [])))
-        if self.mailbox is not None and self.listener is not None:
+        listener = self.listener
+        if self.mailbox is not None and listener is not None:
+            replay_listener = listener if isinstance(listener, ReplayDelegationEvents) else None
             calls: set[str] = set()
             for entry in self.mailbox.replay():
                 if entry.request_state is not None:
                     self._hand_request(entry.request_ref, entry.request_state, entry.delegation_id)
                     continue
-                restore_provenance = getattr(self.listener, "restore_work_provenance", None)
-                if entry.forwarded and WORK_PROVENANCE_KEY in entry.event and callable(restore_provenance):
-                    restore_provenance(entry.delegation_id, deepcopy(entry.event))
                 item = entry.event.get("item") or {}
                 kind = entry.event.get("type")
                 if kind == "response.created":
                     calls.discard(entry.delegation_id)
                 elif item.get("type") == "function_call":
                     calls.add(entry.delegation_id)
-                terminal = kind in TERMINALS
-                if terminal and entry.forwarded and (kind != "response.completed" or entry.delegation_id not in calls):
-                    restore_terminal = getattr(self.listener, "restore_terminal", None)
-                    if restore_terminal is not None:
-                        restored = {**entry.event, "_nva_lost": True} if entry.lost else entry.event
-                        restore_terminal(entry.delegation_id, restored)
-                        continue
+                if (
+                    entry.forwarded
+                    and replay_listener is not None
+                    and replay_listener.on_delegation_replay(
+                        entry.delegation_id,
+                        deepcopy(entry.event),
+                        stream_lost=entry.lost,
+                        has_app_calls=entry.delegation_id in calls,
+                    )
+                ):
+                    continue
                 if entry.lost:
                     entry.forwarded = True
-                    self.listener.on_delegation_lost(entry.delegation_id)
+                    listener.on_delegation_lost(entry.delegation_id)
                     continue
                 if item.get("type") == "message" and entry.forwarded:
-                    restore_progress = getattr(self.listener, "restore_progress", None)
-                    if restore_progress is not None and item.get("phase") == "commentary":
-                        restore_progress(entry.delegation_id, item)
-                    restore_final = getattr(self.listener, "restore_final", None)
-                    if restore_final is not None and item.get("phase", "final_answer") != "commentary":
-                        restore_final(entry.delegation_id)
                     continue
-                restored, entry.forwarded = entry.forwarded, True
-                self._hand(entry.delegation_id, deepcopy(entry.event), restored=restored)
+                entry.forwarded = True
+                self._hand(entry.delegation_id, deepcopy(entry.event))
         self._attached = True
         self._attachment_ready.set()
         return current
@@ -969,16 +966,14 @@ class ServerDelegation:
         if request.starts and announcing and not self._closing:
             self._request_state(request.request_ref or request.delegation_id, "lost", request.delegation_id)
 
-    def _hand(self, delegation_id: str, event: dict, *, restored: bool = False) -> bool:
+    def _hand(self, delegation_id: str, event: dict) -> bool:
         """Hand one event to the frontend; its failure must not stop the delegation's relay."""
         if self.listener is None:
             return False
         try:
             if self._app_delivery is not None and event.get("type") == "response.completed":
                 event = {**event, APP_RESULT_WINDOW: self._app_delivery.window(event["response"]["id"])}
-            restore = getattr(self.listener, "restore_delegation_event", None) if restored else None
-            take = restore if callable(restore) else self.listener.on_delegation_event
-            take(delegation_id, event)
+            self.listener.on_delegation_event(delegation_id, event)
             return True
         except Exception:
             logger.exception(f"The frontend could not take an event of delegation {delegation_id}")

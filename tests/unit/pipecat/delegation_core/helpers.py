@@ -299,8 +299,8 @@ class FakeTaskContext:
         )
         return self.requests[-1]
 
-    def history(self, extra=()):
-        return [*self.items, *extra]
+    def history(self, extra=(), *, steering=()):
+        return [*self.items, *(item for update in steering for item in update.items), *extra]
 
     def check_history_fit(self, extra, *, pending_calls=(), unconfirmed_calls=()):
         pass
@@ -343,6 +343,9 @@ class FakeTaskContext:
 
     def pending_input_ready(self):
         return bool(self._steering)
+
+    def waiting_for_reply(self):
+        return False
 
     def refusal(self, call_id):
         return self.texts.not_run_output

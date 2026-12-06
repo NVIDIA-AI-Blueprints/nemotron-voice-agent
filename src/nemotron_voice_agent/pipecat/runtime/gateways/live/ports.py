@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import AudioFormat, BackendConfig, SessionConfig
+from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 if TYPE_CHECKING:
     from starlette.websockets import WebSocketState
 
 AdapterCloseReason = Literal["connection_lost", "remote_hangup"]
-DelegationRequestState = Literal["submitted", "accepted", "failed", "cancelled", "lost"]
 
 
 class SessionPort(Protocol):
@@ -35,8 +35,8 @@ class SessionPort(Protocol):
     async def advance_input_clock(self, ms: int) -> None:
         """Record that the caller's audio reached ``ms``; the adapter calls it as it consumes caller audio."""
 
-    async def send_output_audio(self, audio: bytes) -> None:
-        """Send reply audio, in the session's wire format, to the primary WebSocket only; no ``event_id``."""
+    async def send_output_audio(self, audio: bytes) -> bool:
+        """Send wire-format audio and report success."""
 
     async def report_error(self, message: str, client_event_id: str | None = None, *, fatal: bool = False) -> None:
         """Report a failure with code ``pipeline_error``.
@@ -83,43 +83,6 @@ class FrontendAdapter(Protocol):
 
         ``delegation_id``, in every append, is a client delegation the session announced, or ``None``.
         """
-
-
-class DelegationEvents(Protocol):
-    """Hears every event of every delegation of a session (delegation part → frontend adapter)."""
-
-    def on_delegation_event(self, delegation_id: str, event: dict) -> None:
-        """Take one official Responses streaming event of a delegation, typed runs included; it only records or queues.
-
-        Each request gets one response: ``response.created``, items in ``response.output_item.done`` (messages whose
-        ``phase`` is ``commentary`` or ``final_answer``, ``mcp_call`` items the backend ran, ``function_call`` items for
-        the app), then exactly one terminal. A takeover names the response it takes over in ``previous_response_id``.
-        """
-
-    def on_delegation_lost(self, delegation_id: str) -> None:
-        """Take the loss of the delegation's stream: it ended with no terminal, so no event will end the delegation."""
-
-
-class DelegationPort(Protocol):
-    """Where the frontend adapter hands its delegations: its narrow view of the session's delegation part.
-
-    The adapter tells the parts apart by :attr:`reports_events` only, never by :attr:`target`, which is data.
-    """
-
-    target: str
-    reports_events: bool
-    # Milliseconds before a delegation's spoken acknowledgement, read at each hand-off; 0: at once.
-    acknowledgement_delay_ms: int
-
-    async def delegate(self, input: list[dict]) -> str:
-        """Delegate a request and return its ``delegation_id``; no event of it reaches the listener before this returns.
-
-        The server delegation returns once the core accepts the request and raises on a refusal, so a refused delegation
-        never gets its lead-in spoken; the client delegation announces it to the client app and returns at once.
-        """
-
-    def listen(self, listener: DelegationEvents) -> None:
-        """Hand every event of every delegation of the session to ``listener`` (a client delegation has none)."""
 
 
 class DelegationPart(DelegationPort, Protocol):
@@ -212,6 +175,7 @@ class PrimarySocket(Protocol):
 
     format: AudioFormat
     client_state: WebSocketState
+    application_state: WebSocketState
 
     async def receive(self) -> dict:
         """Return the client's next frame, as Starlette's ``WebSocket.receive()`` gives it."""

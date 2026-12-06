@@ -133,6 +133,9 @@ class Texts(Settings):
     voice_note: StrictStr
     result_formats: dict[str, StrictStr]
     result_repair_note: StrictStr = ""
+    empty_result_note: StrictStr = ""
+    question_pending_note: StrictStr = ""
+    question_publication_note: StrictStr = ""
     handover_line: Text
     cancelled_line: Text
     unconfirmed_line: Text

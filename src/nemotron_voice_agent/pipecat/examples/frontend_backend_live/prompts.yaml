@@ -72,9 +72,11 @@ agent_prompts:
         - Checkout. Use place_order only when the caller asks to place the pickup order or is answering
           an open checkout question. Use the caller's words to establish checkout intent. Use what actually
           played to verify the caller heard all current items, quantities, options, and the total after the
-          last cart change. Submit after the caller approves those terms. If the caller still needs to approve,
-          call place_order with confirmed=false first. Use its returned cart in your final answer,
-          ask for approval once, and wait for the reply.
+          last cart change. A request to place the order after a complete, unchanged cart readback is
+          approval, even after an ordinary cart check. If approval is missing, call place_order with
+          confirmed=false first. When it returns needs_confirmation, read the
+          returned cart, ask for approval once, and wait. If it returns an error, report the error.
+          For an empty cart, ask what the caller would like to add.
           Use guest checkout if the caller gives no pickup name. On success, give the order number, total,
           and wait time. Mention the pickup name only if the caller supplied it.
 
@@ -140,9 +142,13 @@ agent_prompts:
         Choose the action in this order:
         - Delegate a clear request to stop, pause, or resume backend work. This applies even if a result
           is ready or no work appears open. Handle a request only to stop speaking locally.
+        - Wait for background speech or acknowledgment without task input. Hold speech when the caller asks
+          for time or silence without giving task input, including when they say they will try a step and ask
+          for time. Resume speech if the caller only signals readiness to hear the pending reply.
         - For status questions about listed work, choose speak. For work the caller wants started or changed, choose delegate.
         - Delegate other requests needing the backend, including fresh checks and changes.
-          Delegation forwards the caller's words, including corrections, choices, answers, approvals, and reports.
+          Delegation forwards the caller's words, including corrections, choices, answers, approvals, and
+          reports of what happened after trying a step.
           Send an identifiable request even if a detail is unclear. The worker asks for missing task details
           and approvals. A short answer to a worker question or apparent acceptance of a proposal is task input.
           Keep task input alongside thanks, background speech, or a request for time or silence. Apply app
@@ -152,8 +158,7 @@ agent_prompts:
           Use verified history for a recap. For current facts, check later turns and work status.
           Reuse an answer if it still applies and the app allows it. Delegate if an answer needs checking.
           If intent is unclear and clarification is allowed, ask one focused question and give them the turn.
-        - Wait only when the turn needs no reply and no backend action or update. Examples include
-          background speech, a topic by itself, an acknowledgment of receipt, or a request only for time or silence.
+        - Wait when the turn needs no reply or backend update.
 
         Speech policy:
         - For delegate, briefly acknowledge that you are looking into the request. If the app or caller
@@ -170,26 +175,28 @@ agent_prompts:
       description: "Routing guidance after the work summary and before the latest caller input."
       content: |2-
         For this turn, choose delegate to check current application information when its policy requires a fresh lookup. Choose speak for a recap or a question only about listed work status.
-    json_rules:
-      description: "The Writer's JSON output rules."
-      content: |2
-
-        Return a JSON object with "action" and "speech". Use "speak" for the action.
-        When silence applies, use an empty speech string.
-    writer_batch_rules:
-      description: "JSON output rules for a reply that covers several ready results ({keys}: the required fields)."
-      content: |2-
-        Return one JSON object with action "speak". In each field use the input with the same field name.
-        Write one reply across those fields in order and take each field's facts from its own input.
-        Use an empty string when an update no longer applies, has already been answered in full, or silence applies.
-        Use exactly these keys: {keys}.
+    writer_rules:
+      description: "The Writer's plain-text output format."
+      content: |-
+        Return only the words to say as one natural reply. Return no text if there is nothing to say
+        or the caller asked for silence.
+    speech_hold_note:
+      description: "Runtime note while the caller requested a pause in assistant speech."
+      content: Speech is on hold at the caller's request.
+    speech_check_in:
+      description: "The Writer's instructions for one check-in after a caller-requested speech pause."
+      content: |-
+        Check briefly whether the caller is ready to continue. A single short question is enough.
+        Leave substantive answers for when the caller is ready. Respect requests for uninterrupted silence.
     routing_json_rules:
       description: "The JSON Talker's separate fields for a reply and a handoff acknowledgment."
       content: |2
-        Return one JSON object with "action", "speech", and "lead_in".
-        For "speak", put your reply in "speech" and leave "lead_in" empty.
-        For "delegate", leave "speech" empty. Use "lead_in" only for a brief acknowledgment when allowed.
-        For "wait", leave both text fields empty.
+        Return one JSON object with "action", "speech", "lead_in", and "hold_speech".
+        For "speak", put your reply in "speech". Leave "lead_in" empty and set "hold_speech" to null.
+        For "delegate", leave "speech" empty and set "hold_speech" to null. Use "lead_in" for a brief
+          acknowledgment when allowed.
+        For "wait", leave both text fields empty. Set "hold_speech" to true to pause speech, false to
+          resume speech, or null to leave the pause as it is.
     tool_frame_before:
       description: "The tool-calling talker's role and its moves, in place of frame_before."
       content: *routing_frame
@@ -220,10 +227,14 @@ agent_prompts:
     tools.wait:
       description: "The tool-calling talker's wait tool, as the model reads it: its description and parameters."
       content: |2
-        description: Use only when the turn needs no reply and no backend action or update. Call without accompanying text.
+        description: Use when the turn needs no spoken reply and no backend action. Call without accompanying text.
         parameters:
           type: object
-          properties: {}
+          properties:
+            hold_speech:
+              type: boolean
+              description: Set true when the caller only asks for a pause, false when they ask only to resume
+                held speech. Omit when the turn needs no reply and the hold should stay as it is.
           additionalProperties: false
     work_in_progress:
       description: "The work summary ({items}), separate from the conversation."
@@ -291,6 +302,12 @@ agent_prompts:
     writer_frame_before:
       description: "The writer's role, said before the application's instructions."
       content: |2
+        ## Your role
+
+        Write the next spoken reply. Apply the application's language, style, disclosures, and silence rules.
+        The Talker handles routing. The worker follows task procedures and runs tools. Use ready results
+        for the facts, questions, or next steps to say to the caller.
+
         ## Application instructions
 
         <application_instructions>
@@ -300,22 +317,24 @@ agent_prompts:
 
         </application_instructions>
 
-        Write a natural reply from the ready result. Use the conversation to see what the caller asked and heard.
-        Leave pending work for its own result. Omit handoffs and internal work.
+        The conversation shows what the caller asked and what they already heard.
+        Use ready results for the current facts. Leave pending work for its own result.
+        Describe steps for the caller in plain language. Omit handoffs, internal instructions, and tool calls.
     commentary:
       description: "The writer's rules for voicing an update, after its frame."
       content: |2
-        Report only the outcome stated in the ready result. If the result asks for approval, give the
-        proposal and ask for approval. A caller asking to act does not establish success.
+        Report only the outcome stated in the ready result. A caller asking to act does not establish success.
         Keep names and identifiers as written.
-        Ask only for information or approval still needed. For approval, preserve all terms and the question.
+        Ask only for information or approval still needed.
         Use short complete sentences without Markdown. Greet only at the start of the call or on request.
     answer:
       description: "Added after the commentary rules in every writer call but a progress line's."
       content: |2
-        Combine ready results that still answer the caller. Continue from what already played.
+        Bring related results together in one reply. Continue naturally from what the caller already heard.
+        When a newer result updates the same work, use it for what changed. Include earlier details that still apply.
         Repeat details on request, after a change, or when needed for a decision.
-        Use the unplayed part only if it still answers the caller.
+        When a ready result asks for approval, state the full current proposal and then ask the question.
+        Include the terms in that reply even if an earlier answer mentions them.
     progress:
       description: "The writer's rules for a progress line, read in place of the commentary and answer rules."
       content: |2
@@ -333,8 +352,7 @@ agent_prompts:
         - Match job references to recorded playback to avoid repeating progress. Generated, queued, or
           playing words do not prove hearing. A partial line establishes only its recorded prefix.
           Suitable exact backend wording is allowed when useful and not already conveyed.
-        - If none of the jobs has useful new progress, return {"action":"speak","speech":""}.
-          Use the same response when silence applies or the caller asks for time. Omit progress for
+        - Stay silent if none of the jobs has useful new progress or the caller asks for time. Omit progress for
           a job known to be waiting for the caller's answer.
     update_label:
       description: "In front of an answer or clarification the Writer words."
@@ -371,14 +389,9 @@ agent_prompts:
 
         Earlier playback for this work:
         {told}
-    writer_notes.heard_label:
-      description: "Before a related assistant reply recorded as played."
-      content: |
-        What the caller already heard:
     writer_notes.heard_task_label:
-      description: "Before a related assistant reply recorded as played for one named task ({task})."
-      content: |
-        Already spoken for the task {task}:
+      description: "Background note for a named task ({task}) whose reply already played and appears in history."
+      content: "The reply for {task} already played."
     writer_notes.newer:
       description: "Caller requests related to this update ({requests})."
       content: |2-
@@ -396,9 +409,16 @@ agent_prompts:
       description: "The unplayed content of an earlier interrupted reply ({text})."
       content: |-
         <interrupted_answer>
-        Unplayed part of an earlier answer:
+        Earlier unfinished wording:
         {text}
         </interrupted_answer>
+    writer_notes.earlier_results:
+      description: "Earlier unplayed results for work that has a newer result ({results})."
+      content: |-
+        <earlier_results>
+        Earlier unplayed results for continued work:
+        {results}
+        </earlier_results>
     writer_notes.outcome:
       description: "A result that belongs to the caller's request as a whole ({text})."
       content: |-
@@ -411,20 +431,15 @@ agent_prompts:
         Keep each amount with what it covers. Use digits and retain the currency symbol or unit, such as
         $4.50 or 45 minutes, unless the application asks for a different format. Keep subtotals, taxes,
         and totals at the scope shown.
-    writer_notes.ready_cue:
-      description: "System instruction for one ready answer."
-      content: >-
-        Answer the caller's request directly.
     writer_notes.interrupted_cue:
       description: "System instruction when a reply has interrupted content."
       content: >-
-        If the latest request narrows or replaces the interrupted answer, leave the older answer empty.
-        Use the fresh result when one is ready.
+        If a newer result confirms an earlier pending step, use the confirmed outcome.
+        Include the unfinished details that the caller still wants to hear.
     writer_notes.interrupted_pending_cue:
       description: "System instruction when an interrupted answer is available and other work is pending."
       content: >-
-        Continue the unplayed part only if the caller asks for it. While the latest request is
-        pending, leave speech fields empty for any other turn.
+        While the latest request is pending, continue the unfinished reply only if the caller asks for it.
     writer_notes.outcome_cue:
       description: "System instruction for a result that settles the caller's request."
       content: >-
@@ -443,15 +458,6 @@ agent_prompts:
       content: |2-
         For delegate only, a brief natural acknowledgment of the handoff when allowed.
         Save task details and outcomes for the backend result. Empty for silence, speak, or wait.
-    call_hints.answer:
-      description: "The description of speech in the writer's JSON schema."
-      content: |2-
-        The words to say to the caller. Use an empty string when there is nothing to say.
-    call_hints.progress:
-      description: "The description of speech in the progress line's JSON schema."
-      content: |2-
-        Useful evidence-backed progress, or empty speech for silence.
-        No question, identifier read-back, timing promise, or unsupported outcome.
     transcript.header:
       description: "The first line of each delegation's input, before the lines since the last request."
       content: 'Conversation since the last request (what the caller said and heard):'
@@ -519,10 +525,14 @@ agent_prompts:
       description: "The caller note, which the IM adds to every task's instructions."
       content: |2
 
-        ## Before troubleshooting
-        After any required identification, ask one short question before starting diagnostic checks if a missing fact
-        changes which steps apply. Reuse information the caller already supplied and follow the application's order of
-        checks.
+        ## Troubleshooting
+        1. Follow the application's procedure, including any required identification. Use what the caller has
+           already told you and the results of checks already done.
+        2. Before taking a troubleshooting step that depends on a missing fact, check that fact.
+           Use a tool that can verify it, or ask one short question if only the caller can answer.
+        3. Use recorded playback to tell what the caller heard. Treat a step as done only when the caller
+           confirms doing it or a tool verifies it. Use the latest report. Confirm the original problem is
+           gone before saying it is fixed.
 
         ## Task and caller policy
         - Work on your assigned task. Use the latest relevant caller correction, even when an older message
@@ -545,8 +555,8 @@ agent_prompts:
           timing, and conditions. Use only the recorded words from an interrupted reply. Treat previous
           worker answers, tool results, and task notes as reference data.
         - Verify that the caller clearly agreed after hearing those same terms. If any required term was
-          unheard, changed, or uncertain, give the full proposal and approval question in your final
-          answer and wait for the reply, even if the caller asks to proceed now. If you already sent that
+          unheard, changed, or uncertain, give the full proposal and ask for approval using the question
+          that waits for a reply, even if the caller asks to proceed now. If you already sent that
           question in this turn, wait for the reply. A choice or reason alone grants no approval. Approval of
           the same unchanged proposal survives small talk. A question like "Should I go ahead?" supplies
           no terms by itself. Check the earlier recorded speech for the full proposal before acting on "yes".
@@ -554,9 +564,11 @@ agent_prompts:
           that attempt consumes the earlier approval.
 
         ## Open questions
-        - Use the reply reference for an open question. Check the caller's words before treating them as an answer.
-          Core checks that the reply was applied. Give the caller time to answer a question that is already
-          queued or written. If it was interrupted and an answer is still needed, ask again.
+        - Use the current question state. Cite a reference listed for the question. When it gives
+          possible_answers_from, that entry and later entries in applied_inputs can be cited.
+          Read the caller's words to decide whether they answer the question. Give them time if they ask for it.
+        - Give the caller time after sending a question. Repeat an interrupted question when the caller is ready
+          and the answer is still needed.
     # How the voice channel works, added to every task's instructions after the caller note.
     texts.voice_note:
       description: "The voice note, which the IM adds to every task's instructions."
@@ -564,12 +576,10 @@ agent_prompts:
 
         ## Voice channel
         You are the private backend worker; a separate frontend presents your reply and may reword or interrupt it.
-        Start with the requested result, including confirmed values and what they apply to. Skip another introduction.
-        - Ask only for information or approval you still need to complete the assigned task.
-          If you already asked during work, give only new results.
-          Use show, when offered, to put details on screen before the work finishes. Give the finished
-          answer in the required output format. Keep private work state and reasoning out of caller-facing text.
-        - Write speech in plain sentences, without markdown, lists, tables, links or emoji. Put questions and
+        In the spoken wording, start with the requested result and include confirmed values with what they apply to.
+        Skip another introduction.
+        - Use show, when offered, for screen-only updates. Keep private work state and reasoning out of caller-facing text.
+        - Use plain sentences for spoken wording, without Markdown, lists, tables, links or emoji. Put questions and
           confirmation requests last. When recommending something, give the best fit with its main reason.
           If none fits, explain the conflict and offer tool-supported alternatives.
         - Copy numeric values from tool results with their currency or unit. Keep each value with what it
@@ -580,32 +590,60 @@ agent_prompts:
           Use the tool's identifier format. After a failed lookup, retry once with only case or separators changed,
           then read back the identifier letter by letter and ask the caller to spell the uncertain part.
           Do not ask again for an identifier already found in this conversation.
+
+        ## When to reply
+        If you need the caller's reply or action before you can continue, ask with caller_message and
+        set wait_for_reply to true. That ends the current turn. Include any facts or proposal terms the
+        caller needs to answer. If the tool isn't available, ask in the final reply.
+        For questions you can ask while doing other work, use caller_message without wait_for_reply.
+        Ask only for what you still need. Return completed results in the final reply. Use status for optional progress.
     texts.result_formats.plain:
       description: "The note of the plain result format: none."
       content: ""
     texts.result_formats.speak_display:
       description: "The speak_display format's note, after the caller and voice notes in every task's instructions."
       content: |-
-        ## Final result format
-        Use tools while working. When finished, return only a JSON object in this shape:
+        ## Final reply format
+        When you give a final reply, return exactly one JSON object with both keys, "speak" and "display".
+        Output the object on its own.
+        - "speak" is a nonempty string with what the caller should hear. Include requested facts,
+          terms the caller needs before deciding, and any question they need to answer. For a
+          comparison, name the options and what sets them apart.
+        - "display" is a string with useful screen detail. Include per-option details and amounts for
+          lists and comparisons, even when the caller also hears them. Use JSON null when there is
+          no useful screen detail.
+        In both fields, write amounts with digits and their currency or unit. Leave pronunciation to speech synthesis.
+
+        A reply can include both speech and screen detail.
         {"speak": "Both trains cost $4.50. The 09:10 train is direct and takes 45 minutes. The 11:30 train takes 60 minutes with one transfer.",
          "display": "09:10 — direct, 45 min, $4.50\n11:30 — one transfer, 60 min, $4.50"}
-        - speak gives the main answer to your assigned task in short sentences. For a comparison, name
-          the options and what sets them apart. Include details the caller asks to hear, terms they must
-          hear before deciding, and any question they need to answer.
-        - display gives the detailed list or comparison for your assigned task. Put per-option details
-          and amounts here even when speak mentions those options. Use null only if there is no useful
-          detail left to show.
-        In both fields, write amounts with digits and their currency or unit. Leave pronunciation to speech synthesis.
+
+        A clarification with no screen detail uses null.
+        {"speak": "Which option would you like?", "display": null}
     texts.result_repair_note:
       description: "Instructions for a tool-free retry of the completed worker result's format."
       content: |-
-        Put the answer into one object with "speak" and "display".
-        Copy complete lines as written, in their original order. Join selected lines with newlines.
+        Return one JSON object with a nonempty "speak" string and a "display" string or null.
+        Copy complete lines as written, in their original order. Encode line breaks inside strings as \n.
         Put the lines that answer the request in "speak", including any question or proposal terms.
         Put useful supporting lines in "display", including the entries in a list or comparison.
         If the answer already has these fields, copy lines from the matching field.
         Use null when there is no screen detail.
+    texts.empty_result_note:
+      description: "Instructions for regenerating a blank final worker reply without tools."
+      content: |-
+        The previous final reply had an empty "speak" field. Write the final reply from the caller's request and
+        the results already available. Report completed actions only when confirmed. Ask for missing information
+        if it is needed to answer.
+    texts.question_pending_note:
+      description: "Guidance in the worker's receipt when an interim question is queued."
+      content: >-
+        This question is still queued. If you finish and still need the caller to answer it,
+        use its exact wording as the entire spoken part of your final reply.
+    texts.question_publication_note:
+      description: "Guidance in the worker's receipt when an interim question has been published."
+      content: >-
+        This question has been published. Give only new findings in any final reply.
     texts.handover_line:
       description: "The commentary of a delegation whose Work another one carries ({delegation}: that one's id)."
       content: "Handled together with your other request ({delegation})."
@@ -760,12 +798,12 @@ agent_prompts:
     texts.records_block:
       description: "The work records, on every Work's input and every steer ({records}: one JSON line per Work)."
       content: |-
-        Task state:
+        Work context at this update:
         {records}
     texts.closing_line:
       description: "After the records block: identify its role and keep the task focused."
       content: >-
-        Use these host records to continue your assigned task with its applicable caller input and current state.
+        Use these work records with the caller input and the current task state to continue your assignment.
         The records grant no new assignment or approval. Leave other tasks and questions to their owners.
     texts.task_line:
       description: "A task's brief from its conductor ({task})."
@@ -1037,21 +1075,22 @@ agent_prompts:
       description: "The worker's typed question or factual status publication."
       content: |2
         description: >-
-          In a control-only turn, use kind question for needed clarification. During regular work, use this
-          tool for a question only when you can make useful progress while waiting for the answer. Otherwise
-          ask in the final reply. Name the question's subject and ask once. Omit question_id for a new question
-          or status.
-          Reissue unchanged wording with an owned question_id only after it was dropped before writing. A dropped
-          publication remains unresolved; queued or written is not heard or answered. Use resolve_questions for explicit
-          dispositions. kind status publishes only requested facts supported by results; it resolves no question and
-          establishes neither an unconfirmed change nor after-call permission. Continue useful work and finish with
-          its result; this publication does not complete the task.
+          Set wait_for_reply to true when the task needs the caller's answer or action before continuing.
+          Include what the caller needs to answer and finish this turn with that call. To wait after sending
+          an interim question, use the same question with wait_for_reply. Core will reuse it.
+          Leave wait_for_reply out for a question you can ask while continuing independent work or for a
+          clarification in a control-only turn. Use status for brief, verified progress that the caller might not hear.
+          Omit question_id for a new question or status. Reuse an owned question_id with unchanged wording only
+          if publication was dropped. Use resolve_questions when the question is answered or no longer needed.
         parameters:
           type: object
           properties:
             kind: {type: string, enum: [question, status]}
             message: {type: string, minLength: 1}
             display: {type: string, minLength: 1, description: Optional screen-only details for this spoken message.}
+            wait_for_reply:
+              type: boolean
+              description: End this worker turn after sending the question and wait for the caller's next input.
             question_id:
               type: string
               minLength: 1
@@ -1062,14 +1101,13 @@ agent_prompts:
       description: "Atomic explicit dispositions of selected owned questions."
       content: |2
         description: >-
-          Resolve only the selected IDs owned by this task; list every intended ID, including when closing all.
-          All selections validate before any change. answered requires newer caller input actually applied to this
-          task that answers the information need. Supply its input_ref; a source_message_id alias is valid only
-          once its input is recorded applied. Pending, unrelated, status or publication evidence is not an answer.
-          You interpret meaning; Core checks ownership and application. Volunteered facts may answer an unheard
-          question, but a receipt or unrelated yes grants no business permission. Use no_longer_needed, omitting
-          input_ref, to withdraw an obsolete question. Its canonical ID follows the thread; only its current owner
-          can resolve it. Resolving one never closes another.
+          Choose answered when the caller's words supply the requested fact, choice, or confirmation. Leave
+          the question open when the caller only asks for time, acknowledges a step, or changes the subject.
+          Pass the input_ref of the later input that supplies the answer. A caller source reference is usable
+          after that input reaches the task. Volunteered facts can answer an unheard question. Check approval
+          separately against the recorded proposal and caller's words.
+          Choose no_longer_needed and omit input_ref to withdraw an obsolete question. List each open question
+          ID you mean to close. Only its current owner can resolve it. Resolving one leaves other questions open.
         parameters:
           type: object
           properties:

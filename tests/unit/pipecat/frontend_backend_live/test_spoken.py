@@ -76,6 +76,7 @@ class SpokenLinesTests(unittest.TestCase):
         spoken.played(first, "First part. \nYour order number is A B 12.")
         [first_line] = spoken.context_lines(("del_1",), ())
         self.assertEqual(first_line.heard, "First part. \nYour order number is A B 12.")
+        self.assertTrue(spoken.presentation(first_line)["complete_conveyance"])
         [second_line] = spoken.context_lines(("del_2",), ())
         self.assertFalse(second_line.fully_played)
         spoken.played(second, "Second line.")

@@ -20,10 +20,20 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskUpdate,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import item_size
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers.translation import (
+    responses_items_to_messages,
+)
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import (
+    item_size,
+    items_size,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import ForNewerRequest
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.task_conversation import (
+    TaskConversation,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.tools import Invocation
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import RoutedInput
 from tests.unit.pipecat.delegation_core.helpers import (
     QUESTION,
     IMCase,
@@ -40,6 +50,7 @@ from tests.unit.pipecat.delegation_core.helpers import (
     placing,
     planned,
     read_all,
+    said,
     texts,
     wait,
 )
@@ -54,6 +65,25 @@ def resolution(call_id, question_id, disposition="no_longer_needed", input_ref=N
 
 
 class QuestionLifecycleTests(IMCase):
+    def test_reply_evidence_combines_scopes_and_leaves_empty_selections_empty(self):
+        raw = {**ask("Thursday and Friday. Do not share the rest.")[0], "id": "D2"}
+        scopes = [
+            RoutedInput(
+                {},
+                {
+                    "source_message_ids": ["D2"],
+                    "source_excerpts": [{"source_message_id": "D2", "text": text} for text in excerpts],
+                },
+                starts_request=True,
+            )
+            for excerpts in (("Thursday",), ("Thursday", "Friday"), ())
+        ]
+        self.assertEqual(
+            TaskConversation._reply_evidence([raw, *scopes], {"D2"}),
+            {"D2": [{"selected_excerpt": "Thursday"}, {"selected_excerpt": "Friday"}]},
+        )
+        self.assertEqual(TaskConversation._reply_evidence([raw, scopes[-1]], {"D2"}), {"D2": []})
+
     async def test_pending_reply_is_reported_and_only_resolves_after_application(self):
         from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import (
             conductor_context,
@@ -89,7 +119,7 @@ class QuestionLifecycleTests(IMCase):
         envelope = steering.items[-1]
         source = "D2"
         self.assertEqual(envelope["role"], "developer")
-        self.assertIn(f"Caller reply references\n{source}", envelope["content"][0]["text"])
+        self.assertIn(f"Caller input references\n{source}", envelope["content"][0]["text"])
         invocation = resolution("resolve", task.record.questions[0].id, "answered", source)
         with self.assertRaisesRegex(ValueError, "newer applied"):
             task.presentation.resolve_questions(invocation)
@@ -101,6 +131,42 @@ class QuestionLifecycleTests(IMCase):
         self.assertEqual(task.record.questions[0].input_ref, "W1.1.I2")
         self.assertEqual(task.input_receipts["W1.1.I2"].source_message_ids, (source,))
         self.assertNotIn(envelope["id"], task.input_receipts["W1.1.I2"].source_message_ids)
+        finish.set()
+
+    async def test_combined_steering_projects_latest_state_with_both_reply_references(self):
+        im, task, _, finish = await self.live_question(question=QUESTION + " Details." * 100, context_tokens=1000)
+        updates = []
+        for source, text, progress in (
+            ("D2", "Large.", "Checking sizes."),
+            ("D3", "With oat milk.", "Checking options."),
+        ):
+            task.record.progress = progress
+            im.admit(ask(text), delegation_id=source)
+            await self.until(lambda: task.steering, "pending steering")
+            updates.append(task.take_boundary_input().steering)
+
+        history = task.history(steering=updates)
+        self.assertLessEqual(items_size(history), im.settings.context_tokens)
+        self.assertGreater(sum(map(item_size, history)), im.settings.context_tokens)
+        messages = responses_items_to_messages(None, history)
+        prompt = "\n".join(message["content"] for message in messages)
+        records_heading = task.texts.records_block.partition("{records}")[0]
+        self.assertEqual(prompt.count(records_heading), 1)
+        self.assertIn("Checking options.", prompt)
+        self.assertNotIn("Checking sizes.", prompt)
+        self.assertEqual(prompt.count('"questions":'), 1)
+        self.assertNotIn("Questions at this update", prompt)
+        self.assertLess(prompt.index("Large."), prompt.index("With oat milk."))
+        self.assertLess(prompt.index("Caller input references\nD2"), prompt.index("Caller input references\nD3"))
+        for update in updates:
+            task.settle(update, "applied")
+        question = task.record.questions[0]
+        task.presentation.resolve_questions(resolution("resolve", question.id, "answered", "D3"))
+        self.assertEqual(task.input_receipts[question.input_ref].source_message_ids, ("D3",))
+        after = "\n".join(message["content"] for message in responses_items_to_messages(None, task.history()))
+        self.assertNotIn('"questions":', after)
+        self.assertNotIn("Questions at this update", after)
+        self.assertIn('"disposition": "answered"', after)
         finish.set()
 
     async def live_question(self, question=QUESTION, **settings):
@@ -119,8 +185,10 @@ class QuestionLifecycleTests(IMCase):
         await self.until(lambda: task.input_revision == 2, "actual landing")
         self.assertEqual(task.record.question, QUESTION)
         q = task.record.questions[0]
-        await task.tools().execute("status", "caller_message", '{"kind":"status","message":"The menu is ready."}')
-        self.assertEqual((q.resolution, task.record.progress, task.answered), ("open", "The menu is ready.", False))
+        status = "The menu is ready."
+        await task.tools().execute("status", "caller_message", json.dumps({"kind": "status", "message": status}))
+        self.assertIn(("commentary", status), said([event for _, event in self.wire.events]))
+        self.assertEqual((q.resolution, task.record.progress, task.answered), ("open", status, False))
         with self.assertRaisesRegex(ValueError, "newer applied"):
             task.presentation.resolve_questions(resolution("r1", q.id, "answered", "W1.1.I1"))
         self.assertTrue(q.open)
@@ -158,6 +226,30 @@ class QuestionLifecycleTests(IMCase):
             await task.tools().execute(name, "caller_message", json.dumps({"kind": "question", "message": message}))
         self.assertEqual([row.text for row in task.record.questions if row.open], ["Which day?", "Which milk?"])
         finish.set()
+
+    async def test_status_reuse_respects_display_input_and_an_unpublished_update(self):
+        im, task, land, finish = await self.live_question()
+
+        async def publish(call_id, display):
+            arguments = json.dumps({"kind": "status", "message": "Still checking.", "display": display})
+            return json.loads(await task.tools().execute(call_id, "caller_message", arguments))["publication"]
+
+        try:
+            with patch.object(task.work, "unheard", return_value=True):
+                self.assertEqual(await publish("dropped", "A"), "dropped")
+            for call_id, display in (("first", "A"), ("repeat", "A"), ("changed", "B"), ("restored", "A")):
+                self.assertEqual(await publish(call_id, display), "written")
+            self.assertEqual(
+                [row["call_id"] for row in self.traced("im.status.written")], ["first", "changed", "restored"]
+            )
+            im.admit(ask("Please also check the sizes."), delegation_id="D2")
+            await self.until(lambda: task.steering, "new status input")
+            land.set()
+            await self.until(lambda: task.input_revision == 2, "applied status input")
+            self.assertEqual(await publish("next-input", "A"), "written")
+            self.assertEqual(self.traced("im.status.written")[-1]["call_id"], "next-input")
+        finally:
+            finish.set()
 
     async def test_replayed_clarification_source_is_not_a_new_answer_alias(self):
         apply, finish = asyncio.Event(), asyncio.Event()
@@ -218,6 +310,13 @@ class QuestionLifecycleTests(IMCase):
         q = task.record.questions[0]
         reply = await tools.execute(q.call_id, "caller_message", json.dumps({"kind": "question", "message": QUESTION}))
         self.assertEqual(json.loads(reply)["question_id"], q.id)
+        for number in range(40):
+            args = json.dumps({"kind": "status", "message": f"Status {number}"})
+            await tools.execute(f"status-{number}", "caller_message", args)
+        duplicate = json.loads(
+            await tools.execute("repeated", "caller_message", json.dumps({"kind": "question", "message": QUESTION}))
+        )
+        self.assertEqual((duplicate["question_id"], duplicate["publication"]), (q.id, "written"))
         second = await tools.execute(
             "another", "caller_message", json.dumps({"kind": "question", "message": "Hot or iced?"})
         )
@@ -301,7 +400,7 @@ class QuestionLifecycleTests(IMCase):
         self.assertNotIn("publications", state)
         input_ref = state["applied_inputs"][-1]["input_ref"]
         self.assertEqual(input_ref, f"{task.task_id}.I2")
-        self.assertEqual([row["reply_input_refs"] for row in state["questions"]], [[input_ref], [input_ref]])
+        self.assertEqual([row["possible_answers_from"] for row in state["questions"]], [input_ref, input_ref])
         task.presentation.resolve_questions(resolution("size", questions[0].id, "answered", input_ref))
         self.assertEqual((questions[0].input_ref, questions[1].resolution), (input_ref, "open"))
         after = task.history()
@@ -322,6 +421,28 @@ class QuestionLifecycleTests(IMCase):
         )
         self.assertEqual(task.history()[-1], after[-1])
         finish.set()
+
+    def test_compact_question_references_preserve_noncontiguous_eligibility(self):
+        inputs = ["I1", "I2", "I3"]
+        state = {
+            "questions": [
+                {"question_id": "Q1", "reply_input_refs": ["I1", "I3"]},
+                {"question_id": "Q2", "reply_input_refs": ["I2", "I3"]},
+                {"question_id": "Q3", "reply_input_refs": []},
+            ],
+            "applied_inputs": [{"input_ref": reference} for reference in inputs],
+        }
+        item = TaskConversation._fit_backend_state("T", state, lambda _: True, 0, compact_outputs=())
+        projected = json.loads(item["content"][0]["text"])["private_backend_state"]
+        self.assertEqual(
+            projected["questions"],
+            [
+                {"question_id": "Q1", "possible_answer_refs": ["I1", "I3"]},
+                {"question_id": "Q2", "possible_answers_from": "I2"},
+                {"question_id": "Q3", "possible_answer_refs": []},
+            ],
+        )
+        self.assertEqual(projected["applied_inputs"], state["applied_inputs"])
 
     async def test_follow_up_transfers_canonical_question_ownership(self):
         end = asyncio.Event()

@@ -171,7 +171,6 @@ def receipt_voice(**options):
         config=CONFIG,
         prompts=PROMPTS.cascade,
         lines=PROMPTS.lines,
-        json_rules=PROMPTS.cascade.json_rules,
         empty_turn_note=PROMPTS.cascade.empty_turn_note,
         delegation=Port(),
         item_text=message_text,
@@ -369,7 +368,7 @@ class PublicBoundaryTests(IMCase):
             voice.reader.on_delegation_event("D1", event)
         [current] = voice._take()
         self.assertEqual(current.said.speak, "Green tea is available.")
-        content, _, note, _, _ = voice._update([current])
+        content, _, note, _ = voice._update([current])
         request = voice.layout.relay("\n\n".join(voice.instructions), content, note)
         messages = request.messages(voice.conversation())
         self.assertNotIn(PRIVATE, json.dumps(messages))
@@ -382,7 +381,7 @@ class PublicBoundaryTests(IMCase):
         self.assertIn(prompts.answer_cue, system)
         self.assertNotIn(result, system)
         self.assertIn(f"<current_update>\n{prompts.update_label}", update)
-        self.assertEqual(json.loads(update.splitlines()[-2]), {"speech": result})
+        self.assertEqual(update.splitlines()[-2], result)
         self.assertEqual(current.said.delegation_id, "D1")
         self.assertIn('Related caller requests:\n- Request for this update: "Which teas?"', background)
         self.assertFalse(request.calls)

@@ -15,6 +15,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools.cafe.tools import (
     CafeTools,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
 from tests.unit.pipecat.delegation_core.helpers import (
     IMCase,
     ScriptedProvider,
@@ -101,8 +102,9 @@ class CafeToolTests(unittest.IsolatedAsyncioTestCase):
         await self.run_tool(tools, "a", "manage_cart", context=ToolCallContext("add", 1), action="add", item_id="esp")
         await self.run_tool(tools, "a", "manage_cart", action="add", item_id="esp")
         self.assertEqual(tools.snapshot()["item_count"], 1)
+        summary = "One medium espresso comes to $3.80. Ready to order?"
         await self.run_tool(tools, "v", "manage_cart", context=ToolCallContext("preview", 1), action="view")
-        old_view = PlayedResult("preview", "older", 2)
+        old_view = PlayedResult("preview", "older", 2, summary)
         preview = ToolCallContext("preview", 3, (old_view,), frozenset({"older"}))
         pending = await self.run_tool(tools, "b", "place_order", context=preview, customer_name="Sam", confirmed=False)
         self.assertEqual((pending["status"], tools.last_order), ("needs_confirmation", None))
@@ -117,11 +119,17 @@ class CafeToolTests(unittest.IsolatedAsyncioTestCase):
                 preview,
                 ToolCallContext("checkout", 5),
                 ToolCallContext("checkout", 5, (old_view,)),
-                ToolCallContext("checkout", 5, (PlayedResult("add", "add_confirmation", 4),)),
-                ToolCallContext("checkout", 5, (PlayedResult("preview", "proposal", 6),)),
-                ToolCallContext("checkout", 5, (PlayedResult("another_task", "proposal", 4),)),
-                ToolCallContext("checkout", 5, (PlayedResult("preview", "older", 4),)),
-                ToolCallContext("checkout", 5, (PlayedResult("view", "another_view", 4),)),
+                ToolCallContext("checkout", 5, (PlayedResult("add", "add_confirmation", 4, summary),)),
+                ToolCallContext("checkout", 5, (PlayedResult("preview", "proposal", 6, summary),)),
+                ToolCallContext("checkout", 5, (PlayedResult("another_task", "proposal", 4, summary),)),
+                ToolCallContext("checkout", 5, (PlayedResult("preview", "older", 4, summary),)),
+                ToolCallContext("checkout", 5, (PlayedResult("view", "another_view", 4, summary),)),
+                ToolCallContext(
+                    "checkout", 5, (PlayedResult("preview", "proposal", 4, "Can I place the order for $3.80?"),)
+                ),
+                ToolCallContext(
+                    "checkout", 5, (PlayedResult("preview", "proposal", 4, "One medium espresso costs $3.801."),)
+                ),
             )
         ):
             with self.subTest(context=context):
@@ -130,7 +138,7 @@ class CafeToolTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual((refused["status"], tools.last_order), ("needs_confirmation", None))
 
-        later = ToolCallContext("checkout", 5, (PlayedResult("preview", "proposal", 4),))
+        later = ToolCallContext("checkout", 5, (PlayedResult("preview", "proposal", 4, summary),))
         first = await self.run_tool(tools, "p", "place_order", context=later, customer_name="Sam", confirmed=True)
         again = await self.run_tool(tools, "p", "place_order", customer_name="Sam", confirmed=True)
         self.assertEqual((first["status"], first["order"]["order_id"]), ("confirmed", again["order"]["order_id"]))
@@ -141,7 +149,7 @@ class CafeToolTests(unittest.IsolatedAsyncioTestCase):
         tools = CafeTools()
         await self.run_tool(tools, "add", "manage_cart", action="add", item_id="esp")
         await self.run_tool(tools, "old-view", "manage_cart", context=ToolCallContext("old-view", 1), action="view")
-        old_view = PlayedResult("old-view", "old-cart", 2)
+        old_view = PlayedResult("old-view", "old-cart", 2, "A medium espresso. The total is $3.80.")
         await self.run_tool(tools, "change", "manage_cart", action="add", item_id="bmf")
         stale = await self.run_tool(
             tools,
@@ -153,7 +161,7 @@ class CafeToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((stale["status"], tools.snapshot()["item_count"]), ("needs_confirmation", 2))
         await self.run_tool(tools, "view", "manage_cart", context=ToolCallContext("view", 4), action="view")
-        current_view = PlayedResult("view", "current-cart", 5)
+        current_view = PlayedResult("view", "current-cart", 5, "A blueberry muffin and one medium espresso are $7.60.")
         result = await self.run_tool(
             tools,
             "valid",
@@ -164,6 +172,33 @@ class CafeToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["status"], "confirmed")
         self.assertEqual(len(result["order"]["lines"]), 2)
+
+    async def test_checkout_requires_distinct_menu_names_and_accepts_grouped_totals(self):
+        for items, quantity, words, expected in (
+            (("lat", "mch"), 1, "One matcha latte.", "needs_confirmation"),
+            (("lat",), 1, "One matcha latte.", "needs_confirmation"),
+            (("lat", "mch"), 2, "Two lattes and two matcha lattes.", "confirmed"),
+            (("avt",) * 6, 20, "One hundred and twenty avocado toasts.", "confirmed"),
+        ):
+            with self.subTest(items=items, words=words):
+                tools = CafeTools()
+                for index, item_id in enumerate(items):
+                    await self.run_tool(
+                        tools, f"add-{index}", "manage_cart", action="add", item_id=item_id, quantity=quantity
+                    )
+                preview = await self.run_tool(
+                    tools, "preview", "place_order", context=ToolCallContext("preview", 1), confirmed=False
+                )
+                summary = f"{words} The total is ${preview['total']:,.2f}. Shall I place the order?"
+                result = await self.run_tool(
+                    tools,
+                    "confirm",
+                    "place_order",
+                    context=ToolCallContext("checkout", 3, (PlayedResult("preview", "order-summary", 2, summary),)),
+                    confirmed=True,
+                )
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(tools.last_order is not None, expected == "confirmed")
 
 
 class CafeApprovalTests(IMCase):
@@ -178,6 +213,8 @@ class CafeApprovalTests(IMCase):
             text_round("One blueberry muffin. The total is $3.80. Shall I place the order?"),
             call_round("place_order", submit, "partial_submit"),
             text_round("Please hear the whole order first."),
+            call_round("place_order", submit, "question_only_submit"),
+            text_round("Please hear the whole order first."),
             call_round("place_order", submit, "submit"),
             text_round("The order went through."),
         )
@@ -189,6 +226,9 @@ class CafeApprovalTests(IMCase):
             caller_context={"caller_turns": [(1, "Order a blueberry muffin.")], "playback": [], "notes": []},
         )
         [proposal] = items_of(first, "message")
+        for event in first:
+            if (event.get("item") or {}).get("id") == proposal["id"]:
+                self.assertTrue(decode_provenance(event).item_attribution.individual_playback)
         self.assertIsNone(tools.last_order)
         receipt = {
             "kind": "result",
@@ -227,9 +267,31 @@ class CafeApprovalTests(IMCase):
                         **receipt,
                         "sequence": 4,
                         "complete_conveyance": True,
+                        "recorded_sentence_prefix": "Would you like me to place this order for pickup?",
+                    }
+                ],
+            },
+        )
+        self.assertIsNone(tools.last_order)
+        confirmed = await self.request(
+            im,
+            "Yes, place the order.",
+            "D4",
+            caller_context={
+                "caller_turns": [(7, "Yes, place the order.")],
+                "notes": [],
+                "playback": [
+                    {
+                        **receipt,
+                        "sequence": 6,
+                        "complete_conveyance": True,
                         "recorded_sentence_prefix": "Your blueberry muffin comes to $3.80. Ready to order?",
                     }
                 ],
             },
         )
+        [answer] = items_of(confirmed, "message")
+        for event in confirmed:
+            if (event.get("item") or {}).get("id") == answer["id"]:
+                self.assertFalse(decode_provenance(event).item_attribution.individual_playback)
         self.assertEqual((tools.last_order["order_id"], tools.last_order["total"]), ("BB-42", 3.8))

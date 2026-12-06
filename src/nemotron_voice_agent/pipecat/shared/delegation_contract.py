@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal, Protocol, TypedDict
+from typing import Final, Literal, Protocol, TypedDict, runtime_checkable
 
 TERMINALS: Final = frozenset({"response.completed", "response.failed", "response.incomplete"})
 # The request options besides the model, the instructions, the tools, the tool choice and the output limit.
@@ -26,6 +26,7 @@ CHAT_COMPLETIONS: Final = "chat-completions"
 RetainedAppCall = Literal["publish", "pending", "withhold"]
 AppResultState = float | Literal["closed", "cancelled"]
 AppResultWindow = Callable[[str, str, AppResultState], None]
+DelegationRequestState = Literal["submitted", "accepted", "failed", "cancelled", "lost"]
 APP_RESULT_WINDOW = "_nva_app_result_window"
 WORK_PROVENANCE_KEY = "_nva_work"
 WORK_STATUS_EVENT = "_nva_work_status"
@@ -53,6 +54,38 @@ class SettleCallerTurn(Protocol):
 
     def __call__(self, *, routing_failed: bool = False) -> None:
         """Release dispatch after routing, or mark the caller input unresolved on failure."""
+
+
+class DelegationEvents(Protocol):
+    """Receives Responses events for the frontend's delegated work."""
+
+    def on_delegation_event(self, delegation_id: str, event: dict) -> None:
+        """Record or queue a Responses streaming event, including a typed run."""
+
+    def on_delegation_lost(self, delegation_id: str) -> None:
+        """Record a stream that ended without delivering a terminal event."""
+
+
+@runtime_checkable
+class ReplayDelegationEvents(DelegationEvents, Protocol):
+    """Optional listener support for rebuilding state after a reconnect."""
+
+    def on_delegation_replay(self, delegation_id: str, event: dict, *, stream_lost: bool, has_app_calls: bool) -> bool:
+        """Restore a recorded event and return true when ordinary delivery can be skipped."""
+
+
+class DelegationPort(Protocol):
+    """A frontend's connection to delegated work, including its events when available."""
+
+    target: str
+    reports_events: bool
+    acknowledgement_delay_ms: int
+
+    async def delegate(self, input: list[dict]) -> str:
+        """Accept a request and return its ID before any of its events reach the listener."""
+
+    def listen(self, listener: DelegationEvents) -> None:
+        """Register the frontend listener for delegated work."""
 
 
 def is_progress(item: dict) -> bool:

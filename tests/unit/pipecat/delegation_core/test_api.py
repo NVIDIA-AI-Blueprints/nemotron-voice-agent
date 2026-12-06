@@ -341,7 +341,8 @@ class StatelessTests(CoreCase):
 
     async def test_the_input_and_settings_reach_the_model_as_sent(self):
         first = Model(text_round("We have chai."))
-        second = Model(call_round("get_menu", {}, call_id="call_9", said="Checking the menu."))
+        app_tool = {**MENU, "name": "cancel_work"}
+        second = Model(call_round("cancel_work", {}, call_id="call_9", said="Checking the menu."))
         self.core(first, second)
         # Far over the core's context budget, and never trimmed.
         sent = [user("x" * 120_000), USER, CALL, {**OUTPUT, "output": [{"drink": "chai"}, 3]}]
@@ -354,17 +355,19 @@ class StatelessTests(CoreCase):
         self.assertEqual(payload["input"], sent)
         self.assertEqual((payload["model"], payload["instructions"]), ("org/default-model", composed))
         self.assertEqual(first.closed, 1)
-        settings = {"model": "org/other", "instructions": "Be terse.", "tools": [MENU], "tool_choice": "auto"}
+        settings = {"model": "org/other", "instructions": "Be terse.", "tools": [app_tool], "tool_choice": "auto"}
         # Within 2 s, where the client-tool wait is 60 s.
         events = await self.ask({"input": [USER], **settings})
         payload = second.payloads[0]
-        self.assertEqual((payload["model"], payload["tools"], payload["tool_choice"]), ("org/other", [MENU], "auto"))
+        self.assertEqual(
+            (payload["model"], payload["tools"], payload["tool_choice"]), ("org/other", [app_tool], "auto")
+        )
         self.assertEqual(payload["instructions"], "\n".join(["Be terse.", *NOTES]))
         self.assertEqual((events[-1]["response"]["model"], "previous_response_id" in payload), ("org/other", False))
         self.assertEnded(events, "response.completed")
         said, call = events[-1]["response"]["output"]
         self.assertEqual((said["phase"], said["content"][0]["text"]), ("commentary", "Checking the menu."))
-        self.assertEqual((call["type"], second.closed), ("function_call", 1))
+        self.assertEqual((call["type"], call["name"], second.closed), ("function_call", "cancel_work", 1))
 
     async def test_closing_the_stream_early_releases_the_model(self):
         model = Model([CREATED, Sleep(30.0)])

@@ -37,11 +37,13 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     Steering,
     TaskSpec,
     TaskSummary,
+    UncorrectedDecision,
     WorkSummary,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import DelegationSettings, Texts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import (
     Conversation,
+    cut_output_text,
     with_ids,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.decisions import (
@@ -596,9 +598,10 @@ class IMSession:
     async def _decide(self) -> None:
         """Call ``decide()``, restarted once by an arrival before it placed anything; then place what it left.
 
-        Repeat a turn that ended before it could submit a decision. The conductor handles tool refusals.
+        Repeat a turn that ended before submitting a decision or using its correction.
         """
         restarted, attempt = False, 1
+        previous_refusal = None
         self._placed_any = False
         while True:
             if not await self._placement_attached():
@@ -609,6 +612,8 @@ class IMSession:
             self._decision_epoch += 1
             try:
                 given, cursor = self._conductor_input(given_ids, attempt=attempt)
+                if previous_refusal is not None:
+                    given = replace(given, previous_refusal=previous_refusal)
             except Exception as failure:
                 error = failure
                 break
@@ -635,12 +640,24 @@ class IMSession:
                 continue
             if error is None:
                 self._cursor = cursor
-            if attempt == 1 and isinstance(error, IncompleteDecision) and not self._placed_any and not self.closed:
+            uncorrected = isinstance(error, UncorrectedDecision)
+            if uncorrected:
+                error = error.refusal
+            if (
+                attempt == 1
+                and (uncorrected or isinstance(error, IncompleteDecision))
+                and not self._placed_any
+                and not self.closed
+            ):
                 attempt = 2
+                if uncorrected:
+                    previous_refusal = cut_output_text(
+                        str(error), self.settings.tool_output_chars, self.texts.cut_output
+                    )
                 self.observe(
                     "im.decide.retry",
                     delegation_ids=given_ids,
-                    reason="incomplete_decision",
+                    reason="uncorrected_decision" if uncorrected else "incomplete_decision",
                 )
                 continue
             break
@@ -818,10 +835,9 @@ class IMSession:
             if value is None:
                 return None, False
             text = value if isinstance(value, str) else json.dumps(value)
-            if len(text) <= RECORD_TEXT_CHARS:
-                return deepcopy(value), False
-            half = RECORD_TEXT_CHARS // 2
-            return text[:half] + self.texts.cut_output.format(chars=len(text) - 2 * half) + text[-half:], True
+            if len(text) > RECORD_TEXT_CHARS:
+                return cut_output_text(text, RECORD_TEXT_CHARS, self.texts.cut_output), True
+            return deepcopy(value), False
 
         rows = []
         for action in selected:
@@ -1323,9 +1339,9 @@ class IMSession:
                     task.history_mode = task.record.history_mode = "focused"
         return work, predecessors
 
-    def records_parts(self, exclude: WorkRun | None = None) -> tuple[str, ...]:
+    def records_parts(self, exclude: WorkRun | None = None, *, current_task: TaskRun | None = None) -> tuple[str, ...]:
         """Return the work records block and the closing line, as a request's extra parts; none with no record."""
-        return records_parts(self.texts.records_block, self.texts.closing_line, self.records(exclude))
+        return records_parts(self.texts.records_block, self.texts.closing_line, self.records(exclude, current_task))
 
     def retained_thread(self, task_id: str | None) -> list[dict] | None:
         """Return model-facing thread evidence, omitting a superseded final by its original item identity."""
@@ -1349,10 +1365,10 @@ class IMSession:
         task = settings_for(settings or {}, self.defaults)
         return task.model, compose(task.instructions, *self.instruction_notes(task))
 
-    def records(self, exclude: WorkRun | None = None) -> list[dict]:
+    def records(self, exclude: WorkRun | None = None, current_task: TaskRun | None = None) -> list[dict]:
         """Return the work records: the newest ended Works, then every open one."""
         works = [work for work in self.works.values() if exclude is None or work.id != exclude.id]
-        return [work.record_line() for work in [*self.ended_works, *works]]
+        return [work.record_line(current_task=current_task) for work in [*self.ended_works, *works]]
 
     def commentary(self, task: TaskRun, message: dict) -> dict:
         """Keep ordinary nonfinal model text in worker history during Live work."""

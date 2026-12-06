@@ -5,12 +5,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
-from nemotron_voice_agent.pipecat.shared.json_parsing import extract_json_object
+from nemotron_voice_agent.pipecat.shared.json_parsing import extract_json_object, terminal_json_object
 
 TalkerAction = Literal["speak", "delegate", "wait"]
 ACTIONS = get_args(TalkerAction)
@@ -26,19 +25,18 @@ class CallSpec:
     actions: tuple[str, ...]
     hint: str
     lead_in_hint: str | None = None
-    sections: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
 class TalkerDecision:
-    """One routing or commentary decision, with separate reply, handoff, and optional numbered speech."""
+    """One routing or commentary decision, with separate reply and handoff text."""
 
     action: TalkerAction
     speech: str = ""
     diagnostics: dict = field(default_factory=dict)
     call_id: str = ""
     lead_in: str = field(default="", kw_only=True)
-    sections: tuple[str, ...] | None = field(default=None, kw_only=True)
+    hold_speech: bool | None = field(default=None, kw_only=True)
 
 
 def unusable_decision(metadata: dict, reason: str) -> TalkerDecision:
@@ -46,37 +44,22 @@ def unusable_decision(metadata: dict, reason: str) -> TalkerDecision:
     return TalkerDecision("delegate", "", {**metadata, "recovery": reason})
 
 
-def decision_from_output_text(
-    text: str, metadata: dict, *, finish_reason: str | None, sections: int = 0
-) -> TalkerDecision:
-    """Read the completed decision and require each numbered speech field exactly once when requested."""
+def decision_from_output_text(text: str, metadata: dict, *, finish_reason: str | None) -> TalkerDecision:
+    """Read the completed routing decision."""
     if finish_reason == "length":
         return unusable_decision(metadata, "incomplete_output")
     if not (text or "").strip():
         return unusable_decision(metadata, "empty_output")
-    if sections:
-        try:
-            data = json.loads(text, object_pairs_hook=_unique_fields)
-        except ValueError:
-            return unusable_decision(metadata, "invalid_json")
-        keys = section_keys(sections)
-        if (
-            not isinstance(data, dict)
-            or set(data) != {"action", *keys}
-            or data["action"] != "speak"
-            or any(not isinstance(data[key], str) for key in keys)
-        ):
-            return unusable_decision(metadata, "invalid_decision")
-        wording = tuple(data[key].strip() for key in keys)
-        return TalkerDecision("speak", " ".join(filter(None, wording)), metadata, sections=wording)
     data = extract_json_object(text)
     if not data:
         return unusable_decision(metadata, "invalid_json")
+    hold = data.get("hold_speech")
     if (
-        set(data) not in ({"action", "speech"}, {"action", "speech", "lead_in"})
+        set(data) - {"lead_in", "hold_speech"} != {"action", "speech"}
         or data["action"] not in ACTIONS
         or not isinstance(data["speech"], str)
         or not isinstance(lead_in := data.get("lead_in", ""), str)
+        or (hold is not None and not isinstance(hold, bool))
     ):
         return unusable_decision(metadata, "invalid_decision")
     action = data["action"]
@@ -85,19 +68,22 @@ def decision_from_output_text(
         data["speech"] if action == "speak" else "",
         metadata,
         lead_in=lead_in if action == "delegate" else "",
+        hold_speech=hold if action == "wait" else None,
     )
 
 
-def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("The reply repeats a field.")
-    return fields
-
-
-def section_keys(count: int) -> tuple[str, ...]:
-    """Name the speech slots by their input's order within one Writer request."""
-    return tuple(f"update_{index}" for index in range(1, count + 1))
+def speech_from_output_text(
+    text: str | None, metadata: dict, *, finish_reason: str | None, invalid: bool = False
+) -> TalkerDecision:
+    """Accept Writer speech only when the model finished, including a deliberate empty reply."""
+    if invalid or (text is not None and not isinstance(text, str)):
+        return unusable_decision(metadata, "invalid_decision")
+    if finish_reason != "stop":
+        return unusable_decision(metadata, "incomplete_output")
+    speech = (text or "").strip()
+    if terminal_json_object(speech) is not None:
+        return unusable_decision(metadata, "invalid_decision")
+    return TalkerDecision("speak", speech, metadata)
 
 
 def delegated(arguments: Any, diagnostics: dict) -> TalkerDecision:
@@ -107,8 +93,11 @@ def delegated(arguments: Any, diagnostics: dict) -> TalkerDecision:
 
 
 def waited(arguments: Any, diagnostics: dict) -> TalkerDecision:
-    """Return the decision of a ``wait`` call: nothing is said and nothing is handed over."""
-    return TalkerDecision("wait", "", diagnostics)
+    """Return the silent decision, with an optional caller-requested change to queued speech."""
+    hold = arguments.get("hold_speech") if isinstance(arguments, Mapping) else None
+    if hold is not None and not isinstance(hold, bool):
+        return unusable_decision(diagnostics, "invalid_decision")
+    return TalkerDecision("wait", diagnostics=diagnostics, hold_speech=hold)
 
 
 # The routing tools, in the order they are offered and win when a reply calls more than one.
@@ -119,18 +108,18 @@ TOOL_DECISIONS: dict[str, Callable[[Any, dict], TalkerDecision]] = {
 
 
 def decision_schema(spec: CallSpec) -> dict:
-    """Return the schema for the call's actions and either one speech field or numbered speech fields."""
+    """Return the schema for the routing call's actions and speech."""
     speech = {"type": "string"}
     if spec.hint:
         speech["description"] = spec.hint
-    properties = {"action": {"type": "string", "enum": list(spec.actions)}}
-    if spec.sections:
-        for index, key in enumerate(section_keys(spec.sections), 1):
-            properties[key] = {**speech, "description": f"Spoken words for Update {index}. {spec.hint}".rstrip()}
-    else:
-        properties["speech"] = speech
+    properties = {"action": {"type": "string", "enum": list(spec.actions)}, "speech": speech}
     if spec.lead_in_hint is not None:
         properties["lead_in"] = {"type": "string", "description": spec.lead_in_hint}
+    if "wait" in spec.actions:
+        properties["hold_speech"] = {
+            "type": ["boolean", "null"],
+            "description": "For wait, true pauses speech and false resumes it. Use null otherwise.",
+        }
     return {
         "type": "object",
         "properties": properties,
