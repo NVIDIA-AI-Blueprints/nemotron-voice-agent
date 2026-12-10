@@ -102,6 +102,7 @@ from nemotron_voice_agent.pipecat.shared.prewarm import (
     prewarm_tts,
     warmup_tts_synthesis,
 )
+from nemotron_voice_agent.pipecat.shared.session_setup_cache import warm_worker
 from nemotron_voice_agent.pipecat.shared.speaker import speaker_diarization_requested
 from nemotron_voice_agent.pipecat.shared.subagents import load_subagent_registry
 from nemotron_voice_agent.pipecat.shared.worker_balance import (
@@ -169,7 +170,7 @@ def _parse_min_int(value: str, minimum: int = 1) -> int:
 
 def _run_single_worker(args: argparse.Namespace, app: FastAPI, ssl_kwargs: dict) -> None:
     """Run uvicorn with a pre-built app instance."""
-    uvicorn.run(app, host=args.host, port=args.port, **ssl_kwargs)
+    uvicorn.run(app, host=args.host, port=args.port, ws_per_message_deflate=False, **ssl_kwargs)
 
 
 def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) -> None:
@@ -182,6 +183,8 @@ def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) 
         factory=True,
         # Worker balancing pauses accepting through asyncio's selector, which uvloop does not expose.
         loop="asyncio" if balancing_enabled(workers) else "auto",
+        # Raw PCM does not compress, and deflating every audio frame costs CPU on the event loop.
+        ws_per_message_deflate=False,
         **ssl_kwargs,
     )
 
@@ -739,6 +742,7 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        await warm_worker([lambda: examples_registry.resolve_bot(selected_example)])
         if balancing_enabled(workers):
             worker_balancer["balancer"] = await start_balancer(workers)
         yield

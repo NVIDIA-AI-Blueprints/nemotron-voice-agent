@@ -75,6 +75,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     turn_taking_latency_secs,
     with_realtime_observers,
 )
+from nemotron_voice_agent.pipecat.shared.session_setup_cache import SharedSslClientMixin
 from nemotron_voice_agent.pipecat.shared.speaker import (
     SpeakerDiarizationProcessor,
     finalized_turn_payloads,
@@ -88,11 +89,11 @@ load_dotenv(override=True)
 CHAT_HISTORY_RECENT_TURNS = parse_env_int("CHAT_HISTORY_RECENT_TURNS", 10)
 
 
-class AddressedNvidiaLLMService(AddressedReplyMixin, NvidiaLLMService):
+class AddressedNvidiaLLMService(SharedSslClientMixin, AddressedReplyMixin, NvidiaLLMService):
     """NvidiaLLMService that asks spoken turns for the multi-speaker JSON reply."""
 
 
-class AddressedNvidiaStreamingLLMService(AddressedReplyMixin, NvidiaStreamingLLMService):
+class AddressedNvidiaStreamingLLMService(SharedSslClientMixin, AddressedReplyMixin, NvidiaStreamingLLMService):
     """NvidiaStreamingLLMService that asks spoken turns for the multi-speaker JSON reply."""
 
 

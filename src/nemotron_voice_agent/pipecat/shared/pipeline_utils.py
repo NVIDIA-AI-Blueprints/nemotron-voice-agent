@@ -32,6 +32,9 @@ from pipecat.utils.context.llm_context_summarization import (
 )
 
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_bool, parse_env_float, parse_env_int
+from nemotron_voice_agent.pipecat.shared.session_setup_cache import share_silero_session
+
+share_silero_session()
 
 # Smart Turn silence fallback default (seconds); override via SMART_TURN_STOP_SECS.
 # Pipecat's stock default is 3.0s.
