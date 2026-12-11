@@ -47,6 +47,9 @@ MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10  # per client
 MAX_LOGIN_BODY = 1024  # bytes
 # bytes: the session choices, including a custom prompt, and the largest Audio Decision Model choice that validates
 MAX_TOKEN_BODY = 32 * 1024 + MAX_CHOICE_BYTES
+# bytes: the participant attributes that a token carries, keys and values in UTF-8. LiveKit's `max_attributes_size`,
+# which the server config keeps at its default
+MAX_ATTRIBUTES_BYTES = 64 * 1024
 _attempts: dict[str, list[tuple[float, int]]] = {}  # client -> (time, ticket) of each attempt in the last minute
 _attempts_lock = threading.Lock()
 _tickets = itertools.count()
@@ -356,10 +359,22 @@ class Handler(SimpleHTTPRequestHandler):
             return send_json(self, {"error": "the agent is still starting. Try again in a few seconds."}, 503)
         try:
             attributes = session_attributes(body, state)
-            if body.get("audio_decisions") is not None:
-                attributes["audio_decisions"] = audio_decisions_attribute(body["audio_decisions"])
+            # Only the browser asks for a token, and it always sends a choice. A request without one, such as from a
+            # tab opened before the slot existed, gets None: only a phone call, which has no token, gets the default.
+            attributes["audio_decisions"] = audio_decisions_attribute(body.get("audio_decisions", {"model": "none"}))
         except ValueError as exc:
             return send_json(self, {"error": str(exc)}, 400)
+        size = sum(len(key.encode()) + len(value.encode()) for key, value in attributes.items())
+        if size > MAX_ATTRIBUTES_BYTES:  # LiveKit would refuse the join that the token is for
+            return send_json(
+                self,
+                {
+                    "error": f"the session choices take {size // 1024} KB, over LiveKit's limit of "
+                    f"{MAX_ATTRIBUTES_BYTES // 1024} KB. Shorten the custom prompt, or the Hume questions, context, or "
+                    "guidance."
+                },
+                400,
+            )
         # A new room each time, so the agent is dispatched per session.
         room = f"voice-{uuid.uuid4().hex[:8]}"
         grants = api.VideoGrants(room_join=True, room=room)

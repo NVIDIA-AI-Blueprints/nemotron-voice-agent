@@ -18,7 +18,7 @@ export interface AudioDecisionsState {
   presets: AudioPreset[];
   /** Whether the preset list failed to load: Hume cannot start a session until it does, and None still can. */
   presetsFailed: boolean;
-  /** Undefined until the deployment says whether the agent worker has `HUME_API_KEY`. */
+  /** Undefined until the deployment says whether the agent worker has `HUME_API_KEY`. False when it cannot say. */
   humeAvailable: boolean | undefined;
   model: AudioDecisionModel;
   preset: AudioPreset | undefined;
@@ -53,8 +53,10 @@ export interface AudioDecisionsState {
  */
 export function useAudioDecisions(locked: boolean): AudioDecisionsState {
   const { data: presets = NO_PRESETS, isError: presetsFailed } = useAudioPresets();
-  const { data: deployment } = useDeployment();
-  const humeAvailable = deployment?.audio_decisions?.hume_available;
+  const { data: deployment, isError: deploymentFailed } = useDeployment();
+  // A deployment that failed to load, or that predates the slot, does not offer Hume, so None keeps Connect usable.
+  const humeAvailable = deployment?.audio_decisions?.hume_available
+    ?? (deployment?.models || deploymentFailed ? false : undefined);
   const [chosenModel, setChosenModel] = useState<AudioDecisionModel>();
   const [chosenPreset, setChosenPreset] = useState("");
   const [saved, setSaved] = useState<Record<string, PresetEdit>>(() => parseSavedEdits(readLSJson(STORAGE_KEY)));

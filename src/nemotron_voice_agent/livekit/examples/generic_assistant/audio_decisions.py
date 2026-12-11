@@ -334,7 +334,8 @@ def audio_decisions_attribute(raw: object) -> str:
             "questions": questions(raw.get("questions")),
             "guidance": guidance(raw.get("guidance")),
         }
-    return json.dumps(choice, separators=(",", ":"))
+    # UTF-8 rather than `\u` escapes, which take 6 bytes a character of LiveKit's attribute limit
+    return json.dumps(choice, separators=(",", ":"), ensure_ascii=False)
 
 
 def read_audio_choice(raw: object, hume_available: bool) -> AudioChoice | None:
