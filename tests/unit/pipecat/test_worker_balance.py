@@ -8,14 +8,24 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import os
 import socket
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import nemotron_voice_agent.pipecat.shared.worker_balance as balance
+
+
+def _claim_and_hold(directory: str) -> int:
+    """Claim a slot in a child process and keep the process alive long enough for the others to claim."""
+    table = balance.SlotTable(Path(directory), 24)
+    index = table.claim()
+    time.sleep(0.2)
+    return index
 
 
 class ShouldAcceptTests(unittest.TestCase):
@@ -79,6 +89,47 @@ class SlotTableTests(unittest.TestCase):
         other = self.table(1)
         self.assertEqual(other.claim(), 0)
 
+    def test_slot_file_always_holds_its_owners_pid(self) -> None:
+        table = self.table(2)
+        index = table.claim()
+
+        lock = Path(self.dir.name) / "group" / f"slot-{index}"
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+        self.assertEqual(sorted(p.name for p in lock.parent.glob(".slot-*")), [])
+
+    def test_concurrent_claims_never_share_a_slot(self) -> None:
+        group = Path(self.dir.name) / "group"
+        context = multiprocessing.get_context("fork")
+        with context.Pool(8) as pool:
+            indexes = pool.map(_claim_and_hold, [str(group)] * 16)
+
+        self.assertEqual(len(set(indexes)), 16)
+
+    def test_released_peer_is_left_out_of_cached_counts(self) -> None:
+        group = Path(self.dir.name) / "group"
+        mine, peer = balance.SlotTable(group, 4), balance.SlotTable(group, 4)
+        mine.claim()
+        with patch.object(balance.os, "getpid", return_value=os.getppid()):
+            peer.claim()
+        mine.publish(2)
+        peer.publish(0)
+        self.assertCountEqual(mine.counts(), [2, 0])  # liveness is now cached
+
+        with patch.object(balance.os, "getpid", return_value=os.getppid()):
+            peer.release()
+
+        self.assertEqual(mine.counts(), [2])
+
+    def test_release_leaves_a_slot_another_worker_now_owns(self) -> None:
+        table = self.table(1)
+        index = table.claim()
+        lock = Path(self.dir.name) / "group" / f"slot-{index}"
+        lock.write_text(str(os.getppid()))  # another worker took the slot over
+
+        table.release()
+
+        self.assertTrue(lock.exists())
+
     def test_no_free_slot_is_an_error(self) -> None:
         table = self.table(1)
         table.claim()
@@ -137,6 +188,19 @@ class WorkerBalancerTests(unittest.IsolatedAsyncioTestCase):
         self.balancer.sessions = 0
         await asyncio.sleep(0.1)
         self.assertEqual(self.accepted, 1)
+
+    async def test_stop_survives_a_listener_that_uvicorn_already_closed(self) -> None:
+        self.peer.publish(0)
+        self.balancer.sessions = 3
+        self.balancer.start()
+        await asyncio.sleep(0.05)  # paused: the listener is discovered and its reader removed
+        self.assertTrue(self.balancer._paused)
+
+        self.server.close()
+        self.listener.close()
+        await self.balancer.stop()  # must not raise on the closed descriptor
+
+        self.assertIsNone(self.table.index)
 
     async def test_accepted_connection_counts_until_it_reaches_the_app(self) -> None:
         self.peer.publish(1)

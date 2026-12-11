@@ -200,7 +200,9 @@ class IsolatedNvidiaSTTService(NvidiaSTTService):
 async def reject_at_capacity(websocket, slots: AsrStreamSlots) -> None:
     """Refuse a WebSocket before accepting it because this worker has no free ASR stream slot.
 
-    Sends HTTP 503 when the server supports WebSocket denial responses, else closes with 1013.
+    Sends HTTP 503 when the server supports WebSocket denial responses. Otherwise ASGI would turn a close before
+    accept into HTTP 403, which clients do not read as overload, so the socket is accepted and closed with 1013
+    (try again later) without starting a pipeline.
     """
     from starlette.responses import JSONResponse
 
@@ -209,4 +211,5 @@ async def reject_at_capacity(websocket, slots: AsrStreamSlots) -> None:
     if "websocket.http.response" in websocket.scope.get("extensions", {}):
         await websocket.send_denial_response(JSONResponse({"info": message}, status_code=503))
     else:
+        await websocket.accept()
         await websocket.close(code=1013, reason=message)
