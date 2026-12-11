@@ -79,8 +79,22 @@ MAX_OPTION_NAME_CHARS = 50
 MAX_OPTION_DESCRIPTION_CHARS = 100
 SCORE_LEVELS = (2, 10)
 MAX_LEVEL_CHARS = 150
+MAX_QUESTION_ID_CHARS = 40  # ours, not Hume's
 # Stricter than Hume, which takes any ID: the ID labels the answer in the LLM's tag.
-QUESTION_ID = re.compile(r"[a-z][a-z0-9_]{0,39}")
+QUESTION_ID = re.compile(rf"[a-z][a-z0-9_]{{0,{MAX_QUESTION_ID_CHARS - 1}}}")
+# The most that a valid choice takes in a request body, for the UI server's limit: every text at its limit, at 6 bytes
+# a character (a JSON `\u` escape), and 64 bytes for the JSON around each question and option.
+_MAX_QUESTION_CHARS = (
+    MAX_QUESTION_ID_CHARS
+    + MAX_INSTRUCTIONS_CHARS
+    + max(
+        CHOICE_OPTIONS[1] * (MAX_OPTION_NAME_CHARS + MAX_OPTION_DESCRIPTION_CHARS),
+        SCORE_LEVELS[1] * MAX_LEVEL_CHARS,
+    )
+)
+MAX_CHOICE_BYTES = 6 * (MAX_QUESTIONS * _MAX_QUESTION_CHARS + MAX_CONTEXT_CHARS + MAX_GUIDANCE_CHARS) + 64 * (
+    MAX_QUESTIONS * (1 + CHOICE_OPTIONS[1]) + 1
+)
 
 Question = dict[str, Any]
 
@@ -163,7 +177,7 @@ def question(question_id: str, raw: object) -> Question:
         for option in _count(raw.get("criteria"), CHOICE_OPTIONS, f"the options of {question_id!r}"):
             option = option if isinstance(option, Mapping) else {}
             name = _text(option.get("name"), MAX_OPTION_NAME_CHARS, f"an option name of {question_id!r}")
-            description = option.get("description") or ""
+            description = option.get("description", "")  # only a missing one is empty, not `0`, `false`, or `[]`
             if not isinstance(description, str):
                 raise ValueError(f"the description of {name!r} must be text")
             options.append(

@@ -24,7 +24,7 @@ export interface AppState extends PromptState {
   tools: Tool[];
   toolsLoading: boolean;
 
-  /** Whether the client config, the service catalog, and the prompts arrived, which a session needs. */
+  /** Whether the client config, the service catalog, the prompts, and the Audio Decision Model choice are known. */
   ready: boolean;
   /** Fix the choices while a session uses them. */
   setLocked: (locked: boolean) => void;
@@ -63,7 +63,8 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     if (slot === "tts") setSelectedVoiceId("");
   }, [locked, services]);
 
-  const ready = clientConfig !== undefined && catalog !== undefined && prompts.promptsLoaded;
+  const ready = clientConfig !== undefined && catalog !== undefined && prompts.promptsLoaded
+    && audioDecisions.choice !== undefined;
 
   const choices = useMemo<SessionChoices>(() => ({
     prompt: prompts.selectedPrompt,

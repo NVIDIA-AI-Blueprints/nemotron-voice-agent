@@ -495,7 +495,7 @@ function AudioModelCard({
 function AudioDecisionServices() {
   const { audioDecisions } = useApp();
   const { isLocked } = useSession();
-  const { presets, preset, humeAvailable, selectPreset } = audioDecisions;
+  const { presets, presetsFailed, preset, humeAvailable, selectPreset } = audioDecisions;
   if (humeAvailable === undefined) return null;
 
   return (
@@ -506,6 +506,11 @@ function AudioDecisionServices() {
         detail="Hume Audio Decisions answers noul, choice, and score questions about the user's audio on each turn"
         unavailable={humeAvailable ? undefined : "HUME_API_KEY not set"}
       >
+        {presetsFailed && !preset && (
+          <p className="prompts-status prompts-status--error">
+            The presets did not load, so a session cannot start with Hume. Reload the page, or choose None.
+          </p>
+        )}
         {preset && (
           <div className="svc-row__section">
             <p className="prompts-section-label">Preset</p>

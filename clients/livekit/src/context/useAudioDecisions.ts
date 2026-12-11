@@ -16,6 +16,8 @@ const NO_EDIT: PresetEdit = {
 
 export interface AudioDecisionsState {
   presets: AudioPreset[];
+  /** Whether the preset list failed to load: Hume cannot start a session until it does, and None still can. */
+  presetsFailed: boolean;
   /** Undefined until the deployment says whether the agent worker has `HUME_API_KEY`. */
   humeAvailable: boolean | undefined;
   model: AudioDecisionModel;
@@ -30,7 +32,7 @@ export interface AudioDecisionsState {
   error: string;
   /**
    * What the next session is started with: the saved values. Undefined until the deployment is known, and while Hume
-   * is chosen without a preset list, as before it loads or when it fails: the agent then uses its own default.
+   * is chosen without a preset list, as before it loads or when it fails. No session starts while it is undefined.
    */
   choice: AudioDecisionsChoice | undefined;
   selectModel: (model: AudioDecisionModel) => void;
@@ -50,7 +52,7 @@ export interface AudioDecisionsState {
  * Nothing changes while `locked`.
  */
 export function useAudioDecisions(locked: boolean): AudioDecisionsState {
-  const { data: presets = NO_PRESETS } = useAudioPresets();
+  const { data: presets = NO_PRESETS, isError: presetsFailed } = useAudioPresets();
   const { data: deployment } = useDeployment();
   const humeAvailable = deployment?.audio_decisions?.hume_available;
   const [chosenModel, setChosenModel] = useState<AudioDecisionModel>();
@@ -99,8 +101,8 @@ export function useAudioDecisions(locked: boolean): AudioDecisionsState {
   const resetToPreset = useCallback(() => setDraft(original), [setDraft, original]);
 
   return useMemo(() => ({
-    presets, humeAvailable, model, preset, draft, unsaved, changedFromPreset: !sameEdit(draft, original), error, choice,
+    presets, presetsFailed, humeAvailable, model, preset, draft, unsaved, changedFromPreset: !sameEdit(draft, original), error, choice,
     selectModel, selectPreset, editDraft, save, discard, resetToPreset,
-  }), [presets, humeAvailable, model, preset, draft, unsaved, original, error, choice,
+  }), [presets, presetsFailed, humeAvailable, model, preset, draft, unsaved, original, error, choice,
        selectModel, selectPreset, editDraft, save, discard, resetToPreset]);
 }

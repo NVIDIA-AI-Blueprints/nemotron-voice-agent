@@ -96,6 +96,8 @@ Run every command from the repository root.
 
    > The sidecars extend the definitions in `docker/sidecars/`. The agent shares the network namespace of `livekit-server`. If you recreate `livekit-server`, run the same `up` command again.
 
+   > After you update the repository, run `docker compose --profile <profile> up -d --build` once. The `up` command reuses an existing image, so without `--build` the agent and the UI run the new source with the old Python dependencies and the old browser client, and can fail at startup.
+
    The [helper](run.sh) checks prerequisites and waits for the sidecars and agent registration. With plain Compose, use `docker compose --profile <profile> up -d` instead, then run the helper's `wait <mode>` command. Phone calls use a separate, optional [Linux SIP setup](SIP.md).
 
 6. Wait for `Ready to connect`. The first startup can take time to download and load models. If you interrupt the wait with Ctrl+C, the containers keep running. Resume with `src/nemotron_voice_agent/livekit/examples/generic_assistant/run.sh wait <mode>`.

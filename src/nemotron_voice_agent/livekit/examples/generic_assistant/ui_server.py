@@ -26,7 +26,7 @@ from livekit import api
 from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.livekit.runtime.credentials import DEFAULT_STATE_DIR, apply_to_environ
 
-from .audio_decisions import audio_decisions_attribute, audio_preset_catalog
+from .audio_decisions import MAX_CHOICE_BYTES, audio_decisions_attribute, audio_preset_catalog
 from .config import CUSTOM_FIELDS, CUSTOM_REQUIRED, custom_endpoints_enabled
 from .scenarios import scenario_catalog, scenario_tools
 from .service_state import SERVICES_FILE, read_service_state, voices_of
@@ -45,7 +45,8 @@ SESSION_SECONDS = 8 * 3600
 FAILED_LOGIN_DELAY = 1.0  # seconds a wrong password waits, which makes guessing slow
 MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10  # per client
 MAX_LOGIN_BODY = 1024  # bytes
-MAX_TOKEN_BODY = 32 * 1024  # bytes: the session choices, including a custom prompt
+# bytes: the session choices, including a custom prompt, and the largest Audio Decision Model choice that validates
+MAX_TOKEN_BODY = 32 * 1024 + MAX_CHOICE_BYTES
 _attempts: dict[str, list[tuple[float, int]]] = {}  # client -> (time, ticket) of each attempt in the last minute
 _attempts_lock = threading.Lock()
 _tickets = itertools.count()

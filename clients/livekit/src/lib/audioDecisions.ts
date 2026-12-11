@@ -232,8 +232,9 @@ export const AUDIO_DECISION_MODEL_KIND = "Audio Decision Model";
 
 /** The row that the pipeline panel shows for the slot before a session: the Services tab's choice. */
 export function audioDecisionModelRow(model: AudioDecisionModel, preset: AudioPreset | undefined): Model {
-  if (model === "none" || !preset) return { kind: AUDIO_DECISION_MODEL_KIND, name: "None", runs: "" };
-  return { kind: AUDIO_DECISION_MODEL_KIND, name: "Hume", runs: "Hume API", id: `${preset.name} preset` };
+  if (model === "none") return { kind: AUDIO_DECISION_MODEL_KIND, name: "None", runs: "" };
+  // Hume without a preset list yet: still Hume, and the preset is not known.
+  return { kind: AUDIO_DECISION_MODEL_KIND, name: "Hume", runs: "Hume API", id: preset ? `${preset.name} preset` : null };
 }
 
 /** Whether two edits hold the same values. */
