@@ -163,6 +163,8 @@ def question(question_id: str, raw: object) -> Question:
             option = option if isinstance(option, Mapping) else {}
             name = _text(option.get("name"), MAX_OPTION_NAME_CHARS, f"an option name of {question_id!r}")
             description = option.get("description") or ""
+            if not isinstance(description, str):
+                raise ValueError(f"the description of {name!r} must be text")
             options.append(
                 {"name": name}
                 | (
@@ -304,7 +306,7 @@ def audio_decisions_attribute(raw: object) -> str:
         raise ValueError(f"audio_decisions.model must be one of {', '.join(MODELS)}")
     choice: dict[str, Any] = {"model": "none"}
     if raw["model"] == "hume":
-        if raw.get("preset") not in AUDIO_PRESETS:
+        if not isinstance(raw.get("preset"), str) or raw["preset"] not in AUDIO_PRESETS:
             raise ValueError(f"audio_decisions.preset must be one of {', '.join(AUDIO_PRESETS)}")
         preset = AUDIO_PRESETS[raw["preset"]]
         choice = {
@@ -435,6 +437,22 @@ def highlights(reading: Reading) -> list[tuple[str, str]]:
     return describe_answers(reading, yes_no_limit=2)
 
 
+def last_seconds(frames: list[rtc.AudioFrame], seconds: float) -> list[rtc.AudioFrame]:
+    """Return the newest frames that last at most `seconds` together.
+
+    Frames are picked by when they arrived, so a window can hold a frame more than its length, and Hume refuses a clip
+    over `MAX_CLIP_SECONDS`.
+    """
+    kept: list[rtc.AudioFrame] = []
+    total = 0.0
+    for frame in reversed(frames):
+        if total + frame.duration > seconds:
+            break
+        kept.append(frame)
+        total += frame.duration
+    return kept[::-1]
+
+
 class AudioDecisions:
     """Asks Hume the session's questions about the user's audio on each turn."""
 
@@ -511,7 +529,9 @@ class AudioDecisions:
 
         # The turn from just before its first speech, or only its last seconds when the preset asks for that.
         clip_start = max(self._turn_started_at - LEAD_IN_SECONDS, happened_at - self._clip_seconds)
-        clip = [frame for arrived, frame in self._recent_audio if arrived >= clip_start]
+        clip = last_seconds(
+            [frame for arrived, frame in self._recent_audio if arrived >= clip_start], self._clip_seconds
+        )
         if sum(frame.duration for frame in clip) < MIN_CLIP_SECONDS:
             return
 

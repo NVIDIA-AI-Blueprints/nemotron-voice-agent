@@ -10,7 +10,9 @@ import { readLSJson, writeLSJson } from "../utils";
 
 const STORAGE_KEY = "nvidia-voice-agent-livekit-audio-decisions";
 const NO_PRESETS: AudioPreset[] = [];
-const NO_EDIT: PresetEdit = { wholeTurn: true, clipSeconds: "", thresholdPercent: "", agreementPercent: "", context: "", questions: [], guidance: "" };
+const NO_EDIT: PresetEdit = {
+  wholeTurn: true, clipSeconds: "", thresholdPercent: "", agreementPercent: "", context: "", questions: [], guidance: "",
+};
 
 export interface AudioDecisionsState {
   presets: AudioPreset[];
@@ -26,7 +28,10 @@ export interface AudioDecisionsState {
   changedFromPreset: boolean;
   /** Why the draft cannot be saved. Empty when it can. */
   error: string;
-  /** What the next session is started with: the saved values. Undefined until the deployment is known. */
+  /**
+   * What the next session is started with: the saved values. Undefined until the deployment is known, and while Hume
+   * is chosen without a preset list, as before it loads or when it fails: the agent then uses its own default.
+   */
   choice: AudioDecisionsChoice | undefined;
   selectModel: (model: AudioDecisionModel) => void;
   selectPreset: (id: string) => void;
@@ -61,7 +66,10 @@ export function useAudioDecisions(locked: boolean): AudioDecisionsState {
   const unsaved = !sameEdit(draft, current);
   const error = questionsError(draft);
   const choice = useMemo(
-    () => (humeAvailable === undefined ? undefined : audioDecisionsChoice(model, preset, current)),
+    // A missing preset list is not a choice of None.
+    () => (humeAvailable === undefined || (model === "hume" && !preset)
+      ? undefined
+      : audioDecisionsChoice(model, preset, current)),
     [humeAvailable, model, preset, current],
   );
 
