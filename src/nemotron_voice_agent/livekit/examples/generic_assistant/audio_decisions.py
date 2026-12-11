@@ -25,6 +25,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -437,6 +438,11 @@ def highlights(reading: Reading) -> list[tuple[str, str]]:
     return describe_answers(reading, yes_no_limit=2)
 
 
+def _length(frame: rtc.AudioFrame) -> Fraction:
+    # Exact, from the sample count: summed float durations drift, and fifty 20 ms frames would not make one second.
+    return Fraction(frame.samples_per_channel, frame.sample_rate)
+
+
 def last_seconds(frames: list[rtc.AudioFrame], seconds: float) -> list[rtc.AudioFrame]:
     """Return the newest frames that last at most `seconds` together.
 
@@ -444,12 +450,12 @@ def last_seconds(frames: list[rtc.AudioFrame], seconds: float) -> list[rtc.Audio
     over `MAX_CLIP_SECONDS`.
     """
     kept: list[rtc.AudioFrame] = []
-    total = 0.0
+    total, limit = Fraction(0), Fraction(seconds)
     for frame in reversed(frames):
-        if total + frame.duration > seconds:
+        if total + _length(frame) > limit:
             break
         kept.append(frame)
-        total += frame.duration
+        total += _length(frame)
     return kept[::-1]
 
 
@@ -532,7 +538,7 @@ class AudioDecisions:
         clip = last_seconds(
             [frame for arrived, frame in self._recent_audio if arrived >= clip_start], self._clip_seconds
         )
-        if sum(frame.duration for frame in clip) < MIN_CLIP_SECONDS:
+        if sum(map(_length, clip), Fraction(0)) < MIN_CLIP_SECONDS:
             return
 
         # The newest clip holds the latest speech of the turn, so it replaces a running request.
