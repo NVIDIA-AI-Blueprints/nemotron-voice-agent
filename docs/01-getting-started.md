@@ -31,7 +31,7 @@ Choose a profile from the following table. Each linked example lists its default
 | [Omni Assistant Subagents](../src/nemotron_voice_agent/pipecat/examples/omni_assistant_subagents/README.md) | `omni-assistant-subagents` | `omni-assistant-subagents/server` | `omni-assistant-subagents/single-gpu` (workstation or DGX Spark only) | — |
 | [Frontend/Backend Live](../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md) | `frontend-backend-live` | `frontend-backend-live/server` (three GPUs for the stock recipe) | `frontend-backend-live/single-gpu` | — |
 
-Single-GPU profiles support compatible workstations and DGX Spark. For Jetson Thor, follow the [Jetson Thor guide](03-jetson-thor.md); Omni Assistant Subagents is Cloud only on Thor. For the four-GPU `generic-assistant/server-perf` load test, follow the [scaling benchmark](../benchmarking_tools/scaling-perf/README.md#reproducing-the-recommended-scaling-setup) instead of the browser procedure.
+Single-GPU profiles support compatible workstations and DGX Spark. For Jetson Thor, follow the [Jetson Thor guide](03-jetson-thor.md); Omni Assistant Subagents is Cloud only on Thor. For the four-GPU `generic-assistant/server-perf` load test, follow the [scaling benchmark](../benchmarking_tools/scaling-perf/README.md#reproducing-the-recommended-scaling-setup). The browser UI also works with that profile on WebRTC and WebSocket at any worker count.
 
 ### Deployment Steps
 

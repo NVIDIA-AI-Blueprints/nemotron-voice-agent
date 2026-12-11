@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Browser UI works with multiple Uvicorn workers.** The browser UI now works with `generic-assistant/server-perf` on both WebRTC and WebSocket. This removes the old HTTP start and upload routes, so custom clients must switch to the session ticket flow. Replicas behind one load balancer must set the same `SESSION_TICKET_SECRET`.
+
 <a id="v2-4-0"></a>
 
 ## [2.4.0] - 2026-12-04

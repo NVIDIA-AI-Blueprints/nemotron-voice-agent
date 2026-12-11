@@ -11,11 +11,12 @@ import asyncio
 import os
 import socket
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 from fastapi.testclient import TestClient
@@ -97,6 +98,107 @@ class ServerRouteTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 400)
                     self.assertEqual(response.json(), {"detail": f"{field} must be a string"})
 
+    def test_a_session_ticket_starts_a_webrtc_session_on_any_worker(self) -> None:
+        bot_args: list = []
+
+        async def bot(runner_args) -> None:
+            bot_args.append(runner_args)
+
+        async def handle_web_request(*, request, webrtc_connection_callback):
+            await webrtc_connection_callback(MagicMock())
+            return {"sdp": "answer", "type": "answer", "pc_id": "pc"}
+
+        offer = {"sdp": "v=0", "type": "offer"}
+        with (
+            patch.dict(os.environ, {"UVICORN_WORKERS": "4"}),
+            patch.object(server, "_ensure_services_ready_for_connection", return_value=None),
+            patch.object(server.SmallWebRTCRequestHandler, "handle_web_request", side_effect=handle_web_request),
+            patch.object(examples_registry, "resolve_bot", return_value=bot),
+            TestClient(server.create_app()) as issuer,
+            TestClient(server.create_app()) as other_worker,
+        ):
+            issued = issuer.post("/api/session-config", json={"pipeline_mode": "generic-assistant"}).json()
+            ticket = issued["ticket"]
+
+            # The Pipecat JS client sends custom data as camelCase ``requestData``.
+            bad = other_worker.post("/api/offer", json={**offer, "requestData": {"session_ticket": ticket + "x"}})
+            self.assertEqual(bad.status_code, 400)
+            malformed = other_worker.post("/api/offer", content=b"not json")
+            self.assertEqual(malformed.status_code, 422)
+            ok = other_worker.post("/api/offer", json={**offer, "requestData": {"session_ticket": ticket}})
+            self.assertEqual(ok.status_code, 200)
+            snake = other_worker.post("/api/offer", json={**offer, "request_data": {"session_ticket": ticket}})
+            self.assertEqual(snake.status_code, 200)
+
+        for runner_args in bot_args:
+            body = runner_args.body
+            self.assertNotIn("session_ticket", body)
+            self.assertEqual(body["pipeline_mode"], "generic-assistant")
+            self.assertEqual(body["session_id"], issued["session_id"])
+        self.assertEqual(len(bot_args), 2)
+
+    def test_a_live_webrtc_connection_can_renegotiate_after_its_ticket_expired(self) -> None:
+        class Handler(server.SmallWebRTCRequestHandler):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._pcs_map["live-pc"] = AsyncMock()  # the handler awaits disconnect() on shutdown
+
+        started: list = []
+
+        async def handle_web_request(*, request, webrtc_connection_callback):
+            if request.pc_id != "live-pc":  # the real handler only starts a session for a connection it does not know
+                await webrtc_connection_callback(MagicMock())
+            return {"sdp": "answer", "type": "answer", "pc_id": request.pc_id or "new"}
+
+        async def bot(runner_args) -> None:
+            started.append(runner_args)
+
+        offer = {"sdp": "v=0", "type": "offer"}
+        with (
+            patch.object(server, "_ensure_services_ready_for_connection", return_value=None),
+            patch.object(server, "SmallWebRTCRequestHandler", Handler),
+            patch.object(Handler, "handle_web_request", side_effect=handle_web_request),
+            patch.object(examples_registry, "resolve_bot", return_value=bot),
+            TestClient(server.create_app()) as client,
+        ):
+            ticket = client.post("/api/session-config", json={"pipeline_mode": "generic-assistant"}).json()["ticket"]
+            expired = {"session_ticket": ticket}
+            with patch.object(server.session_ticket.time, "time", return_value=time.time() + 3600):
+                live = client.post("/api/offer", json={**offer, "pc_id": "live-pc", "requestData": expired})
+                self.assertEqual(live.status_code, 200)
+                self.assertEqual(live.json()["pc_id"], "live-pc")
+                unknown = client.post("/api/offer", json={**offer, "pc_id": "gone", "requestData": expired})
+                self.assertEqual(unknown.status_code, 400)  # a new session still needs a valid ticket
+                fresh = client.post("/api/offer", json={**offer, "requestData": expired})
+                self.assertEqual(fresh.status_code, 400)
+        self.assertEqual(started, [])
+
+    def test_websocket_rejects_an_invalid_ticket_and_accepts_a_valid_one(self) -> None:
+        async def bot(runner_args) -> None:
+            await runner_args.websocket.send_text(runner_args.body["session_id"])
+
+        with (
+            patch.object(server, "_ensure_services_ready_for_connection", return_value=None),
+            patch.object(examples_registry, "resolve_bot", return_value=bot),
+            TestClient(server.create_app()) as client,
+        ):
+            issued = client.post("/api/session-config", json={"pipeline_mode": "generic-assistant"}).json()
+            with self.assertRaises(WebSocketDisconnect) as rejected, client.websocket_connect("/api/ws?ticket=garbage"):
+                pass
+            self.assertEqual(rejected.exception.code, 1008)
+            with client.websocket_connect(f"/api/ws?ticket={issued['ticket']}") as ws:
+                self.assertEqual(ws.receive_text(), issued["session_id"])
+
+    def test_oversized_session_config_is_rejected_with_a_clear_error(self) -> None:
+        with (
+            patch.object(server, "_ensure_services_ready_for_connection", return_value=None),
+            TestClient(server.create_app()) as client,
+        ):
+            huge = {"pipeline_mode": "generic-assistant", "prompt_content": os.urandom(20_000).hex()}
+            response = client.post("/api/session-config", json=huge)
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("too large", response.json()["detail"])
+
     def test_prompt_layout_and_overrides_are_opt_in(self) -> None:
         selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
         groups = [{"id": "route", "label": "Routing", "parts": [{"key": "Example.policy", "editable": True}]}]
@@ -116,7 +218,7 @@ class ServerRouteTests(unittest.TestCase):
             patch.object(examples_registry, "_SELECTION", selection),
             patch.object(examples_registry, "resolve_hook", side_effect=resolve),
             patch.object(server, "_ensure_services_ready_for_connection", return_value=None),
-            patch.object(server, "_store_session_config", return_value="test") as store,
+            patch.object(server.session_ticket, "issue", wraps=server.session_ticket.issue) as store,
             TestClient(server.create_app()) as client,
         ):
             live = {"pipeline_mode": "frontend-backend-live", "llm_id": "self-hosted:nemotron-lightning"}
@@ -126,19 +228,22 @@ class ServerRouteTests(unittest.TestCase):
             layout.assert_called_once_with(llm_id=live["llm_id"])
 
             overrides = {"Example.policy": "A new policy."}
-            self.assertEqual(client.post("/api/start", json={**live, "prompt_overrides": overrides}).status_code, 200)
+            self.assertEqual(
+                client.post("/api/session-config", json={**live, "prompt_overrides": overrides}).status_code, 200
+            )
             self.assertEqual(store.call_args.args[0]["prompt_overrides"], overrides)
             self.assertEqual(
                 client.post("/api/session-config", json={**generic, "prompt_overrides": overrides}).status_code, 200
             )
             self.assertNotIn("prompt_overrides", store.call_args.args[0])
-            self.assertEqual(client.post("/api/start", json={**live, "prompt_overrides": [42]}).status_code, 400)
-            for route in ("/api/start", "/api/session-config"):
-                rejected = client.post(route, json={**live, "prompt_overrides": {"Example.readonly": "New text"}})
-                self.assertEqual(rejected.status_code, 400)
-                self.assertEqual(
-                    rejected.json()["detail"], "Prompt 'Example.readonly' is not editable for this session"
-                )
+            self.assertEqual(
+                client.post("/api/session-config", json={**live, "prompt_overrides": [42]}).status_code, 400
+            )
+            rejected = client.post(
+                "/api/session-config", json={**live, "prompt_overrides": {"Example.readonly": "New text"}}
+            )
+            self.assertEqual(rejected.status_code, 400)
+            self.assertEqual(rejected.json()["detail"], "Prompt 'Example.readonly' is not editable for this session")
 
     def test_transcribe_language_endpoint_uses_static_catalog_without_grpc(self) -> None:
         transcribe = {"asr_type": "transcribe", "supported_languages": ["de", "hi", "es"]}

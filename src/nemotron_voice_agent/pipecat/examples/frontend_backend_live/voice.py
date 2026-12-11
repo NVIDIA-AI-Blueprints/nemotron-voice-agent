@@ -952,7 +952,7 @@ class Voice:
         elif not self.floor.caller_speaking:
             if self.waiting_lines:
                 call = self.saying(self._next_line())
-            elif self.owed and (batch := self._take()):
+            elif self.owed and not self._reply_holds_relay() and (batch := self._take()):
                 call = self._said_by(batch)
             elif self.progress_due is not None:
                 call = self._progress()
@@ -1655,6 +1655,15 @@ class Voice:
         """Return whether a caller turn or an instruction waits for its routing call, or is being decided."""
         return self.instruction_due or bool(self._undecided())
 
+    def _reply_holds_relay(self) -> bool:
+        """Whether a direct reply is still playing: what is owed is worded after it, so the Writer reads what played."""
+        batch = self._ready_batch()
+        return (
+            bool(batch)
+            and self._relay_scope(batch) is not RelayScope.ROUTING_QUESTION
+            and any(line.kind is LineKind.REPLY for line in self.spoken.in_flight_lines())
+        )
+
     def _word_early(self) -> None:
         """Word what is owed out of band. Replace it when the caller is silent and the actual request changed."""
         if self.talker is None or self._closed:
@@ -2187,6 +2196,7 @@ class Voice:
         else:
             self._done(line.items)
         self._moved()
+        self._resume_after_reply(line)
 
     def not_heard(self, line: Line, *, audio_exhausted: bool = False) -> None:
         """Return interrupted items to the queue or settle silent items after their audio attempts."""
@@ -2203,6 +2213,12 @@ class Voice:
             else:
                 self._requeue(line, line.items)
         self._move()
+        self._resume_after_reply(line)
+
+    def _resume_after_reply(self, line: Line) -> None:
+        """Run the talker again for results held back while ``line``, a direct reply, was playing."""
+        if line.kind is LineKind.REPLY and self.owed:
+            self.request_run()
 
     def _requeue(self, line: Line, items: Sequence[Owed]) -> None:
         if items:
