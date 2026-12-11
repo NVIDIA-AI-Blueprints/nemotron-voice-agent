@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Frontend/Backend Live example and Live gateway.** A voice assistant that stays responsive while delegating work to a backend LLM, agent, or external harness such as Hermes, with Cloud, Server, and Single GPU recipes and `/v1/live` WebRTC and WebSocket support.
 - **Nemotron 3.5 Super VL on NVIDIA Cloud.** The Cloud endpoint exposes a Reasoning Effort setting. Frontend/Backend Live uses this endpoint as its Cloud backend default. The stock Server recipe instead starts a local Super VL NIM on GPUs `1` and `2`, with the talker and speech services on GPU `0`.
 - **LLM time to first answer token (TTFAT).** Shown per LLM in the client Metrics tab and reported in the scaling benchmark.
+- **ASR stream isolation and per-worker limit.** Streaming ASR sessions in the Generic and Multilingual Assistants read results on a dedicated thread pool, so a busy worker no longer fails service readiness checks for new connections. A worker admits at most 64 ASR WebSocket sessions and refuses further ones with HTTP 503 before accepting them.
+- **Replica recipe for scaling tests.** `docker compose --profile generic-assistant/server-perf-replicas up` runs the Generic Assistant as `PERF_APP_REPLICAS` single-worker replicas (default 16) behind an HAProxy `leastconn` listener, with the same ASR, TTS and LLM sidecars as `generic-assistant/server-perf`.
+- **Session balancing across Uvicorn workers.** With `UVICORN_WORKERS > 1` a worker accepts a new connection only while it holds the fewest sessions, so sessions go one per worker first and then grow evenly. This runs the server on the standard asyncio loop.
+- **Connection setup no longer stalls other sessions.** A worker builds the Silero VAD session and the LLM client's SSL context once per process, caches parsed YAML catalogs until the file changes, and imports the example pipeline at start instead of on the first client. WebSocket per-message compression is off, since raw PCM does not compress.
 
 ### Changed
 

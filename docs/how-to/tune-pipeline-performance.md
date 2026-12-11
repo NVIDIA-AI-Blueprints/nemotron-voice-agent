@@ -6,6 +6,7 @@ This section covers pipeline configurations for optimizing the performance and u
 - [Chat History Limit](#chat-history-limit)
 - [Audio Output Buffering](#audio-output-buffering)
 - [Uvicorn Worker Scaling](#uvicorn-worker-scaling)
+- [ASR Stream Capacity and Input Batching](#asr-stream-capacity-and-input-batching)
 - [Transport Selection](#transport-selection)
 
 ## Smart Turn Detection
@@ -108,6 +109,20 @@ UVICORN_WORKERS=<workers>
 Keep `UVICORN_WORKERS=1` for local development or a personal assistant. For cloud deployments and scaling experiments, use a higher value. For the recommended scaling deployment shape and its companion tuning values, see [Reproducing the recommended scaling setup](../../benchmarking_tools/scaling-perf/README.md#reproducing-the-recommended-scaling-setup).
 
 When `UVICORN_WORKERS > 1`, the stock app disables session-config-based WebRTC and WebSocket flows and does not serve `/v1/live`. Keep one worker for those flows. Sticky routing alone does not reenable the disabled routes. Use the [scaling benchmark](../../benchmarking_tools/scaling-perf/README.md) for the supported multi-worker test path.
+
+### Balance sessions across workers
+
+With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the worker that wakes first takes the next connection, so a few workers can end up with most sessions and their event loops fall behind. The server therefore balances sessions itself: a worker takes a new connection only while it holds the fewest sessions of all live workers, so the first sessions go one per worker and the load then grows evenly. There is nothing to configure. It is active whenever `UVICORN_WORKERS > 1`, and it runs the server on the standard asyncio event loop instead of uvloop.
+
+### Connection setup cost
+
+Starting a session used to run work on the worker's event loop that is the same for every session: building a Silero VAD model session, building an SSL context for the LLM client, re-parsing the YAML catalogs, and importing the pipeline on a worker's first session. Each took tens to hundreds of milliseconds, during which the other sessions in that worker received no audio processing. The server now shares the VAD session and SSL context per process, caches parsed catalogs until the file changes, and warms each worker at start. WebSocket per-message compression is off, because raw PCM does not compress.
+
+## ASR Stream Capacity
+
+The Generic and Multilingual Assistants read each session's streaming ASR results on a dedicated `nva-asr-stream` thread pool in every `uvicorn` worker. Each active session holds one of those threads for its whole lifetime. Keeping them off the event loop's default executor stops a worker full of sessions from starving the service readiness checks that run before a WebSocket is accepted. Without that separation, a worker that already held 32 sessions could reject new connections with `Health check timed out` even though every model was healthy.
+
+Each worker admits at most 64 concurrent `/api/ws` sessions for these two examples. A worker at the limit refuses the connection with HTTP 503 before accepting it. Where the server cannot send an HTTP response, it accepts the socket and closes it at once with WebSocket code `1013` (try again later), so a load balancer can retry another replica. A refused session keeps its stored configuration, so a retry with the same `session_id` still finds it. The limit is per `uvicorn` worker process; with `UVICORN_WORKERS=N`, the container admits up to `N` times this value. WebRTC sessions do not use this check.
 
 ## Transport Selection
 

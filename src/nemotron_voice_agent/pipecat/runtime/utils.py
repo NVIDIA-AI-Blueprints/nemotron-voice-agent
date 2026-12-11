@@ -4,6 +4,7 @@
 """Shared utility functions."""
 
 import asyncio
+import functools
 import ipaddress
 import json
 import os
@@ -109,10 +110,16 @@ def _effective_services() -> dict[str, tuple[str, ...]] | None:
     return _effective_binding().services
 
 
+@functools.lru_cache(maxsize=32)
+def _module_dir(module_file: str) -> Path:
+    """Return the resolved directory of ``module_file``; ``Path.resolve`` costs several syscalls on every call."""
+    return Path(module_file).resolve().parent
+
+
 def resolve_prompt_catalog_path(module_file: str | Path) -> Path:
     """Return the prompts.yaml path beside an example module (``PROMPT_FILE_PATH`` env overrides)."""
     override = os.getenv("PROMPT_FILE_PATH", "").strip()
-    return Path(override) if override else Path(module_file).resolve().parent / PROMPTS_FILENAME
+    return Path(override) if override else _module_dir(str(module_file)) / PROMPTS_FILENAME
 
 
 def load_prompt_catalog(module_file: str | Path) -> dict:
@@ -123,7 +130,7 @@ def load_prompt_catalog(module_file: str | Path) -> dict:
 def resolve_tools_catalog_path(module_file: str | Path) -> Path:
     """Return the tools.yaml path beside an example module (``TOOLS_FILE_PATH`` env overrides)."""
     override = os.getenv("TOOLS_FILE_PATH", "").strip()
-    return Path(override) if override else Path(module_file).resolve().parent / TOOLS_FILENAME
+    return Path(override) if override else _module_dir(str(module_file)) / TOOLS_FILENAME
 
 
 def load_tools_catalog(module_file: str | Path) -> dict:
