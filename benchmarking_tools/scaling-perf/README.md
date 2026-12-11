@@ -206,9 +206,9 @@ At a few hundred clients, the 200 Uvicorn workers of `generic-assistant/server-p
 PERF_APP_REPLICAS=16 docker compose --profile generic-assistant/server-perf-replicas up -d
 ```
 
-`PERF_APP_REPLICAS` defaults to 16, which handled 250 concurrent clients on a 256-thread host in our runs. Each replica runs with `UVICORN_WORKERS=1` and one thread per math library. Set `NVA_ASR_INPUT_BATCH_MS=160` in the environment to batch ASR input (see [Tune Pipeline Performance](../../docs/how-to/tune-pipeline-performance.md#asr-stream-capacity-and-input-batching)). The recipe starts the same ASR, TTS and LLM sidecars as `generic-assistant/server-perf`, so the hardware note above applies.
+`PERF_APP_REPLICAS` defaults to 16, which handled 250 concurrent clients on a 256-thread host in our runs. Each replica runs with `UVICORN_WORKERS=1` and one thread per math library. The recipe starts the same ASR, TTS and LLM sidecars as `generic-assistant/server-perf`, so the hardware note above applies.
 
-Session-config flows keep state inside one process, so use this recipe for the benchmark and not for the browser UI. The best replica count and ASR batch size for other CPU counts have not been established yet.
+Session-config flows keep state inside one process, so use this recipe for the benchmark and not for the browser UI. The best replica count for other CPU counts has not been established yet.
 
 ## Run
 
