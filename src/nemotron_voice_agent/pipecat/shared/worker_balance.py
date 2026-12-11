@@ -17,16 +17,15 @@ How it works:
   above the lowest, it stops watching the listening socket, so the kernel offers new connections to the other
   workers. When it is at the lowest again, it starts watching the socket again.
 
-Off by default (``NVA_WORKER_BALANCE=1`` turns it on). It uses asyncio's reader registrations on the
-listening socket, so it needs the standard asyncio event loop (the server selects it when balancing is on;
-uvloop does not expose the selector) and a selector-based loop.
+It is always on when the server runs more than one worker (``UVICORN_WORKERS > 1``) on a platform with ``fcntl``.
+It uses asyncio's reader registrations on the listening socket, so it needs the standard asyncio event loop (the
+server selects it for multi-worker runs; uvloop does not expose the selector) and a selector-based loop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import mmap
 import os
 import struct
@@ -36,9 +35,12 @@ from pathlib import Path
 
 from loguru import logger
 
-BALANCE_ENV = "NVA_WORKER_BALANCE"
-INTERVAL_ENV = "NVA_WORKER_BALANCE_INTERVAL_MS"
-DEFAULT_INTERVAL_MS = 10
+try:
+    import fcntl
+except ImportError:  # not POSIX: the slot table's file lock is unavailable, so balancing stays off
+    fcntl = None
+
+CHECK_INTERVAL_S = 0.010
 # An accepted connection that never reaches the app (a port scan, a failed TLS handshake) stops counting after this.
 PENDING_EXPIRY_S = 3.0
 
@@ -302,14 +304,13 @@ class BalanceMiddleware:
 
 
 def balancing_enabled(workers: int) -> bool:
-    """Return whether this worker should balance: opted in and more than one worker."""
-    return os.getenv(BALANCE_ENV, "").strip().lower() in {"1", "true", "yes", "on"} and workers > 1
+    """Return whether this worker should balance: more than one worker, on a platform with file locks."""
+    return workers > 1 and fcntl is not None
 
 
 def balance_directory() -> Path:
     """Return the directory shared by the workers of this process group (keyed by the supervisor's pid)."""
-    base = Path(os.getenv("NVA_WORKER_BALANCE_DIR") or tempfile.gettempdir())
-    return base / f"nva-worker-balance-{os.getppid()}"
+    return Path(tempfile.gettempdir()) / f"nva-worker-balance-{os.getppid()}"
 
 
 async def start_balancer(workers: int) -> WorkerBalancer:
@@ -320,8 +321,9 @@ async def start_balancer(workers: int) -> WorkerBalancer:
     """
     table = SlotTable(balance_directory(), slots=workers + 8)
     table.claim()
-    interval = max(int(os.getenv(INTERVAL_ENV, DEFAULT_INTERVAL_MS)), 1) / 1000
-    balancer = WorkerBalancer(table, asyncio.get_running_loop(), interval)
+    balancer = WorkerBalancer(table, asyncio.get_running_loop(), CHECK_INTERVAL_S)
     balancer.start()
-    logger.info(f"Worker balancing on: slot {table.index} of {table.slots}, check every {interval * 1000:.0f} ms")
+    logger.info(
+        f"Worker balancing on: slot {table.index} of {table.slots}, check every {CHECK_INTERVAL_S * 1000:.0f} ms"
+    )
     return balancer

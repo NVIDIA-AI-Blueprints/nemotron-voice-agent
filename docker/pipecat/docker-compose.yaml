@@ -137,7 +137,6 @@ services:
       SILERO_VAD_STOP_SECS: "0.5"
       AUDIO_OUT_10MS_CHUNKS: "40"
       ENABLE_WELCOME_MESSAGE: "false"
-      NVA_ASR_INPUT_BATCH_MS: ${NVA_ASR_INPUT_BATCH_MS:-0}
 
   generic-assistant-server-perf-proxy:
     image: haproxy:3.0-alpine

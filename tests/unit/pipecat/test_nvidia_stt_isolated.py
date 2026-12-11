@@ -3,13 +3,12 @@
 
 # ruff: noqa: D100, D101, D102, D103
 
-"""Dedicated ASR stream executor, per-worker stream cap and PCM batching."""
+"""Dedicated ASR stream executor and per-worker stream cap."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import threading
 import unittest
 from types import SimpleNamespace
@@ -23,23 +22,10 @@ import nemotron_voice_agent.pipecat.runtime.server as server
 import nemotron_voice_agent.pipecat.shared.nvidia_stt_isolated as isolated
 
 
-class _FakeIterator:
-    def __init__(self) -> None:
-        self.closed = False
-        self.chunks: list[bytes] = []
-
-    def put_nowait(self, audio: bytes) -> None:
-        self.chunks.append(audio)
-
-
-def _service(batch_ms: int, loop: asyncio.AbstractEventLoop) -> isolated.IsolatedNvidiaSTTService:
+def _service(loop: asyncio.AbstractEventLoop) -> isolated.IsolatedNvidiaSTTService:
     """Build the service without the Riva client, which needs a server."""
     service = object.__new__(isolated.IsolatedNvidiaSTTService)
-    service._batch_ms = batch_ms
-    service._pending_pcm = bytearray()
-    service._tail_timer = None
-    service._sample_rate = 16000
-    service._audio_iterator = _FakeIterator()
+    service._audio_iterator = SimpleNamespace(closed=False)
     service._config = object()
     service.get_event_loop = lambda: loop
     return service
@@ -67,22 +53,14 @@ class AsrStreamSlotsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             isolated.AsrStreamSlots(0)
 
-    def test_settings_come_from_the_environment(self) -> None:
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(isolated.ASR_MAX_STREAMS_ENV, None)
-            os.environ.pop(isolated.ASR_INPUT_BATCH_MS_ENV, None)
-            self.assertEqual(isolated.max_streams_per_worker(), 64)
-            self.assertEqual(isolated.input_batch_ms(), 0)
-        with patch.dict(os.environ, {isolated.ASR_MAX_STREAMS_ENV: "12", isolated.ASR_INPUT_BATCH_MS_ENV: "160"}):
-            self.assertEqual(isolated.max_streams_per_worker(), 12)
-            self.assertEqual(isolated.input_batch_ms(), 160)
-        with patch.dict(os.environ, {isolated.ASR_MAX_STREAMS_ENV: "0"}):
-            self.assertEqual(isolated.max_streams_per_worker(), 1)
+    def test_worker_cap_is_fixed_at_64(self) -> None:
+        self.assertEqual(isolated.MAX_STREAMS_PER_WORKER, 64)
+        self.assertEqual(isolated.get_asr_stream_slots().capacity, 64)
 
 
 class ExecutorIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_reader_runs_on_the_dedicated_pool(self) -> None:
-        service = _service(0, asyncio.get_running_loop())
+        service = _service(asyncio.get_running_loop())
         seen: dict[str, str] = {}
 
         def reader(iterator, config) -> None:
@@ -96,7 +74,7 @@ class ExecutorIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_blocked_readers_do_not_delay_default_executor_work(self) -> None:
         loop = asyncio.get_running_loop()
-        service = _service(0, loop)
+        service = _service(loop)
         release = threading.Event()
         started = threading.Event()
 
@@ -116,73 +94,13 @@ class ExecutorIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe, "ready")
 
     async def test_no_thread_is_started_without_an_iterator(self) -> None:
-        service = _service(0, asyncio.get_running_loop())
+        service = _service(asyncio.get_running_loop())
         service._audio_iterator = None
         service._response_handler = AsyncMock()
 
         await service._thread_task_handler()
 
         service._response_handler.assert_not_called()
-
-
-class InputBatchingTests(unittest.IsolatedAsyncioTestCase):
-    async def run_stt(self, service, audio: bytes) -> list:
-        return [frame async for frame in service.run_stt(audio)]
-
-    async def test_five_32ms_chunks_make_one_160ms_message(self) -> None:
-        service = _service(160, asyncio.get_running_loop())
-        chunk = b"\x01\x00" * 512  # 32 ms of 16 kHz 16-bit mono PCM
-
-        for _ in range(5):
-            frames = await self.run_stt(service, chunk)
-
-        self.assertEqual(frames, [None])
-        self.assertEqual([len(sent) for sent in service._audio_iterator.chunks], [5120])
-        self.assertIsNone(service._tail_timer)
-
-    async def test_remainder_is_sent_after_one_batch_period(self) -> None:
-        service = _service(20, asyncio.get_running_loop())
-
-        await self.run_stt(service, b"\x01\x00" * 100)
-        self.assertEqual(service._audio_iterator.chunks, [])
-        await asyncio.sleep(0.08)
-
-        self.assertEqual([len(sent) for sent in service._audio_iterator.chunks], [200])
-        self.assertFalse(service._pending_pcm)
-
-    async def test_batching_keeps_every_byte_in_order(self) -> None:
-        service = _service(160, asyncio.get_running_loop())
-        payload = bytes(range(256)) * 40  # 10,240 bytes
-
-        for offset in range(0, len(payload), 1000):
-            await self.run_stt(service, payload[offset : offset + 1000])
-        service._cancel_tail_flush()
-        service._flush_tail()
-
-        self.assertEqual(b"".join(service._audio_iterator.chunks), payload)
-        self.assertTrue(all(len(sent) == 5120 for sent in service._audio_iterator.chunks[:-1]))
-
-    async def test_stopping_drops_unsent_remainder(self) -> None:
-        service = _service(160, asyncio.get_running_loop())
-        await self.run_stt(service, b"\x01\x00" * 100)
-
-        with patch.object(isolated.NvidiaSTTService, "_stop_tasks", new_callable=AsyncMock):
-            await service._stop_tasks()
-
-        self.assertFalse(service._pending_pcm)
-        self.assertIsNone(service._tail_timer)
-
-    async def test_disabled_batching_forwards_to_the_stock_service(self) -> None:
-        service = _service(0, asyncio.get_running_loop())
-
-        async def stock(self, audio):
-            yield f"stock:{len(audio)}"
-
-        with patch.object(isolated.NvidiaSTTService, "run_stt", stock):
-            frames = await self.run_stt(service, b"\x00" * 64)
-
-        self.assertEqual(frames, ["stock:64"])
-        self.assertEqual(service._audio_iterator.chunks, [])
 
 
 class WebSocketAdmissionTests(unittest.TestCase):

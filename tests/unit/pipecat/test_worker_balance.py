@@ -219,13 +219,13 @@ class WorkerBalancerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SettingsTests(unittest.TestCase):
-    def test_off_by_default_and_with_one_worker(self) -> None:
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(balance.BALANCE_ENV, None)
+    def test_on_with_several_workers_and_off_with_one(self) -> None:
+        self.assertTrue(balance.balancing_enabled(8))
+        self.assertFalse(balance.balancing_enabled(1))
+
+    def test_off_without_file_locks(self) -> None:
+        with patch.object(balance, "fcntl", None):
             self.assertFalse(balance.balancing_enabled(8))
-        with patch.dict(os.environ, {balance.BALANCE_ENV: "1"}):
-            self.assertTrue(balance.balancing_enabled(8))
-            self.assertFalse(balance.balancing_enabled(1))
 
 
 if __name__ == "__main__":
