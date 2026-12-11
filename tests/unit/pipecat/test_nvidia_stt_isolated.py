@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import threading
 import unittest
@@ -187,23 +188,34 @@ class InputBatchingTests(unittest.IsolatedAsyncioTestCase):
 class WebSocketAdmissionTests(unittest.TestCase):
     """The cap is reserved before readiness and released when the session ends."""
 
-    def refused_code(self, slots: isolated.AsrStreamSlots, services: dict, ready: AsyncMock) -> int:
-        example = {"key": "test-example", "services": services}
+    def refused_code(
+        self,
+        slots: isolated.AsrStreamSlots,
+        services: dict,
+        ready: AsyncMock,
+        key: str = "generic-assistant",
+        path: str = "/api/ws",
+        resolve_config: bool = False,
+    ) -> int:
+        example = {"key": key, "services": services}
         real_find = examples_registry.find
 
-        def find(key: str = ""):
-            return example if key == "test-example" else real_find(key)
+        def find(value: str = "", **kwargs):
+            return example if value == key else real_find(value, **kwargs)
 
-        with (
+        patches = [
             patch.object(server, "get_asr_stream_slots", return_value=slots),
             patch.object(examples_registry, "find", side_effect=find),
-            patch.object(server, "_resolve_config", return_value={"pipeline_mode": "test-example"}),
             patch.object(server, "_ensure_services_ready_for_connection", ready),
-            TestClient(server.create_app()) as client,
-            self.assertRaises(WebSocketDisconnect) as refused,
-            client.websocket_connect("/api/ws"),
-        ):
-            pass
+        ]
+        if not resolve_config:
+            patches.append(patch.object(server, "_resolve_config", return_value={"pipeline_mode": key}))
+        with contextlib.ExitStack() as stack:
+            for entered in patches:
+                stack.enter_context(entered)
+            client = stack.enter_context(TestClient(server.create_app()))
+            with self.assertRaises(WebSocketDisconnect) as refused, client.websocket_connect(path):
+                pass
         error = refused.exception
         # A denial response carries an HTTP status; an ordinary close carries a WebSocket code.
         return getattr(error, "status_code", None) or error.code
@@ -234,11 +246,40 @@ class WebSocketAdmissionTests(unittest.TestCase):
         slots.try_acquire()
         ready = AsyncMock(side_effect=RuntimeError("stop here"))
 
-        code = self.refused_code(slots, {"llm": ["nemotron-super"]}, ready)
+        code = self.refused_code(slots, {"llm": ["nemotron-super"]}, ready, key="omni-assistant")
 
         self.assertEqual(code, 1011)
         ready.assert_awaited_once()
         self.assertEqual(slots.active, 1)
+
+    def test_examples_that_keep_the_stock_asr_service_are_not_capped(self) -> None:
+        slots = isolated.AsrStreamSlots(1)
+        slots.try_acquire()
+        ready = AsyncMock(side_effect=RuntimeError("stop here"))
+
+        code = self.refused_code(slots, {"asr": ["nemotron-asr-streaming-english"]}, ready, key="frontend-backend-live")
+
+        self.assertEqual(code, 1011)
+        ready.assert_awaited_once()
+        self.assertEqual(slots.active, 1)
+
+    def test_refusal_keeps_the_stored_session_config_for_a_retry(self) -> None:
+        slots = isolated.AsrStreamSlots(1)
+        slots.try_acquire()
+        stored = {"pipeline_mode": "generic-assistant", "prompt_key": "kept"}
+        server._session_configs["retry-me"] = stored
+        self.addCleanup(server._session_configs.pop, "retry-me", None)
+
+        code = self.refused_code(
+            slots,
+            {"asr": ["nemotron-asr-streaming-english"]},
+            AsyncMock(),
+            path="/api/ws?session_id=retry-me",
+            resolve_config=True,
+        )
+
+        self.assertEqual(code, 503)
+        self.assertIs(server._session_configs.get("retry-me"), stored)
 
 
 class RejectAtCapacityTests(unittest.IsolatedAsyncioTestCase):
@@ -256,10 +297,12 @@ class RejectAtCapacityTests(unittest.IsolatedAsyncioTestCase):
         websocket.close.assert_not_awaited()
 
     async def test_falls_back_to_close_code_1013(self) -> None:
-        websocket = SimpleNamespace(scope={}, send_denial_response=AsyncMock(), close=AsyncMock())
+        websocket = SimpleNamespace(scope={}, send_denial_response=AsyncMock(), accept=AsyncMock(), close=AsyncMock())
 
         await isolated.reject_at_capacity(websocket, isolated.AsrStreamSlots(1))
 
+        # Closing before accept would reach the client as HTTP 403, so the socket is accepted first.
+        websocket.accept.assert_awaited_once()
         self.assertEqual(websocket.close.await_args.kwargs["code"], 1013)
         websocket.send_denial_response.assert_not_awaited()
 

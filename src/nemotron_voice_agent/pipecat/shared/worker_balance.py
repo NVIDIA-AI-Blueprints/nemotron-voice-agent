@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import mmap
 import os
 import struct
@@ -71,25 +72,34 @@ class SlotTable:
         self._live_slots: list[int] = []
         self._live_checked = 0.0
 
+    @contextlib.contextmanager
+    def _claim_lock(self):
+        """Serialize slot claims and releases between the workers of one group."""
+        fd = os.open(self.directory / "claim.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing the descriptor drops the flock
+
     def claim(self) -> int:
-        """Take a free slot (or one left by a dead worker) and return its index."""
-        for index in range(self.slots):
-            lock = self.directory / f"slot-{index}"
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                if not self._lock_is_stale(lock):
+        """Take a free slot (or one left by a dead worker) and return its index.
+
+        The slot file is created complete: it is written under a private name and renamed into place, so no
+        other worker ever sees it without its owner's PID. Claims and releases run under one file lock, so a
+        stale-slot reclaim cannot delete a slot another worker has just claimed.
+        """
+        with self._claim_lock():
+            for index in range(self.slots):
+                lock = self.directory / f"slot-{index}"
+                if lock.exists() and not self._lock_is_stale(lock):
                     continue
-                lock.unlink(missing_ok=True)
-                try:
-                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                except FileExistsError:
-                    continue
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            self.index = index
-            self.publish(0)
-            return index
+                private = self.directory / f".slot-{index}.{os.getpid()}"
+                private.write_text(str(os.getpid()))
+                os.replace(private, lock)
+                self.index = index
+                self.publish(0)
+                return index
         raise RuntimeError(f"No free worker slot among {self.slots}")
 
     @staticmethod
@@ -111,15 +121,21 @@ class SlotTable:
             self._live_checked = now
             pids = self._cells[0::2]
             self._live_slots = [i for i, pid in enumerate(pids) if pid != _EMPTY_PID and _pid_alive(pid)]
+        pids = self._cells[0::2]
         counts = self._cells[1::2]
-        return [counts[i] for i in self._live_slots]
+        # A peer that released its slot after the last liveness check has written pid 0: leave it out.
+        return [counts[i] for i in self._live_slots if pids[i] != _EMPTY_PID]
 
     def release(self) -> None:
         """Give the slot back when the worker stops."""
         if self.index is None:
             return
-        _SLOT.pack_into(self._map, self.index * _SLOT.size, _EMPTY_PID, 0)
-        (self.directory / f"slot-{self.index}").unlink(missing_ok=True)
+        with self._claim_lock():
+            _SLOT.pack_into(self._map, self.index * _SLOT.size, _EMPTY_PID, 0)
+            lock = self.directory / f"slot-{self.index}"
+            with contextlib.suppress(OSError, ValueError):
+                if int(lock.read_text() or 0) == os.getpid():  # never remove a slot another worker now owns
+                    lock.unlink(missing_ok=True)
         self.index = None
 
 
@@ -223,11 +239,15 @@ class WorkerBalancer:
         if accepting == (not self._paused):
             return
         logger.debug(f"balance: accepting={accepting} own={self.count} listeners={len(self._listeners)}")
-        for fd, (callback, args) in self._listeners.items():
-            if accepting:
-                self.loop.add_reader(fd, callback, *args)
-            else:
+        for fd, (callback, args) in list(self._listeners.items()):
+            if not accepting:
                 self.loop.remove_reader(fd)
+                continue
+            try:
+                self.loop.add_reader(fd, callback, *args)
+            except (OSError, ValueError, KeyError):
+                # Uvicorn closes its listening sockets before lifespan shutdown; forget a closed one.
+                self._listeners.pop(fd, None)
         self._paused = not accepting
 
     async def _run(self) -> None:
@@ -245,12 +265,14 @@ class WorkerBalancer:
 
     async def stop(self) -> None:
         """Stop the check, resume accepting and give the slot back."""
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-        self._set_accepting(True)
-        self.table.release()
+        try:
+            if self._task is not None:
+                self._task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._task
+            self._set_accepting(True)
+        finally:
+            self.table.release()
 
 
 class BalanceMiddleware:

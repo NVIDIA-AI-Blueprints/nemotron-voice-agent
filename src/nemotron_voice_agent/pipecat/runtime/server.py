@@ -125,6 +125,9 @@ _LLM_SLOTS = {"llm": ("base_url", "LLM"), "thinker-llm": ("thinker_base_url", "T
 _INDEX_NO_CACHE_HEADERS = {"Cache-Control": "no-store"}
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 _UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
+# Examples whose pipelines read ASR through ``IsolatedNvidiaSTTService``; only their sessions hold a per-worker ASR
+# stream slot. Examples that declare ASR but keep the stock service (Frontend/Backend Live) are not capped.
+_ASR_STREAM_LIMITED_EXAMPLES = frozenset({"generic-assistant", "multilingual-assistant"})
 _MULTI_WORKER_SESSION_CONFIG_MESSAGE = (
     "Session-config based WebRTC and WebSocket flows are disabled when "
     "UVICORN_WORKERS is greater than 1. Use a single worker, sticky routing, "
@@ -977,10 +980,13 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
             return
         stream_id = session_id or "-"
         with logger.contextualize(stream_id=stream_id):
+            stored_config = _session_configs.get(session_id) if session_id else None
             config = _resolve_config(session_id, fallback_example_key=fallback_example_key, pipeline_mode=pipeline_mode)
             example = _resolve_example(config)
-            asr_slots = get_asr_stream_slots() if "asr" in example.get("services", {}) else None
+            asr_slots = get_asr_stream_slots() if example.get("key") in _ASR_STREAM_LIMITED_EXAMPLES else None
             if asr_slots is not None and not asr_slots.try_acquire():
+                if stored_config is not None:
+                    _session_configs[session_id] = stored_config  # a retry must find the config it stored
                 await reject_at_capacity(websocket, asr_slots)
                 return
             try:
