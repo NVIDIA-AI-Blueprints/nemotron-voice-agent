@@ -75,13 +75,18 @@ For a [host-native run](../../../../../docs/01-getting-started.md#optional-local
 | `subagents.yaml` | source of truth for worker capabilities, routing rules, reasoning modes and budgets, and UI labels |
 | `prompts.yaml` | example-local prompt catalog (top-level prompt plus `agent_prompts:` per agent) |
 
-The example declares `capabilities: [attachments, webcam]` under `pipecat.examples.omni-assistant-subagents` in `examples_registry.yaml`, which gates these UI surfaces and backend endpoints:
+The example declares `capabilities: [attachments, webcam]` under `pipecat.examples.omni-assistant-subagents` in `examples_registry.yaml`. The registry gates both the matching UI surfaces and the `upload-*` messages: `OmniTransportAgent` builds its upload receiver from that entry, so removing a capability turns off its uploads as well.
 
-| Endpoint | Purpose |
+Uploads travel over the session's own RTVI connection (WebRTC data channel or WebSocket), so they reach the bot's process at any `UVICORN_WORKERS` value. The protocol is in `runtime/session_uploads.py`:
+
+| Client message | Purpose |
 | --- | --- |
-| `POST /api/sessions/{session_id}/attachments?kind={image,audio,video}` | Upload a media attachment for the media analyzer |
-| `POST /api/sessions/{session_id}/webcam/frames` | Upload one webcam JPEG frame |
-| `GET /api/webcam-config` | Browser webcam capture defaults |
+| `upload-start` | `{upload_id, target, name, content_type, total_bytes, kind?, request_id?}`; The `target` is `attachment`, `webcam-frame` or `webcam-capture`. |
+| `upload-chunk` | `{upload_id, seq, data}`. The data is base64, and chunks arrive in order from 0. |
+| `upload-end` | `{upload_id}`. The bot stores the payload and replies with an `upload-ack` or `upload-error` server message. |
+| `upload-abort` | `{upload_id}`. The browser gave up on the upload, for example after a timeout, so the bot drops what it has received. There is no reply. |
+
+`GET /api/webcam-config` still returns the browser's webcam capture defaults.
 
 ## Tips and Best Practices
 

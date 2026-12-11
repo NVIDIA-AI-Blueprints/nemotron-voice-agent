@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+<a id="v2-5-0"></a>
+
+## [2.5.0] - 2026-12-14
+
+### Added
+
+- **Browser UI with several workers.** The browser UI now works with multiple server workers on both WebRTC and WebSocket.
+
+### Removed
+
+- **Old session start and upload endpoints.** `POST /api/start`, the HTTP upload routes and `WS /api/ws?session_id=` are gone. Custom clients should call `POST /api/session-config` and connect with the ticket it returns, and send uploads as RTVI `upload-*` messages over the open connection.
+
+### Changed
+
+- **Shared session secret.** Replicas behind one load balancer must set the same `SESSION_TICKET_SECRET`.
+
 <a id="v2-4-0"></a>
 
 ## [2.4.0] - 2026-12-04

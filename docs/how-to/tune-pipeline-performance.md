@@ -107,7 +107,9 @@ UVICORN_WORKERS=<workers>
 
 Keep `UVICORN_WORKERS=1` for local development or a personal assistant. For cloud deployments and scaling experiments, use a higher value. For the recommended scaling deployment shape and its companion tuning values, see [Reproducing the recommended scaling setup](../../benchmarking_tools/scaling-perf/README.md#reproducing-the-recommended-scaling-setup).
 
-When `UVICORN_WORKERS > 1`, the stock app disables session-config-based WebRTC and WebSocket flows and does not serve `/v1/live`. Keep one worker for those flows. Sticky routing alone does not reenable the disabled routes. Use the [scaling benchmark](../../benchmarking_tools/scaling-perf/README.md) for the supported multi-worker test path.
+With `UVICORN_WORKERS > 1` the browser UI works on both transports. `POST /api/session-config` returns an encrypted, short-lived ticket that carries the session config, and the browser presents it on `POST /api/offer` or `WS /api/ws?ticket=`, so any worker can start the session. Media uploads travel as chunked RTVI messages over the session's own connection, so the bytes reach the worker that runs the bot. No sticky routing or shared storage is needed.
+
+Across several replicas or hosts, set the same `SESSION_TICKET_SECRET` on every replica so they can redeem each other's tickets. With one host, the server generates the key before it starts the workers. A config too large to fit a ticket (about 6,000 characters once encrypted) is rejected with HTTP 413. A ticket is valid for 120 seconds and can start a session on any worker within that time, so a leaked ticket can still start a session until it expires. Each start gets its own session id, so redeeming a ticket twice does not share state between the two sessions. The WebRTC connection lives in the worker that accepted it. With several workers, a renegotiation such as an ICE restart can reach a different worker and fail with HTTP 400, and the client must then start a new session.
 
 ## Transport Selection
 
