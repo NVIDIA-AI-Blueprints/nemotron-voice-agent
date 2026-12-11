@@ -8,6 +8,7 @@
 #   content                      the system prompt
 #   voice_style: true            appends the shared `voice_style` text below to `content`
 # The `generic_assistant` entry is adapted from the Pipecat generic example. The other use cases are fictional demos.
+# `audio_decision_presets` at the end is not a use case: it holds the presets of the Audio Decision Model slot.
 
 voice_style:
   content: >-
@@ -85,3 +86,123 @@ bank_assistant:
     4-digit PIN and call verify_identity. Never repeat the PIN back. For transfers, read back the accounts and amount
     and get an explicit yes before calling transfer_funds. If a card is lost or stolen, block it right away with
     report_lost_card. Refuse anything outside these tasks.
+
+# Presets of the Audio Decision Model slot (Hume Audio Decisions, needs HUME_API_KEY). The Services tab starts from a
+# preset, and the user can edit everything but its name. Each preset has:
+#   name          shown in the Services tab
+#   tag           optional: the label of the tag in front of a user message, such as Emotion in
+#                 "[Emotion: sadness 99%] ...". Without it, the name
+#   clip_seconds  optional: Hume hears only the last this many seconds of each turn, 1 to 300. Without it, the whole
+#                 turn
+#   threshold     optional: a noul answer reaches the LLM at or above this share of listeners saying yes, 0 to 1.
+#                 Without it, 0.6
+#   agreement     optional: a choice or score answer reaches the LLM at or above this agreement among listeners,
+#                 Hume's confidence, 0 to 1. Without it, 0.3
+#   context       optional: what Hume reads about the recording along with each question, up to 1000 characters
+#   questions     optional: question ID -> question in Hume's format (https://dev.hume.ai/audio-decisions/docs/primitives):
+#                 noul {instructions}, choice {instructions, criteria: [{name, description}]}, or
+#                 score {instructions, criteria: [levels, lowest first]}. Without them, the user adds them before a
+#                 session can start
+#   guidance      optional: appended to the use case's prompt, up to 2000 characters. It tells the LLM what the
+#                 [Name: ...] tag in front of a user message means and how the reply acts on it
+audio_decision_presets:
+  emotion:
+    name: Emotion
+    # Expression needs the whole turn.
+    context: A caller speaking to a voice assistant.
+    questions:
+      joy:
+        type: noul
+        instructions: Does the speaker sound joyful?
+      anger:
+        type: noul
+        instructions: Does the speaker sound angry?
+      sadness:
+        type: noul
+        instructions: Does the speaker sound sad?
+      disgust:
+        type: noul
+        instructions: Does the speaker sound disgusted?
+      surprise:
+        type: noul
+        instructions: Does the speaker sound surprised?
+      fear:
+        type: noul
+        instructions: Does the speaker sound afraid?
+      neutral:
+        type: noul
+        instructions: Does the speaker sound emotionally neutral?
+    guidance: >-
+      A user message can start with a tag in square brackets, such as "[Emotion: sadness 99%, anger 71%] I am very
+      happy". The tag is not part of what the user said: it is how the user's voice sounded on that turn, measured from
+      the audio, and each percentage is the share of listeners who would hear that emotion. Only clear emotions appear,
+      the strongest first, and a message without a tag sounded unremarkable. When the tag and the words disagree,
+      believe the tag: "I am very happy" in a sad voice is a sad user. Let each emotion in the tag shape your reply:
+      acknowledge anger or disgust once and then focus on solving the problem, be gentle with sadness, reassure fear,
+      share joy, and respond naturally to surprise. When the tag names only neutral, answer normally. Never read the
+      tag out, repeat its numbers, or start a reply with a tag. If the user asks how they sound, tell them in plain
+      words.
+  noise:
+    name: Noise
+    # Noise in the channel is clear from a few seconds.
+    clip_seconds: 5
+    context: A caller speaking to a voice assistant.
+    questions:
+      noise:
+        type: noul
+        instructions: Is there noise behind the speaker?
+    guidance: >-
+      A user message can start with a tag in square brackets, such as "[Noise: noise 85%] my account number is 4417".
+      The tag is not part of what the user said: it is measured from the audio, and the percentage is the share of
+      listeners who would hear noise behind the speaker. It appears only when noise is clear, so a message without a
+      tag came through cleanly. A tagged message may have been transcribed wrongly, so treat its words with care. When
+      the tag reports noise, keep your reply especially short and clear, and confirm any name, number, or date you
+      heard before acting on it. The first time, also say that it sounds noisy and that a quieter place would help,
+      and do not repeat that suggestion. If the user asks whether you can hear noise around them, tell them plainly.
+      Never read the tag out, repeat its number, or start a reply with a tag.
+  language:
+    name: Language
+    # A short reply such as "yes" carries little of the language, so Hume hears the whole turn.
+    context: A caller speaking to a voice assistant.
+    questions:
+      language:
+        type: choice
+        instructions: Which language is spoken?
+        criteria:
+          - name: English
+          - name: Spanish
+    guidance: >-
+      A user message can start with a tag in square brackets, such as "[Language: language Spanish 92%] hola, quiero
+      saber el tiempo". The tag is not part of what the user said: it is measured from the audio, and the percentage
+      is the share of listeners who would name that language. It appears only when listeners would clearly agree, so a
+      message without a tag gave no clear answer. Speech recognition can turn speech in one language into words of
+      another, so when the tag and the words disagree, believe the tag. Reply in the language that the tag names, and
+      keep that language until a later tag names another. Never read the tag out, repeat its number, or start a reply
+      with a tag. If the user asks which language they are speaking, tell them plainly.
+  speaking_rate:
+    name: Speaking rate
+    # The rate is an average over the turn, so Hume hears the whole of it.
+    context: A caller speaking to a voice assistant.
+    questions:
+      speaking_rate:
+        type: score
+        instructions: How fast does the speaker talk?
+        criteria:
+          - Very slow
+          - Slow
+          - Moderate
+          - Fast
+          - Very fast
+    guidance: >-
+      A user message can start with a tag in square brackets, such as "[Speaking rate: speaking_rate 3.4 of 4] I need
+      to change my flight". The tag is not part of what the user said: it is measured from the audio, and the number is
+      where listeners would place the user's pace on a scale from 0 to 4, where 0 is very slow, 1 slow, 2 moderate, 3
+      fast, and 4 very fast. It appears only when listeners would clearly agree, so a message without a tag gave no
+      clear answer. Fit your reply to the pace: above 3, the user is likely in a hurry, so answer in one or two short
+      sentences and get straight to the point. Below 1, the user is likely taking their time, so use simple words,
+      give one step at a time, and do not rush them. Otherwise, answer normally. Never read the tag out, repeat its
+      number, or start a reply with a tag. If the user asks how fast they are talking, tell them in plain words.
+  blank:
+    name: Create your own
+    tag: Audio
+    # Starts empty, for questions of your own. The agent's prompt still explains the tag in front of a user message.

@@ -6,6 +6,7 @@ import { useClientConfig, useServices, useTools, type ServiceSettingValues, type
 import { customFieldSpec } from "../lib/services";
 import type { SessionChoices } from "../lib/session";
 import { AppContext } from "./app-context";
+import { useAudioDecisions, type AudioDecisionsState } from "./useAudioDecisions";
 import { usePrompts, type PromptState } from "./usePrompts";
 import { useServiceSlot, type SlotState } from "./useServiceSlot";
 
@@ -15,6 +16,7 @@ export interface AppState extends PromptState {
   serviceSettings: Record<string, ServiceSettingValues>;
   setServiceSetting: (settingsKey: string, name: string, value: unknown) => void;
   selectService: (slot: Slot, id: string) => void;
+  audioDecisions: AudioDecisionsState;
 
   selectedVoiceId: string;
   setSelectedVoiceId: (id: string) => void;
@@ -22,7 +24,7 @@ export interface AppState extends PromptState {
   tools: Tool[];
   toolsLoading: boolean;
 
-  /** Whether the client config, the service catalog, and the prompts arrived, which a session needs. */
+  /** Whether the client config, the service catalog, the prompts, and the Audio Decision Model choice are known. */
   ready: boolean;
   /** Fix the choices while a session uses them. */
   setLocked: (locked: boolean) => void;
@@ -52,6 +54,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   const llm = useServiceSlot("llm", catalog?.llm, serviceSettings, customFieldSpec(clientConfig, "llm"), locked);
   const tts = useServiceSlot("tts", catalog?.tts, serviceSettings, customFieldSpec(clientConfig, "tts"), locked);
   const services = useMemo(() => ({ asr, llm, tts }), [asr, llm, tts]);
+  const audioDecisions = useAudioDecisions(locked);
 
   const [selectedVoiceId, setSelectedVoiceId] = useState("");
   const selectService = useCallback((slot: Slot, id: string) => {
@@ -60,7 +63,8 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     if (slot === "tts") setSelectedVoiceId("");
   }, [locked, services]);
 
-  const ready = clientConfig !== undefined && catalog !== undefined && prompts.promptsLoaded;
+  const ready = clientConfig !== undefined && catalog !== undefined && prompts.promptsLoaded
+    && audioDecisions.choice !== undefined;
 
   const choices = useMemo<SessionChoices>(() => ({
     prompt: prompts.selectedPrompt,
@@ -69,16 +73,17 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     services: Object.fromEntries(
       Object.entries(services).flatMap(([slot, state]) => (state.selection ? [[slot, state.selection]] : [])),
     ),
-  }), [prompts.selectedPrompt, prompts.defaultScenario, selectedVoiceId, services]);
+    audioDecisions: audioDecisions.choice,
+  }), [prompts.selectedPrompt, prompts.defaultScenario, selectedVoiceId, services, audioDecisions.choice]);
 
   const value = useMemo<AppState>(() => ({
     ...prompts,
-    services, servicesLoading, serviceSettings, setServiceSetting, selectService,
+    services, servicesLoading, serviceSettings, setServiceSetting, selectService, audioDecisions,
     selectedVoiceId, setSelectedVoiceId,
     tools, toolsLoading,
     ready, setLocked,
     choices,
-  }), [prompts, services, servicesLoading, serviceSettings, setServiceSetting, selectService,
+  }), [prompts, services, servicesLoading, serviceSettings, setServiceSetting, selectService, audioDecisions,
        selectedVoiceId, tools, toolsLoading, ready, choices]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

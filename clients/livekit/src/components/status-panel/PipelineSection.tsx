@@ -2,15 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useDeployment } from "../../api";
+import { useApp } from "../../context/useApp";
+import { AUDIO_DECISION_MODEL_KIND, audioDecisionModelRow } from "../../lib/audioDecisions";
 import { useSession } from "../../session/session-context";
 import { PanelSection } from "../PanelSection";
 import { StatusRow } from "./StatusRow";
 
-/** The models of the cascaded pipeline. A session shows what the agent reports, which includes its own choices. */
+/**
+ * The models of the cascaded pipeline. A session shows what the agent reports, which includes its own choices. Before
+ * one, the deployment's defaults, except the Audio Decision Model, which follows the Services tab.
+ */
 export function PipelineSection() {
   const { models: sessionModels } = useSession();
   const { data: deployment } = useDeployment();
-  const models = sessionModels ?? deployment?.models ?? [];
+  const { audioDecisions: { model, preset } } = useApp();
+  const models = sessionModels ?? (deployment?.models ?? []).map((row) => (
+    row.kind === AUDIO_DECISION_MODEL_KIND ? audioDecisionModelRow(model, preset) : row
+  ));
   if (models.length === 0) return null;
 
   return (

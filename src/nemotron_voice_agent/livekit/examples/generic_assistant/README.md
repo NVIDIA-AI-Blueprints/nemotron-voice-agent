@@ -51,6 +51,7 @@ The credentials depend on the profile:
 - **Cloud:** Set `NVIDIA_API_KEY`. Get a key from the [NVIDIA API Catalog](https://build.nvidia.com/).
 - **Server:** Set `NVIDIA_API_KEY` to an NGC personal API key with the NGC Catalog service enabled, because the NIM images and models come from NGC. Refer to the [NGC Getting Started Guide](https://docs.nvidia.com/ngc/ngc-overview/index.html#registering-activating-ngc-account).
 - **Single GPU:** Set `HF_TOKEN` only. Create a token with read access in your [Hugging Face settings](https://huggingface.co/settings/tokens).
+- **Hume Audio Decision Model (optional, any profile):** Set `HUME_API_KEY`. Refer to [Audio Decision Model](#audio-decision-model).
 
 For the Server and Single GPU profiles, use a machine that is not running other model servers, and check the following:
 
@@ -95,6 +96,8 @@ Run every command from the repository root.
 
    > The sidecars extend the definitions in `docker/sidecars/`. The agent shares the network namespace of `livekit-server`. If you recreate `livekit-server`, run the same `up` command again.
 
+   > After you update the repository, run `docker compose --profile <profile> up -d --build` once. The `up` command reuses an existing image, so without `--build` the agent and the UI run the new source with the old Python dependencies and the old browser client, and can fail at startup.
+
    The [helper](run.sh) checks prerequisites and waits for the sidecars and agent registration. With plain Compose, use `docker compose --profile <profile> up -d` instead, then run the helper's `wait <mode>` command. Phone calls use a separate, optional [Linux SIP setup](SIP.md).
 
 6. Wait for `Ready to connect`. The first startup can take time to download and load models. If you interrupt the wait with Ctrl+C, the containers keep running. Resume with `src/nemotron_voice_agent/livekit/examples/generic_assistant/run.sh wait <mode>`.
@@ -118,6 +121,7 @@ The following table lists the main files in this example.
 | Path | Role |
 | --- | --- |
 | `agent.py` | LiveKit agent worker: ASR, LLM, and TTS, with the use case chosen in the UI |
+| `audio_decisions.py` | The Audio Decision Model presets, and asks Hume Audio Decisions the session's questions about the user's audio on each turn |
 | `config.py` | Resolves the ASR, LLM, and TTS endpoints from the shared service catalog |
 | `prompts.yaml` | Prompt catalog. Each use case in `scenarios.py` reads one entry |
 | `scenarios.py` | Use cases, each of which pairs a prompt from `prompts.yaml` with its own tools |
@@ -186,9 +190,43 @@ The **PROMPT** list in the left panel selects the agent's prompt and tools. Choo
 | Clinic booking | Riverside Family Clinic: find open slots, and book and cancel appointments | "I would like to see a dermatologist this week." |
 | Bank assistant | Harbor Bank: verify a PIN (demo PIN 1234), then balances, transactions, transfers, and a lost card | "What is my checking balance?" |
 
-The insurance, clinic, and bank data is fictional and held in memory for one session. Only the weather lookup calls an outside service (Open-Meteo, which needs no key). Each tool call shows in the transcript panel. To add a use case, add an entry to `prompts.yaml`, write its tool functions in `scenarios.py`, and register it in `USE_CASES`. LiveKit builds each tool schema from the type hints and the docstring `Args:` section.
+The insurance, clinic, and bank data is fictional and held in memory for one session. Apart from Hume when the Audio Decision Model is Hume, only the weather lookup calls an outside service (Open-Meteo, which needs no key). Each tool call shows in the transcript panel. To add a use case, add an entry to `prompts.yaml`, write its tool functions in `scenarios.py`, and register it in `USE_CASES`. LiveKit builds each tool schema from the type hints and the docstring `Args:` section.
 
 To write your own prompt, select **+** in the **PROMPTS** tab, and enter a key and the prompt content, up to 8000 characters. The browser keeps the prompt in `localStorage`, and the **PROMPT** list offers it under its key. A custom prompt runs without tools. It also has no fixed opening line, so the LLM writes a short greeting that follows your prompt.
+
+## Audio Decision Model
+
+The **SERVICES** tab offers an Audio Decision Model after TTS: **Hume** or **None**. With Hume, each turn of any use case also sends your audio to the [Hume Audio Decisions API](https://dev.hume.ai/audio-decisions/docs/overview) through the [LiveKit Hume plugin](https://github.com/livekit/agents/tree/main/livekit-plugins/livekit-plugins-hume), with questions about it. Each answer estimates how a panel of listeners would respond. Questions use the [Hume primitives](https://dev.hume.ai/audio-decisions/docs/primitives) that the LiveKit Hume plugin sends:
+
+| Primitive | Asks | The answer gives |
+| --- | --- | --- |
+| `noul` | Whether something is true of the audio | The share of listeners who would answer yes, from 0 to 1 |
+| `choice` | Which of 2 to 20 unordered options applies | Each option's share, the likeliest option, and how much listeners would agree |
+| `score` | Where the audio falls on 2 to 10 ordered levels, lowest first | Each level's share, the mean level, and how much listeners would agree |
+
+Hume starts from one of five presets, which `audio_decision_presets` in `prompts.yaml` defines:
+
+| Preset | Questions | Audio that Hume hears |
+| --- | --- | --- |
+| Emotion (default) | One `noul` for each core emotion: joy, anger, sadness, disgust, surprise, fear, and neutral | The whole turn, up to Hume's limit of 5 minutes, because expression needs the whole turn |
+| Noise | `noise` (`noul`): "Is there noise behind the speaker?" | The last 5 seconds of the turn, because noise in the channel is clear from a few seconds |
+| Language | `language` (`choice`): "Which language is spoken?", English or Spanish | The whole turn, because a short reply carries little of the language |
+| Speaking rate | `speaking_rate` (`score`): "How fast does the speaker talk?", from Very slow to Very fast | The whole turn, because the rate is an average over the turn |
+| Create your own | None: you add your own before you connect | The whole turn |
+
+In the **SERVICES** tab, you can edit everything but the preset's name. Under **Parameters**, **Only the end of each turn** makes Hume hear only the last **Seconds heard** of each turn, 1 to 300, and off, the whole turn. The Noise preset starts on with 5 seconds, and any preset can switch. **Yes/no threshold, %** sets the percentage of listeners saying yes, 0 to 100, at which a `noul` answer reaches the LLM. It starts at 60. **Choice and score agreement, %** sets how much listeners must agree, Hume's `confidence`, 0 to 100, for a `choice` or `score` answer to reach the LLM. It starts at 30. Hume recommends no fixed values, so raise either one if the tags carry answers that are too faint to act on, and lower it if clear answers are missing. You can also edit the context, questions, and guidance, and add questions of any supported primitive, up to Hume's limit of 20 per request. Each question has an ID of lowercase letters, digits, and `_`, its type, its instructions, and the options of a `choice` or the levels of a `score`. The context, up to 1000 characters, describes the recording, such as the setting or who is speaking. **Reset to preset** restores the preset's own values, which also need a **Save**. The guidance, up to 2000 characters, tells the LLM how to act on the answers, and the agent adds it to the use case's prompt. Select **Save** to apply your changes, or **Discard** to drop them. Sessions use the saved values, and the browser keeps them in `localStorage`, per preset. In `prompts.yaml`, questions use Hume's own format, so a question from Hume's documentation can be pasted as is.
+
+To try it:
+
+1. Create a key in your [Hume API key settings](https://cloud.hume.ai/settings/organization/api-keys). Your Hume organization needs Audio Decisions access, which you can request through the [Hume contact form](https://www.hume.ai/contact-form).
+2. Set `HUME_API_KEY` in `.env`, and run the `up` command of your profile again. All three profiles pass it to the agent, because Hume is a hosted API.
+3. In the **SERVICES** tab, keep **Hume** selected, choose a preset, and then select **Connect**.
+
+With `HUME_API_KEY` set, Hume with the Emotion preset is the default, also for phone calls. Without it, the default is None, and the Hume card shows `HUME_API_KEY not set`. The **DEFAULT PIPELINE** panel shows the default, and **PIPELINE IN USE** shows the session's choice.
+
+Hume adds to the use case's prompt the questions it asks, and how to act on the answers. Before a reply, the agent puts the clear answers in front of your message, labeled with the preset's `tag` in `prompts.yaml`, or its name without one (`Audio` for Create your own), so the LLM reads how you sounded along with what you said. For example, `I am very happy` said in a sad voice reaches the LLM as `[Emotion: sadness 99%] I am very happy`. A `noul` answer shows the share of listeners who would say yes, a `choice` answer its likeliest option and that option's share, and a `score` answer its mean level, as in `frustration 82%, tone warm 54%, naturalness 2.9 of 4`. A `noul` answer is clear at the session's threshold or above. A preset's `threshold` in `prompts.yaml` sets where it starts, and without one it is 0.6 (`DEFAULT_THRESHOLD` in `audio_decisions.py`). A `choice` or `score` answer is clear when its confidence, how much listeners would agree, is at the session's agreement or above. A preset's `agreement` sets where it starts, and without one it is 0.3 (`DEFAULT_AGREEMENT`). A turn without a clear answer gets no tag. The tag stays in the conversation history, so later replies still know how each earlier turn sounded, and the prompt tells the LLM never to quote it. The transcript panel shows your words without the tag, and below them the two highest `noul` answers and every `choice` and `score` answer of each reading, whether or not they reached the LLM, for example `Hume: anger 71% · tone warm 54% · naturalness 2.9 of 4`.
+
+The reply waits up to 2 seconds after you stop speaking for Hume's answer. To answer within that limit, the agent sends each clip to Hume when you stop speaking, before LiveKit decides whether the speech is a turn, so Hume can receive speech that never becomes one, such as a cough or speech while the agent cannot be interrupted. The agent drops the answer for such speech, so it never reaches the LLM or the transcript. When Hume does not answer in time or the request fails, your message gets no tag, and the agent log records the reason. HTTP 401 means a wrong `HUME_API_KEY`, and HTTP 403 means that the organization lacks Audio Decisions access. Preemptive generation is off with Hume, because a reply that starts early would not include the tag.
 
 ## Voice Selection
 
@@ -251,7 +289,8 @@ The defaults keep the example private to the machine that runs it:
 - **The UI server mints join tokens without authentication** unless you set `LIVEKIT_UI_USERNAME` and `LIVEKIT_UI_PASSWORD`. Each session starts an agent that uses your model quota. Keep the UI on `127.0.0.1` (`LIVEKIT_UI_BIND`) unless the network is trusted.
 - **LiveKit ports 7880 to 7882 also bind to `127.0.0.1`.** `LIVEKIT_BIND=0.0.0.0` opens them. Join tokens still require the LiveKit secret.
 - **SIP is off by default.** It uses host networking and opens ports to your network. Follow the [SIP guide](SIP.md) before you expose it.
-- **Credentials reach only the containers that use them.** Only the cloud agent receives `NVIDIA_API_KEY`, and no application container receives `HF_TOKEN`.
+- **Credentials reach only the containers that use them.** Only the cloud agent receives `NVIDIA_API_KEY`, and no application container receives `HF_TOKEN`. Every agent receives `HUME_API_KEY`, because any profile can use the Hume Audio Decision Model.
+- **The Hume Audio Decision Model sends your audio to a third party.** Each turn sends your audio to Hume: the whole turn, up to 5 minutes, or its last 5 seconds, by preset. With None, no audio goes to Hume.
 
 ## Phone Calls (SIP)
 

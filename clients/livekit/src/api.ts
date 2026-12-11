@@ -3,6 +3,7 @@
 
 import { QueryClient, useQuery } from "@tanstack/react-query";
 import type {
+  AudioPreset,
   AuthStatus,
   ClientConfig,
   Deployment,
@@ -90,6 +91,10 @@ export function useVoices(ttsKey: string) {
 
 export function usePromptCatalog() {
   return useQuery({ queryKey: ["prompts"], queryFn: () => fetchJson<PromptEntry[]>("/prompts") });
+}
+
+export function useAudioPresets() {
+  return useQuery({ queryKey: ["audio-decisions"], queryFn: () => fetchJson<AudioPreset[]>("/audio-decisions") });
 }
 
 export function useTools() {

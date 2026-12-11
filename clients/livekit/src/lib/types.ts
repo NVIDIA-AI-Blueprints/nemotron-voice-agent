@@ -100,7 +100,59 @@ export interface Deployment {
   recipe: string;
   label: string;
   models: Model[];
+  /** Whether the agent worker has `HUME_API_KEY`, which the Hume Audio Decision Model needs. */
+  audio_decisions?: { hume_available: boolean };
 }
+
+/** The question types of Hume Audio Decisions that LiveKit's Hume plugin sends. */
+export const PRIMITIVES = ["noul", "choice", "score"] as const;
+export type Primitive = (typeof PRIMITIVES)[number];
+
+/** A question in Hume's own format. */
+export type HumeQuestion =
+  | { type: "noul"; instructions: string }
+  | { type: "choice"; instructions: string; criteria: { name: string; description?: string }[] }
+  | { type: "score"; instructions: string; criteria: string[] };
+
+/** A preset of the Audio Decision Model slot from `/audio-decisions`: questions that Hume answers on each turn. */
+export interface AudioPreset {
+  id: string;
+  name: string;
+  /** Hume hears only the last this many seconds of each turn. Null for the whole turn. */
+  clip_seconds: number | null;
+  /** A noul answer reaches the LLM at or above this share of listeners saying yes, 0 to 1. */
+  threshold: number;
+  /** A choice or score answer reaches the LLM at or above this agreement among listeners, Hume's confidence, 0 to 1. */
+  agreement: number;
+  context: string;
+  questions: Record<string, HumeQuestion>;
+  /** How the reply acts on the answers, added to the use case's prompt. */
+  guidance: string;
+  default: boolean;
+}
+
+/** A question as the Services tab edits it. It keeps the options and levels while its type changes. */
+export interface AudioQuestion {
+  id: string;
+  type: Primitive;
+  instructions: string;
+  options: { name: string; description: string }[];
+  levels: string[];
+}
+
+/** What the agent receives for the Audio Decision Model slot. */
+export type AudioDecisionsChoice =
+  | { model: "none" }
+  | {
+    model: "hume";
+    preset: string;
+    clip_seconds: number | null;
+    threshold: number;
+    agreement: number;
+    context: string;
+    questions: Record<string, HumeQuestion>;
+    guidance: string;
+  };
 
 /** The fields of a custom endpoint for one slot, in form order, as the agent reads them. */
 export interface CustomFieldSpec {
@@ -137,6 +189,7 @@ export interface TokenRequest {
   prompt?: string;
   voice?: string;
   services: Partial<Record<Slot, SlotChoice>>;
+  audio_decisions?: AudioDecisionsChoice;
 }
 
 export interface TokenResponse {

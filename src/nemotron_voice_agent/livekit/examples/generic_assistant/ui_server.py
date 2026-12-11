@@ -26,6 +26,7 @@ from livekit import api
 from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.livekit.runtime.credentials import DEFAULT_STATE_DIR, apply_to_environ
 
+from .audio_decisions import MAX_CHOICE_BYTES, audio_decisions_attribute, audio_preset_catalog
 from .config import CUSTOM_FIELDS, CUSTOM_REQUIRED, custom_endpoints_enabled
 from .scenarios import scenario_catalog, scenario_tools
 from .service_state import SERVICES_FILE, read_service_state, voices_of
@@ -44,7 +45,11 @@ SESSION_SECONDS = 8 * 3600
 FAILED_LOGIN_DELAY = 1.0  # seconds a wrong password waits, which makes guessing slow
 MAX_LOGIN_ATTEMPTS_PER_MINUTE = 10  # per client
 MAX_LOGIN_BODY = 1024  # bytes
-MAX_TOKEN_BODY = 32 * 1024  # bytes: the session choices, including a custom prompt
+# bytes: the session choices, including a custom prompt, and the largest Audio Decision Model choice that validates
+MAX_TOKEN_BODY = 32 * 1024 + MAX_CHOICE_BYTES
+# bytes: the participant attributes that a token carries, keys and values in UTF-8. LiveKit's `max_attributes_size`,
+# which the server config keeps at its default
+MAX_ATTRIBUTES_BYTES = 64 * 1024
 _attempts: dict[str, list[tuple[float, int]]] = {}  # client -> (time, ticket) of each attempt in the last minute
 _attempts_lock = threading.Lock()
 _tickets = itertools.count()
@@ -199,7 +204,7 @@ def phone_info() -> dict:
     return value
 
 
-PROTECTED = {"/services", "/prompts", "/tools", "/voices", "/deployment", "/phone", "/token"}
+PROTECTED = {"/services", "/prompts", "/tools", "/voices", "/deployment", "/phone", "/token", "/audio-decisions"}
 
 
 @functools.cache
@@ -354,8 +359,22 @@ class Handler(SimpleHTTPRequestHandler):
             return send_json(self, {"error": "the agent is still starting. Try again in a few seconds."}, 503)
         try:
             attributes = session_attributes(body, state)
+            # Only the browser asks for a token, and it always sends a choice. A request without one, such as from a
+            # tab opened before the slot existed, gets None: only a phone call, which has no token, gets the default.
+            attributes["audio_decisions"] = audio_decisions_attribute(body.get("audio_decisions", {"model": "none"}))
         except ValueError as exc:
             return send_json(self, {"error": str(exc)}, 400)
+        size = sum(len(key.encode()) + len(value.encode()) for key, value in attributes.items())
+        if size > MAX_ATTRIBUTES_BYTES:  # LiveKit would refuse the join that the token is for
+            return send_json(
+                self,
+                {
+                    "error": f"the session choices take {size // 1024} KB, over LiveKit's limit of "
+                    f"{MAX_ATTRIBUTES_BYTES // 1024} KB. Shorten the custom prompt, or the Hume questions, context, or "
+                    "guidance."
+                },
+                400,
+            )
         # A new room each time, so the agent is dispatched per session.
         room = f"voice-{uuid.uuid4().hex[:8]}"
         grants = api.VideoGrants(room_join=True, room=room)
@@ -391,6 +410,8 @@ class Handler(SimpleHTTPRequestHandler):
             return send_json(self, voices_of(service_state(), parse_qs(url.query).get("tts", [""])[0]))
         if url.path == "/prompts":
             return send_json(self, scenario_catalog())
+        if url.path == "/audio-decisions":
+            return send_json(self, audio_preset_catalog())
         if url.path == "/tools":
             return send_json(self, tool_catalog())
         if url.path == "/phone":
