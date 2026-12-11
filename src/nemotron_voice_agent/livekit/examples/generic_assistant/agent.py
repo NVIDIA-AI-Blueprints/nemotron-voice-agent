@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""LiveKit agent worker: Nemotron ASR, Nemotron LLM, and Magpie TTS, with a use case and services chosen in the UI."""
+"""LiveKit agent worker: Nemotron ASR, Nemotron LLM, and Magpie TTS, with a use case and services chosen in the UI.
+
+With the Hume Audio Decision Model, every use case also asks Hume Audio Decisions yes/no questions about the user's
+audio on each turn.
+"""
 
 from __future__ import annotations
 
@@ -16,13 +20,32 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
 from pathlib import Path
 
 from livekit import rtc
-from livekit.agents import NOT_GIVEN, Agent, AgentServer, AgentSession, JobContext, ModelSettings, cli
+from livekit.agents import (
+    NOT_GIVEN,
+    Agent,
+    AgentServer,
+    AgentSession,
+    JobContext,
+    ModelSettings,
+    TurnHandlingOptions,
+    cli,
+    llm,
+)
 from livekit.plugins import nvidia, openai, silero
 
 from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.core.session_audio import Recording, SessionAudio, write_wav
 from nemotron_voice_agent.livekit.runtime.credentials import apply_to_environ
 
+from .audio_decisions import (
+    AudioChoice,
+    AudioDecisions,
+    Reading,
+    highlights,
+    hume_api_key,
+    instructions,
+    read_audio_choice,
+)
 from .config import AgentConfig, load_config, service_options
 from .errors import describe_error
 from .scenarios import custom_scenario, get_scenario
@@ -218,6 +241,13 @@ def missing_api_key(cfg: AgentConfig, env: Mapping[str, str] = os.environ) -> li
     return [slot for slot in ("llm", "asr", "tts") if cfg.slot_hosted(slot)]
 
 
+def audio_decision_model(choice: AudioChoice | None) -> dict[str, str]:
+    """Return the Audio Decision Model's row of the pipeline, for the UI. None for no audio decisions."""
+    if choice is None:
+        return {"kind": "Audio Decision Model", "name": "None", "runs": ""}
+    return {"kind": "Audio Decision Model", "name": "Hume", "runs": "Hume API", "id": f"{choice.preset.name} preset"}
+
+
 def audio_dump_dir(env: Mapping[str, str] = os.environ) -> Path | None:
     """Return the folder for session recordings, or None when `ENABLE_AUDIO_DUMP` is not `true`."""
     if env.get("ENABLE_AUDIO_DUMP", "").strip().lower() != "true":
@@ -287,6 +317,34 @@ class RecordedAgent(Agent):
             yield frame
 
 
+class AudioDecisionsAgent(Agent):
+    """An agent that tags each user message with Hume's clear answers about how the user sounded."""
+
+    def __init__(self, *, audio_decisions: AudioDecisions, **kwargs):
+        """Ask with ``audio_decisions``, and build the agent from ``kwargs``."""
+        super().__init__(**kwargs)
+        self.audio_decisions = audio_decisions
+
+    async def stt_node(self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings):
+        """Pass each frame to the Hume reader before the next STT node receives it."""
+        async for event in super().stt_node(self.audio_decisions.listen(audio), model_settings):
+            yield event
+
+    async def on_user_turn_completed(self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage) -> None:
+        """Tag the user's message with Hume's clear answers, such as `[Emotion: sadness 99%] I am very happy`.
+
+        LiveKit adds `new_message` to the history after this hook, so the tag stays with the words it describes and
+        later replies still see how each earlier turn sounded. The transcript comes from STT and keeps the words alone.
+        """
+        text = new_message.text_content or ""
+        if (tagged := self.audio_decisions.tag(await self.audio_decisions.reading(), text)) != text:
+            new_message.content = [tagged]
+
+
+class RecordedAudioDecisionsAgent(AudioDecisionsAgent, RecordedAgent):
+    """An `AudioDecisionsAgent` that also records its session: the Hume reader hears each frame, then the recorder."""
+
+
 def describe_session(room: str, cfg: AgentConfig, scenario_name: str, custom_prompt: str, voice: str | None) -> str:
     """Return one log line with the services, settings, use case, and voice that a session runs with."""
     models = ", ".join(f"{model['kind']}={model.get('id') or model['name']}" for model in cfg.models())
@@ -341,6 +399,10 @@ async def entrypoint(ctx: JobContext):
                 f"NVIDIA_API_KEY is not set, and the {', '.join(missing).upper()} run on NVIDIA Cloud."
             )
             return
+        audio_choice = read_audio_choice(participant.attributes.get("audio_decisions"), bool(hume_api_key()))
+        if audio_choice and not hume_api_key():
+            await end_with_error("HUME_API_KEY is not set, and the Audio Decision Model is Hume. Choose None instead.")
+            return
         tts = build_tts(cfg, chosen)
         session = AgentSession(
             vad=silero.VAD.load(),
@@ -348,6 +410,10 @@ async def entrypoint(ctx: JobContext):
             llm=build_llm(cfg),
             tts=tts,
             max_tool_steps=5,
+            # A preemptive reply would start before Hume's answers are in its context.
+            turn_handling=(
+                TurnHandlingOptions(preemptive_generation={"enabled": False}) if audio_choice else NOT_GIVEN
+            ),
         )
         log.info("%s", describe_session(ctx.room.name, cfg, scenario.name, prompt, chosen))
         # Holds the task that ends the room, so it is not garbage collected.
@@ -397,12 +463,28 @@ async def entrypoint(ctx: JobContext):
 
         ctx.room.on("data_received", on_data)  # registered before the session starts, so an early change is not lost
         agent_options = {
-            "instructions": scenario.instructions,
+            "instructions": (
+                f"{scenario.instructions}\n\n{instructions(audio_choice)}" if audio_choice else scenario.instructions
+            ),
             "tools": [traced_tool(fn, emit) for fn in scenario.make_tools()],  # fresh demo state for each session
         }
+        if audio_choice:
+            log.info(
+                "session %s: Hume Audio Decisions, %s preset, answers %s",
+                ctx.room.name,
+                audio_choice.preset.name,
+                ", ".join(audio_choice.questions),
+            )
+
+            def _show_answers(reading: Reading) -> None:
+                if answers := highlights(reading):
+                    emit("audio_decisions", answers=[{"name": name, "value": value} for name, value in answers])
+
+            agent_options["audio_decisions"] = AudioDecisions(session, audio_choice, on_reading=_show_answers)
         dump_dir = audio_dump_dir()
         if dump_dir:
-            agent = RecordedAgent(heard=SessionAudio(), spoken=SessionAudio(), **agent_options)
+            recorded_agent = RecordedAudioDecisionsAgent if audio_choice else RecordedAgent
+            agent = recorded_agent(heard=SessionAudio(), spoken=SessionAudio(), **agent_options)
 
             async def _save_recording(_reason: str) -> None:
                 source = ctx.session_directory / "audio.ogg"
@@ -414,11 +496,12 @@ async def entrypoint(ctx: JobContext):
             agent.heard.start()
             agent.spoken.start()
         else:
-            agent = Agent(**agent_options)
+            agent = AudioDecisionsAgent(**agent_options) if audio_choice else Agent(**agent_options)
         record = {"audio": True, "traces": False, "logs": False, "transcript": False} if dump_dir else NOT_GIVEN
         await session.start(agent=agent, room=ctx.room, record=record)
         started = True
-        emit("session", recipe=cfg.recipe, models=cfg.models(), scenario=scenario.name)
+        models = [*cfg.models(), audio_decision_model(audio_choice)]
+        emit("session", recipe=cfg.recipe, models=models, scenario=scenario.name)
         emit("voices", voices=voices, current=tts._opts.voice)
         if config_error:
             emit("error", source="Session", message=config_error, status=None, recoverable=False)
@@ -442,7 +525,11 @@ def main() -> None:
         )
     state_dir = Path(os.environ.get("LIVEKIT_STATE_DIR", "/state"))
     try:
-        write_json_atomic(state_dir / DEPLOYMENT_FILE, config.deployment())  # the UI shows the mode and models
+        hume_available = bool(hume_api_key())
+        deployment = config.deployment()
+        deployment["models"] = [*deployment["models"], audio_decision_model(read_audio_choice(None, hume_available))]
+        deployment["audio_decisions"] = {"hume_available": hume_available}  # the Services tab offers Hume only then
+        write_json_atomic(state_dir / DEPLOYMENT_FILE, deployment)  # the UI shows the mode and models
     except OSError as exc:
         log.warning("cannot publish the deployment to %s: %s", state_dir, exc)
     threading.Thread(target=publish_services, args=(config.recipe, state_dir), daemon=True).start()

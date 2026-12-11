@@ -51,6 +51,7 @@ x-livekit-env: &livekit-env
   LIVEKIT_UI_CUSTOM_ENDPOINTS: ${LIVEKIT_UI_CUSTOM_ENDPOINTS:-}
   ENABLE_AUDIO_DUMP: ${ENABLE_AUDIO_DUMP:-false}
   AUDIO_DUMP_PATH: ${AUDIO_DUMP_PATH:-audio_dumps}
+  HUME_API_KEY: ${HUME_API_KEY:-}
 
 services:
   # Writes the LiveKit key and secret and the server config to the livekit_state volume, then exits. It keeps

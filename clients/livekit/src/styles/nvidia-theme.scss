@@ -978,15 +978,20 @@ body {
   width: 100%;
 }
 
-// Custom Select
-.select-dark {
-  @include control-field;
-  padding: var(--space-2) var(--space-6) var(--space-2) var(--space-3);
+// Custom Select: the browser's own arrow is replaced by a chevron inset from the right edge
+@mixin select-chevron {
+  padding-right: var(--space-6);
   cursor: pointer;
   appearance: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%23a0a0a0' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right var(--space-3) center;
+}
+
+.select-dark {
+  @include control-field;
+  padding: var(--space-2) var(--space-6) var(--space-2) var(--space-3);
+  @include select-chevron;
 
   option {
     background-color: var(--bg-elevated);
@@ -1087,6 +1092,8 @@ body {
   &::placeholder { color: var(--text-muted); }
   &:focus { border-color: var(--nvidia-green); }
 }
+
+select.svc-input { @include select-chevron; }
 
 .svc-add-btn {
   align-self: flex-end;
@@ -1218,6 +1225,36 @@ body {
   flex-direction: column;
   gap: var(--space-2);
 }
+
+.svc-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+
+  &__head {
+    display: grid;
+    grid-template-columns: 1fr minmax(7rem, 14rem) auto;
+    gap: var(--space-2);
+    align-items: center;
+  }
+
+  &__item {
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    padding-left: var(--space-4);
+  }
+
+  &__index { min-width: 1rem; text-align: right; }
+  &__add { align-self: flex-start; margin-left: var(--space-4); }
+}
+
+.svc-audio__add { align-self: flex-start; }
+.svc-audio__presets { margin-bottom: var(--space-3); }
+.svc-audio__text { font-family: inherit; resize: vertical; }
 
 .svc-edit-actions {
   display: flex;

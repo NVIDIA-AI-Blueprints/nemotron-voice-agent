@@ -30,10 +30,11 @@ pipecat = [
     "imageio-ffmpeg>=0.5.1",
 ]
 livekit = [
-    "livekit-agents>=1.8.11,<2",
-    "livekit-plugins-silero>=1.8.11,<2",
-    "livekit-plugins-openai>=1.8.11,<2",
-    "livekit-plugins-nvidia",
+    "livekit-agents>=1.9.2,<2",
+    "livekit-plugins-silero>=1.9.2,<2",
+    "livekit-plugins-openai>=1.9.2,<2",
+    "livekit-plugins-nvidia>=1.9.2,<2",
+    "livekit-plugins-hume>=1.9.2,<2",
 ]
 dev = [
     "ruff>=0.15.6",
@@ -67,10 +68,7 @@ harness = [
 
 [tool.uv]
 default-groups = ["pipecat", "livekit", "harness", "dev"]
-# Force patched versions for known CVEs. The livekit-agents and silero overrides keep both on PyPI: uv applies the
-# livekit/agents workspace sources to the git NVIDIA plugin's own dependencies, which would pull them from git too, and
-# the silero model (silero_vad.onnx) is a Git LFS file there, so a git install gets a text pointer and the agent
-# crashes. Remove those two overrides together with the git source when livekit-plugins-nvidia 1.8.12 ships.
+# Force patched versions for known CVEs.
 override-dependencies = [
     "cryptography>=50.0.0",
     "idna>=3.15",
@@ -83,12 +81,7 @@ override-dependencies = [
     "nvidia-riva-client>=2.27.0,<3",
     "multidict>=6.9.1,<7",
     "urllib3>=2.8.0",
-    "livekit-agents>=1.8.11,<2",
-    "livekit-plugins-silero>=1.8.11,<2",
 ]
-
-[tool.uv.sources]
-livekit-plugins-nvidia = { git = "https://github.com/livekit/agents", subdirectory = "livekit-plugins/livekit-plugins-nvidia", rev = "b7c9e2d0872b2df10ae3f903d091ca331de8b3b7" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -3,7 +3,7 @@
 
 import type { Model, Voice } from "./types.ts";
 
-/** Data-channel topic of the events that the agent publishes: tool calls, barge-ins, errors, and session info. */
+/** Data-channel topic of the events that the agent publishes: tool calls, barge-ins, Hume answers, errors, and session info. */
 export const EVENTS_TOPIC = "agent.events";
 /** Data-channel topic of the commands that this page sends to the agent. */
 export const CONTROL_TOPIC = "agent.control";
@@ -18,7 +18,14 @@ export type AgentEvent = { ts?: number } & (
   | { type: "voice_changed"; voice: string; name: string }
   | { type: "error"; source: string; message: string; status: number | null; recoverable: boolean }
   | { type: "agent_state"; state: string }
+  | { type: "audio_decisions"; answers: AudioDecision[] }
 );
+
+/** One answer of Hume Audio Decisions about the user's audio, as the transcript shows it: `71%`, `warm 54%`, `2.9 of 4`. */
+export interface AudioDecision {
+  name: string;
+  value: string;
+}
 
 export type EventTone = "info" | "ok" | "error" | "notice";
 
@@ -62,6 +69,7 @@ const EVENT_SHAPES: Record<AgentEvent["type"], Shape> = {
   voice_changed: { voice: isString, name: isString },
   error: { source: isString, message: isString, status: nullable(isNumber), recoverable: isBoolean },
   agent_state: { state: isString },
+  audio_decisions: { answers: listOf({ name: isString, value: isString }) },
 };
 
 const isEventType = (value: unknown): value is AgentEvent["type"] =>
@@ -111,6 +119,10 @@ export function describeAgentEvent(event: AgentEvent): EventEntry | null {
       };
     case "voice_changed":
       return { icon: "🗣️", text: `Voice changed to ${event.name}`, tone: "info" };
+    case "audio_decisions": {
+      const heard = event.answers.map(({ name, value }) => `${name} ${value}`);
+      return { icon: "🎧", text: `Hume: ${heard.join(" · ")}`, tone: "info" };
+    }
     case "error": {
       const limited = isRateLimited(event.status, event.message);
       if (event.recoverable) {

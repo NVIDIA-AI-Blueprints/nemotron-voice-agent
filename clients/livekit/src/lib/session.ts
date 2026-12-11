@@ -3,6 +3,7 @@
 
 import { customPayload } from "./services.ts";
 import type {
+  AudioDecisionsChoice,
   CustomFieldSpec,
   CustomService,
   Prompt,
@@ -27,6 +28,8 @@ export interface SessionChoices {
   defaultScenario: string;
   voice: string;
   services: Partial<Record<Slot, SlotSelection>>;
+  /** Undefined until the deployment says whether Hume is available: the agent then uses its own default. */
+  audioDecisions?: AudioDecisionsChoice;
 }
 
 function definedValues(values: ServiceSettingValues): ServiceSettingValues {
@@ -40,7 +43,9 @@ function slotChoice(selection: SlotSelection): SlotChoice {
 }
 
 /** Build the body of `POST /token` from the choices in the UI. A custom prompt runs on the default use case. */
-export function buildTokenRequest({ prompt, defaultScenario, voice, services }: SessionChoices): TokenRequest {
+export function buildTokenRequest({
+  prompt, defaultScenario, voice, services, audioDecisions,
+}: SessionChoices): TokenRequest {
   const request: TokenRequest = {
     scenario: prompt?.builtIn ? prompt.key : defaultScenario,
     services: Object.fromEntries(
@@ -49,6 +54,7 @@ export function buildTokenRequest({ prompt, defaultScenario, voice, services }: 
   };
   if (prompt && !prompt.builtIn) request.prompt = prompt.content;
   if (voice && services.tts?.kind !== "custom") request.voice = voice;
+  if (audioDecisions) request.audio_decisions = audioDecisions;
   return request;
 }
 

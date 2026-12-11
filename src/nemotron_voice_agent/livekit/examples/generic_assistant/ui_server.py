@@ -26,6 +26,7 @@ from livekit import api
 from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.livekit.runtime.credentials import DEFAULT_STATE_DIR, apply_to_environ
 
+from .audio_decisions import audio_decisions_attribute, audio_preset_catalog
 from .config import CUSTOM_FIELDS, CUSTOM_REQUIRED, custom_endpoints_enabled
 from .scenarios import scenario_catalog, scenario_tools
 from .service_state import SERVICES_FILE, read_service_state, voices_of
@@ -199,7 +200,7 @@ def phone_info() -> dict:
     return value
 
 
-PROTECTED = {"/services", "/prompts", "/tools", "/voices", "/deployment", "/phone", "/token"}
+PROTECTED = {"/services", "/prompts", "/tools", "/voices", "/deployment", "/phone", "/token", "/audio-decisions"}
 
 
 @functools.cache
@@ -354,6 +355,8 @@ class Handler(SimpleHTTPRequestHandler):
             return send_json(self, {"error": "the agent is still starting. Try again in a few seconds."}, 503)
         try:
             attributes = session_attributes(body, state)
+            if body.get("audio_decisions") is not None:
+                attributes["audio_decisions"] = audio_decisions_attribute(body["audio_decisions"])
         except ValueError as exc:
             return send_json(self, {"error": str(exc)}, 400)
         # A new room each time, so the agent is dispatched per session.
@@ -391,6 +394,8 @@ class Handler(SimpleHTTPRequestHandler):
             return send_json(self, voices_of(service_state(), parse_qs(url.query).get("tts", [""])[0]))
         if url.path == "/prompts":
             return send_json(self, scenario_catalog())
+        if url.path == "/audio-decisions":
+            return send_json(self, audio_preset_catalog())
         if url.path == "/tools":
             return send_json(self, tool_catalog())
         if url.path == "/phone":
