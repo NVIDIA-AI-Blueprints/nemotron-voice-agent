@@ -63,7 +63,7 @@ bodies:
     session_id: eval-omni-nim-default
 
   omni_uploaded_image:
-    pipeline_mode: omni-assistant-subagents
+    pipeline_mode: vision-assistant-subagents
     llm_id: custom-local-omni
     model_id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
     base_url: http://localhost:18002/v1

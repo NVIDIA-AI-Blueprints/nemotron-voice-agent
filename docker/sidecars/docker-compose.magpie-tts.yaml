@@ -43,7 +43,7 @@ services:
       - multilingual-assistant/server
       - multilingual-assistant/dynamo
       - omni-assistant/server
-      - omni-assistant-subagents/server
+      - vision-assistant-subagents/server
       - frontend-backend-live/server
     environment:
       <<: *magpie-multilingual-tts-service-env

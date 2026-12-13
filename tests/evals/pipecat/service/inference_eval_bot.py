@@ -32,9 +32,9 @@ def _install_ci_services(pipeline_mode: str) -> None:
 
         pipeline.NvidiaOmniLLMService = InferenceNvidiaOmniLLMService
         pipeline.NvidiaTTSService = InferenceMagpieTTSService
-    elif pipeline_mode == "omni-assistant-subagents":
-        import nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.pipeline as pipeline
-        from nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport import (
+    elif pipeline_mode == "vision-assistant-subagents":
+        import nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.pipeline as pipeline
+        from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport import (
             agent as transport_agent,
         )
 

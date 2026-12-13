@@ -6,7 +6,7 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport import (
+from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport import (
     proactive_gesture_controller,
 )
 

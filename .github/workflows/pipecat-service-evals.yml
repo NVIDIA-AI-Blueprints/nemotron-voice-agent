@@ -91,7 +91,7 @@ jobs:
         run: |
           trap 'docker logout nvcr.io >/dev/null 2>&1 || true' EXIT
           printf '%s' "$NVIDIA_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
-          docker compose --profile omni-assistant-subagents/server up -d nvidia-llm-omni
+          docker compose --profile omni-assistant/server up -d nvidia-llm-omni
 
       - name: Install dependencies
         run: uv sync --locked --group eval
@@ -156,4 +156,4 @@ jobs:
 
       - name: Stop local Omni NIM
         if: always() && (github.event_name != 'workflow_dispatch' || inputs.scenario == '' || startsWith(inputs.scenario, 'omni_'))
-        run: docker compose --profile omni-assistant-subagents/server rm -f -s nvidia-llm-omni || true
+        run: docker compose --profile omni-assistant/server rm -f -s nvidia-llm-omni || true

@@ -28,10 +28,10 @@ Choose a profile from the following table. Each linked example lists its default
 | [Generic Assistant](../src/nemotron_voice_agent/pipecat/examples/generic/README.md) | `generic-assistant` | `generic-assistant/server` | `generic-assistant/single-gpu` | `generic-assistant/dynamo` |
 | [Multilingual Assistant](../src/nemotron_voice_agent/pipecat/examples/multilingual/README.md) | `multilingual-assistant` | `multilingual-assistant/server` | `multilingual-assistant/single-gpu` | `multilingual-assistant/dynamo` |
 | [Omni Assistant](../src/nemotron_voice_agent/pipecat/examples/omni_assistant/README.md) | `omni-assistant` | `omni-assistant/server` | `omni-assistant/single-gpu` | — |
-| [Omni Assistant Subagents](../src/nemotron_voice_agent/pipecat/examples/omni_assistant_subagents/README.md) | `omni-assistant-subagents` | `omni-assistant-subagents/server` | `omni-assistant-subagents/single-gpu` (workstation or DGX Spark only) | — |
+| [Vision Assistant Subagents](../src/nemotron_voice_agent/pipecat/examples/vision_assistant_subagents/README.md) | `vision-assistant-subagents` | `vision-assistant-subagents/server` | `vision-assistant-subagents/single-gpu` | — |
 | [Frontend/Backend Live](../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md) | `frontend-backend-live` | `frontend-backend-live/server` (three GPUs for the stock recipe) | `frontend-backend-live/single-gpu` | — |
 
-Single-GPU profiles support compatible workstations and DGX Spark. For Jetson Thor, follow the [Jetson Thor guide](03-jetson-thor.md); Omni Assistant Subagents is Cloud only on Thor. For the four-GPU `generic-assistant/server-perf` load test, follow the [scaling benchmark](../benchmarking_tools/scaling-perf/README.md#reproducing-the-recommended-scaling-setup). The browser UI also works with that profile on WebRTC and WebSocket at any worker count.
+Single-GPU profiles support compatible workstations and DGX Spark. For Jetson Thor, follow the [Jetson Thor guide](03-jetson-thor.md). For the four-GPU `generic-assistant/server-perf` load test, follow the [scaling benchmark](../benchmarking_tools/scaling-perf/README.md#reproducing-the-recommended-scaling-setup). The browser UI also works with that profile on WebRTC and WebSocket at any worker count.
 
 ### Deployment Steps
 

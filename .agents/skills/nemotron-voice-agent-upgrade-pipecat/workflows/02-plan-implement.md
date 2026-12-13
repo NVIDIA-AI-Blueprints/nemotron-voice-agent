@@ -13,7 +13,7 @@ Derive from the change matrix and skip layers with no changes. Default bottom-up
 5. Turn strategies, VAD, smart-turn
 6. Transports & serializers (`src/nemotron_voice_agent/pipecat/runtime/server.py`: SmallWebRTC / FastAPI websocket)
 7. Per-example `pipeline.py` (`Pipeline`, pipeline-task/runner, params). Use the new names from the notes
-8. Companion-package usage (e.g. the `omni_assistant_subagents` example): if its package was folded into
+8. Companion-package usage (e.g. the `vision_assistant_subagents` example): if its package was folded into
    `pipecat-ai` core, rewrite imports to the new in-core modules. Otherwise apply that package's own changes
 9. `pyproject.toml` extras + server dependency changes (bump / **remove a folded-in package** / add), then
    `uv.lock` last, so tests/lint run against the new pin
@@ -48,7 +48,7 @@ uv run ruff check src/ | head -40
 
 If an example needs more than renames (reworked turn-taking, transport handshake), give one agent the new
 source/docs + the example's `pipeline.py` and custom processors. Likely candidates: `omni_assistant`
-(smart-turn + user-mute + multimodal) and `omni_assistant_subagents` (subagents bus/runner). Add a translation
+(smart-turn + user-mute + multimodal) and `vision_assistant_subagents` (subagents bus/runner). Add a translation
 layer if a frame/RTVI payload shape changed rather than dropping fields.
 
 ## Step 3: Cross-cutting sweep
@@ -64,7 +64,7 @@ layer if a frame/RTVI payload shape changed rather than dropping fields.
 - **RTVI/observers (server)**: `processors.frameworks.rtvi.*`, `observers.*` (`UserBotLatencyObserver`).
 - **RTVI contract (client)**: any RTVI event/message/provider rename in the notes must be applied in
   `clients/pipecat/src/**` so the client matches the server wire protocol. Keep the two in sync.
-- **Companion-package usage** (e.g. the `omni_assistant_subagents` example): every symbol it imports resolves to
+- **Companion-package usage** (e.g. the `vision_assistant_subagents` example): every symbol it imports resolves to
   its new home per the change inventory: either the companion package's new API, or the in-core `pipecat.*`
   modules it was folded into.
 - **Extras/dead code**: update `pipecat-ai[...]` extras and remove old-version shims and `F401` imports.

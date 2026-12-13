@@ -4,7 +4,7 @@ Use only for `*/single-gpu`. Skip for cloud and `*/server`.
 
 Auth is in `../SKILL.md`. Use `HF_TOKEN` only. Do not require `NVIDIA_API_KEY` or `docker login nvcr.io`.
 
-Generic, Multilingual, Omni, and Frontend/Backend cover compatible workstations, DGX Spark, and Jetson Thor. `omni-assistant-subagents/single-gpu` is **not supported on Jetson Thor** (workstation and DGX Spark only). On Thor, deploy `omni-assistant-subagents` (cloud). Orin-class Jetson is unsupported. The Lightning compose file (`docker/sidecars/docker-compose.nemotron35-lightning.yaml`) and Omni compose file (`docker/sidecars/docker-compose.nemotron3-omni.yaml`) detect product and compute capability. Speech sidecars live in `docker/sidecars/docker-compose.nemo-speech-cpp.yaml`.
+Generic, Multilingual, Omni, Vision Assistant Subagents, and Frontend/Backend cover compatible workstations, DGX Spark, and Jetson Thor. Orin-class Jetson is unsupported. The Lightning compose file (`docker/sidecars/docker-compose.nemotron35-lightning.yaml`), Bolt E4B compose file (`docker/sidecars/docker-compose.nemotron35-bolt-e4b.yaml`), and Omni compose file (`docker/sidecars/docker-compose.nemotron3-omni.yaml`) detect product and compute capability. Speech sidecars live in `docker/sidecars/docker-compose.nemo-speech-cpp.yaml`.
 
 ## Speech GGUFs
 

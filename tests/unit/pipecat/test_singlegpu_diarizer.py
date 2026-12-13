@@ -23,7 +23,10 @@ class SingleGpuDiarizationComposeTest(unittest.TestCase):
         for name in ("nemo-speech-asr-frontend-backend", "nemo-speech-asr-multilingual", "nemo-speech-tts"):
             self.assertNotIn("environment", self.services[name])
         frontend_backend = self.services["nemo-speech-asr-frontend-backend"]
-        self.assertEqual(frontend_backend["profiles"], ["frontend-backend-live/single-gpu"])
+        self.assertEqual(
+            frontend_backend["profiles"],
+            ["frontend-backend-live/single-gpu", "vision-assistant-subagents/single-gpu"],
+        )
 
     def test_asr_and_tts_run_in_separate_services_so_asr_can_scale_to_zero(self) -> None:
         asr_services = ("nemo-speech-asr", "nemo-speech-asr-frontend-backend", "nemo-speech-asr-multilingual")

@@ -31,7 +31,7 @@ Do not use this skill to change `pipeline.py` or migrate Pipecat versions (use `
 - Use `references/configure.md` for `.env`, catalog, setting, or prompt changes. Do not write host-specific vLLM flags into `.env`.
 - Recipe names: `<example>` = cloud NVCF, `<example>/server` = local NIM on a **workstation** (not DGX Spark, not Jetson Thor), `<example>/single-gpu` = local vLLM + NeMo-Speech.cpp. `generic-assistant/server-perf` is a 4-GPU Blackwell workstation load benchmark with a pinned NVFP4 TP2 LLM profile. The browser UI also works with it on WebRTC and WebSocket. Older hardware requires a compatible TP2 profile. Refer to `benchmarking_tools/scaling-perf/README.md`. `generic-assistant/dynamo` and `multilingual-assistant/dynamo` are workstation recipes with the LLM on NVIDIA Dynamo and the Server ASR and TTS NIMs. Refer to `references/recipes.md`.
 - Each Pipecat recipe sets `EXAMPLE_SELECTION` to its own example. To show the example selector in the UI, set `EXAMPLE_SELECTION=all` in `.env` or the shell before `up`. Only the chosen recipe's sidecars start, so the other examples work only when their services are reachable, and `/v1/live` is not served. `generic-assistant/server-perf` always serves `generic-assistant`. Host-native `uv run nva-pipecat` reads `pipecat.selection` in `examples_registry.yaml` instead.
-- Generic, Multilingual, Omni, and Frontend/Backend `/single-gpu` support compatible workstations, DGX Spark, and Jetson Thor. `omni-assistant-subagents/single-gpu` is **not supported on Jetson Thor** (workstation and DGX Spark only). On Thor, that example is cloud-only (`omni-assistant-subagents`). Orin-class Jetson is unsupported (the model does not fit). Do not infer fit from the platform name. Complete memory-fit first. The single-GPU compose files detect product and compute capability. Do not set those by hand.
+- Generic, Multilingual, Omni, Vision Assistant Subagents, and Frontend/Backend `/single-gpu` support compatible workstations, DGX Spark, and Jetson Thor. Orin-class Jetson is unsupported (the model does not fit). Do not infer fit from the platform name. Complete memory-fit first. The single-GPU compose files detect product and compute capability. Do not set those by hand.
 
 ## Auth (Do Not Mix)
 
@@ -68,7 +68,7 @@ Choose **one** recipe from `references/recipes.md`. Hardware only tells you what
 
 - Cloud: needs `NVIDIA_API_KEY`. It is the fallback when local VRAM is not enough.
 - `server`: workstation NIM only. **Not supported on DGX Spark or Jetson Thor.** If the hardware readout is Spark or Thor, do not open `references/server.md`. Use `single-gpu` or cloud. On a workstation: NGC login + `references/server.md`.
-- `single-gpu`: one GPU (workstation, DGX Spark, Jetson Thor). Needs `HF_TOKEN` + `references/single-gpu.md`. Exception: `omni-assistant-subagents/single-gpu` is **not supported on Jetson Thor**. Use cloud.
+- `single-gpu`: one GPU (workstation, DGX Spark, Jetson Thor). Needs `HF_TOKEN` + `references/single-gpu.md`.
 - `dynamo`: Generic and Multilingual only, on a workstation GPU with compute capability 8.9 or newer (Ada, Hopper, Blackwell) and at least 64 GB. **Not supported on DGX Spark or Jetson Thor.** Offer it when the user asks for NVIDIA Dynamo. Needs NGC login + `HF_TOKEN` + the Dynamo row in `references/recipes.md`. The first `up` builds the Dynamo image.
 
 If more than one family is viable, present the options and let the user pick. Auto-select only when a single option is viable (for example no usable GPU → cloud).

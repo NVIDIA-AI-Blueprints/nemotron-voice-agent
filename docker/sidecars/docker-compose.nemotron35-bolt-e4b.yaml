@@ -7,6 +7,7 @@ services:
   nemotron-35-bolt-e4b:
     profiles:
       - nemotron-35-bolt-e4b
+      - vision-assistant-subagents/server
     image: nvcr.io/nim/nvidia/nemotron-3.5-bolt-e4b-4gb:2.1.4
     user: "0:0"
     environment:
@@ -45,6 +46,7 @@ services:
   nemotron-35-bolt-e4b-vllm:
     profiles:
       - nemotron-35-bolt-e4b-single-gpu
+      - vision-assistant-subagents/single-gpu
     image: vllm/vllm-openai:v0.31.0
     pull_policy: if_not_present
     shm_size: 16GB

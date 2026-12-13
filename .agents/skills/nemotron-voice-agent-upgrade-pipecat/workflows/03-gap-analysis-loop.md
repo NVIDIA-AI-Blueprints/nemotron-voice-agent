@@ -11,7 +11,7 @@ spawn agents (1/example + cross-cut) → collect/triage → gaps>0 ? fix & loop 
 Each agent: resolve uncertainty via the `pipecat-docs` MCP (`search_daily_knowledge_sources`) before reporting,
 and cite the `source_url`.
 
-**Per-example** (`generic`, `multilingual`, `omni_assistant`, `omni_assistant_subagents`,
+**Per-example** (`generic`, `multilingual`, `omni_assistant`, `vision_assistant_subagents`,
 `frontend_backend_live`):
 
 > Validate the **{example}** pipeline against the new Pipecat API.
@@ -22,7 +22,7 @@ and cite the `source_url`.
 > fields in `process_frame`/`push_frame`, `FrameProcessor` lifecycle and direction, turn/VAD/smart-turn params,
 > `Pipeline`/`PipelineWorker`/`PipelineParams` args, and transport/serializer/runner arg types.
 > C. Frame & RTVI consumption chains: producer and consumer agree on the new shape, and RTVI matches `clients/pipecat/`.
-> D. Example-specific: `omni_assistant` (smart-turn, user-mute, multimodal), `omni_assistant_subagents` (its
+> D. Example-specific: `omni_assistant` (smart-turn, user-mute, multimodal), `vision_assistant_subagents` (its
 > companion-package symbols resolve to their new home per the change inventory, either the companion API or
 > in-core `pipecat.*`),
 > `multilingual` (processor and ASR/TTS settings), `frontend_backend_live` (turn strategies in `media/turns.py`,
@@ -61,7 +61,7 @@ Deduplicate, classify BREAKING (import/runtime error, wrong behavior) vs NON-BRE
 uv run python -c "import nemotron_voice_agent.pipecat.runtime.server"
 uv run python -c "from nemotron_voice_agent.pipecat.examples.generic import pipeline; from nemotron_voice_agent.pipecat.examples.multilingual import pipeline"
 uv run python -c "from nemotron_voice_agent.pipecat.examples.omni_assistant import pipeline"
-uv run python -c "from nemotron_voice_agent.pipecat.examples.omni_assistant_subagents import pipeline"
+uv run python -c "from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents import pipeline"
 uv run python -c "from nemotron_voice_agent.pipecat.examples.frontend_backend_live import pipeline"
 # Lint (CI parity)
 uv run ruff format --check . && uv run ruff check .
