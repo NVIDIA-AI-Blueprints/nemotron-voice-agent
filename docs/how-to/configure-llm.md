@@ -10,7 +10,7 @@ Models are declared in the root [`services.yaml`](../../services.yaml), and each
 
 ## Models
 
-Five models back the examples. Each is served by the self-hosted Compose service(s) below. Nemotron 3.5 Lightning, Nemotron 3.5 Super VL, Nemotron 3.5 Bolt E4B, and Nemotron 3 Nano Omni are also available from the cloud catalog with no sidecar. The examples use Nemotron 3.5 Super VL as a text LLM. Nemotron 3.5 Bolt 74B is self-hosted on single-GPU hosts only, and the examples use it as a text LLM.
+Five models back the examples. Each is served by the self-hosted Compose service(s) below. Nemotron 3.5 Lightning, Nemotron 3.5 Super VL, Nemotron 3.5 Bolt E4B, and Nemotron 3 Nano Omni are also available from the cloud catalog with no sidecar. Nemotron 3.5 Bolt 74B is self-hosted on single-GPU hosts only. The Vision Assistant Subagents example uses Bolt E4B by default and also supports Bolt 74B, Nemotron 3 Nano Omni, and Super VL with vision inputs.
 
 | Model | Self-hosted compose service | Modelcard |
 |-------|-----------------------------|-----------|
@@ -75,11 +75,11 @@ The `*/single-gpu` vLLM services select the model checkpoint and precision from 
 | Omni on a Blackwell workstation | NVFP4 | Free VRAM minus headroom, capped at `0.90`. Requires at least 24 GiB usable. | Omni + TTS -> `0` |
 | Omni on Ada or Hopper | FP8 | Free VRAM minus headroom, capped at `0.90`. Requires at least 36 GiB usable. | Omni + TTS -> `0` |
 | Omni on Ampere | BF16 | Free VRAM minus headroom, capped at `0.90`. Requires at least 66 GiB usable. | Omni + TTS -> `0` |
-| Super VL on a Blackwell workstation (96 GB class) | Mixed NVFP4/FP8 with MTP, language model only | Free VRAM minus headroom, capped at `0.90`. Requires at least 78 GiB usable. | Super + ASR + TTS -> `0`, Lightning scaled to zero |
-| Super VL on DGX Spark or Jetson Thor | Mixed NVFP4/FP8 with MTP, language model only | Free unified memory minus headroom, capped at `0.75`. Requires at least 78 GiB usable. On Thor, FlashInfer compiles one kernel at a time (`MAX_JOBS=1`) so the compiler does not run out of unified memory after the weights load. | Super + ASR + TTS -> `0`, Lightning scaled to zero |
+| Super VL on a Blackwell workstation (96 GB class) | Mixed NVFP4/FP8 with MTP and vision enabled | Free VRAM minus headroom, capped at `0.90`. Requires at least 78 GiB usable. | Super + ASR + TTS -> `0`, Lightning scaled to zero |
+| Super VL on DGX Spark or Jetson Thor | Mixed NVFP4/FP8 with MTP and vision enabled | Free unified memory minus headroom, capped at `0.75`. Requires at least 78 GiB usable. On Thor, FlashInfer compiles one kernel at a time (`MAX_JOBS=1`) so the compiler does not run out of unified memory after the weights load. | Super + ASR + TTS -> `0`, Lightning scaled to zero |
 | Super VL on single-GPU service on Hopper, Ada, or Ampere | This service requires Blackwell NVFP4. It exits with `Unsupported GPU for Super single-GPU (needs Blackwell NVFP4)` and restarts. | Depends on the supported NIM profile. | Use the Super VL server NIM (`nemotron-35-super-vl`) with a matching profile: 1× H200, 2× H100 80 GB, or 2× A100 80 GB. L40 / L40S (Ada) GPUs have no listed Super VL NIM profile and are not supported for Super VL server deployment. |
-| Bolt 74B on a Blackwell workstation (SM120) | IQ2 with LiLiCorr DFlash, b12x kernels, language model only | Free VRAM minus headroom, capped at `0.90`. Requires at least 32 GiB usable. | Bolt 74B + ASR + TTS -> `0`, Lightning scaled to zero |
-| Bolt 74B on DGX Spark (SM121) | IQ2 with LiLiCorr DFlash, b12x kernels, language model only | Free unified memory minus headroom, capped at `0.75`. Requires at least 32 GiB usable. | Bolt 74B + ASR + TTS -> `0`, Lightning scaled to zero |
+| Bolt 74B on a Blackwell workstation (SM120) | IQ2 with LiLiCorr DFlash, b12x kernels, and vision enabled | Free VRAM minus headroom, capped at `0.90`. Requires at least 32 GiB usable. | Bolt 74B + ASR + TTS -> `0`, Lightning scaled to zero |
+| Bolt 74B on DGX Spark (SM121) | IQ2 with LiLiCorr DFlash, b12x kernels, and vision enabled | Free unified memory minus headroom, capped at `0.75`. Requires at least 32 GiB usable. | Bolt 74B + ASR + TTS -> `0`, Lightning scaled to zero |
 | Bolt 74B on Jetson Thor, Hopper, Ada, Ampere, or Blackwell data center GPUs | The b12x kernels target only SM120 and SM121. It exits with `Unsupported GPU for Bolt single-GPU (needs SM120 or SM121): <name> <cc>` and restarts. | Not supported. | No NIM exists for Bolt 74B. Use Lightning, Super VL, or Bolt E4B instead. |
 | Bolt E4B on a Blackwell GPU | BF16 with NVFP4 DFlash | Free VRAM minus headroom, capped at `0.90`. Requires at least 24 GiB usable. | Bolt E4B + ASR + TTS -> `0`, Lightning scaled to zero |
 | Bolt E4B on DGX Spark or Jetson Thor | BF16 with NVFP4 DFlash | Free unified memory minus headroom, capped at `0.75`. Requires at least 24 GiB usable. On Thor, FlashInfer compiles one kernel at a time (`MAX_JOBS=1`). | Bolt E4B + ASR + TTS -> `0`, Lightning scaled to zero |
@@ -118,7 +118,7 @@ docker compose --profile generic-assistant/single-gpu --profile nemotron-35-supe
 
 Use `multilingual-assistant/*` in place of `generic-assistant/*` for the Multilingual Assistant. On the server recipe, `--scale nvidia-llm=0` is optional and only frees GPU `0` for ASR and TTS. Scaling only applies to that `up`; a later `up` without the flag starts Lightning again. To stop the stack, pass the same `--profile` flags to `down`, without `--scale`, which `down` does not accept.
 
-The single-GPU service downloads the model checkpoint from Hugging Face on first start and requires an `HF_TOKEN`. It loads only the language model (`--language-model-only`), so image input is not served.
+The single-GPU service downloads the model checkpoint from Hugging Face on first start and requires an `HF_TOKEN`. It enables image and video inputs (`--limit-mm-per-prompt '{"video": 1, "image": 1}'`, `--video-pruning-rate 0.5`, and `--media-io-kwargs '{"video": {"fps": 2, "num_frames": 256}}'`).
 
 ### Run Nemotron 3.5 Bolt 74B
 
@@ -132,7 +132,7 @@ docker compose --profile generic-assistant/single-gpu --profile nemotron-35-bolt
 
 Use `multilingual-assistant/single-gpu` in place of `generic-assistant/single-gpu` for the Multilingual Assistant. Scaling only applies to that `up`. A later `up` without the flag starts Lightning again. To stop the stack, pass the same `--profile` flags to `down`, without `--scale`, which `down` does not accept.
 
-The service runs only on Blackwell workstation GPUs (SM120), such as RTX PRO 6000 and RTX PRO 5000, and on DGX Spark (SM121). It downloads the model checkpoint and the LiLiCorr DFlash drafter from Hugging Face on first start and requires an `HF_TOKEN`. It loads only the language model (`--language-model-only`), so image input is not served.
+The service runs only on Blackwell workstation GPUs (SM120), such as RTX PRO 6000 and RTX PRO 5000, and on DGX Spark (SM121). It downloads the model checkpoint and the LiLiCorr DFlash drafter from Hugging Face on first start and requires an `HF_TOKEN`. It enables image and video inputs (`--limit-mm-per-prompt '{"video": 1, "image": 1}'`, `--video-pruning-rate 0.5`, and `--media-io-kwargs '{"video": {"fps": 2, "num_frames": 256}}'`).
 
 ### Run Nemotron 3.5 Bolt E4B
 

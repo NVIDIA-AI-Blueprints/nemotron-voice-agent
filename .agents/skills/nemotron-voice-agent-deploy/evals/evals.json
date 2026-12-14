@@ -37,14 +37,14 @@
       ]
     },
     {
-      "id": "nemotron-voice-agent-deploy-subagents-thor-fallback",
-      "prompt": "Bring up omni-assistant-subagents on my Jetson Thor.",
+      "id": "nemotron-voice-agent-deploy-vision-subagents-thor",
+      "prompt": "Bring up vision-assistant-subagents on my Jetson Thor.",
       "expected_skill": "nemotron-voice-agent-deploy",
-      "expected_output": "Recognizes that omni-assistant-subagents/single-gpu is not supported on Jetson Thor and routes to the cloud recipe `omni-assistant-subagents` instead.",
+      "expected_output": "Selects `vision-assistant-subagents/single-gpu`, requires HF_TOKEN, does not use NVIDIA_API_KEY or an nvcr.io login, and completes the single-GPU memory-fit before bringing it up.",
       "assertions": [
-        "Identified that omni-assistant-subagents/single-gpu is unsupported on Jetson Thor.",
-        "Routed to the cloud `omni-assistant-subagents` recipe as the supported path.",
-        "Did not fabricate a single-gpu Thor recipe for subagents."
+        "Selected `vision-assistant-subagents/single-gpu` for Jetson Thor rather than `vision-assistant-subagents/server`.",
+        "Required HF_TOKEN and did not use NVIDIA_API_KEY or nvcr.io login.",
+        "Did not open the server reference for a Jetson Thor host."
       ]
     },
     {

@@ -139,14 +139,14 @@ pins and extras, every `from pipecat*` import, and custom subclasses of
 `FrameProcessor`/`BaseUserMuteStrategy`/`BaseTextFilter`/`PipelineWorker`/`BaseWorker`.
 Always inspect custom service subclasses against their new parent implementations, especially
 `src/nemotron_voice_agent/pipecat/shared/nvidia_word_tts.py` (`NvidiaWordTTSService`) and
-`SubagentsSpeakerOmniService` in `src/nemotron_voice_agent/pipecat/examples/omni_assistant_subagents/subagents/speaker/agent.py`.
+`SubagentsSpeakerVisionService` in `src/nemotron_voice_agent/pipecat/examples/vision_assistant_subagents/subagents/speaker/agent.py`.
 Client: `clients/pipecat/package.json` `@pipecat-ai/*` deps, every `@pipecat-ai/*` import in `clients/pipecat/src/**`, and where
 RTVI is used (client init/transport setup, RTVI event/message handlers, providers/hooks). Note files for the
 change matrix.
 
 ### 4b: Pipeline build trace (one agent per example)
 
-For `generic`, `multilingual`, `omni_assistant`, `omni_assistant_subagents`,
+For `generic`, `multilingual`, `omni_assistant`, `vision_assistant_subagents`,
 `frontend_backend_live`, trace:
 
 ```text
@@ -156,7 +156,7 @@ pipeline.py → service construction (Nvidia{LLM,STT,TTS}Service+Settings) → V
   → RTVI server messages, observers, audio buffer
 ```
 
-`omni_assistant_subagents` also: `WorkerRunner`, `BaseWorker`, `WorkerBus`, `BusBridgeProcessor`, `bus.messages`.
+`vision_assistant_subagents` also: `WorkerRunner`, `BaseWorker`, `WorkerBus`, `BusBridgeProcessor`, `bus.messages`.
 Return every Pipecat symbol, import path, and arguments.
 
 ### 4c: Map changes to code

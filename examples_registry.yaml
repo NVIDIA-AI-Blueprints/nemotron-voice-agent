@@ -72,15 +72,16 @@ pipecat:
         prompt: [generic_omni_assistant]
       bot: nemotron_voice_agent.pipecat.examples.omni_assistant.pipeline:bot
 
-    omni-assistant-subagents:
-      label: Nemotron Omni Assistant Subagents
+    vision-assistant-subagents:
+      label: Vision Assistant Subagents
       services:
-        llm: [nemotron-omni-nvfp4]
+        llm: [nemotron-bolt-4b, nemotron-bolt-74b, nemotron-omni-nvfp4, nemotron-super]
+        asr: [nemotron-asr-streaming-english]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
       capabilities: [attachments, webcam]
       defaults:
-        prompt: [omni_subagents_assistant]
-      bot: nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.pipeline:bot
+        prompt: [vision_subagents_assistant]
+      bot: nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.pipeline:bot
 
     frontend-backend-live:
       label: Frontend Backend Live

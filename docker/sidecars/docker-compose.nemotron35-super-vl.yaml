@@ -72,7 +72,9 @@ services:
           --max-model-len 32768
           --max-num-seqs 8
           --trust-remote-code
-          --language-model-only
+          --limit-mm-per-prompt '{"video": 1, "image": 1}'
+          --video-pruning-rate 0.5
+          --media-io-kwargs '{"video": {"fps": 2, "num_frames": 256}}'
           --enable-auto-tool-choice
           --tool-call-parser qwen3_coder
           --reasoning-parser nemotron_v3

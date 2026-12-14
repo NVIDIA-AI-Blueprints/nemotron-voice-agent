@@ -41,7 +41,9 @@ services:
 
   nemo-speech-asr-frontend-backend:
     <<: *nemo-speech
-    profiles: [frontend-backend-live/single-gpu]
+    profiles:
+      - frontend-backend-live/single-gpu
+      - vision-assistant-subagents/single-gpu
     ports:
       - "50052:50052"
     command:
@@ -78,7 +80,7 @@ services:
       - multilingual-assistant/single-gpu
       - frontend-backend-live/single-gpu
       - omni-assistant/single-gpu
-      - omni-assistant-subagents/single-gpu
+      - vision-assistant-subagents/single-gpu
     command:
       - --tts.magpie-model=/models/magpie-tts/magpie_tts_multilingual_357m.v2607.f16.gguf
       - --tts.codec-model=/models/nano-codec/nemo_nano_codec_22khz_1.89kbps_21.5fps.decoder.f16.gguf

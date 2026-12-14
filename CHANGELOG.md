@@ -11,10 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Browser UI with several workers.** The browser UI now works with multiple server workers on both WebRTC and WebSocket.
+- **Vision Assistant Subagents.** A cascaded multi-agent vision example (`vision-assistant-subagents`) supporting live webcam vision, uploaded image/audio/video analysis, and reasoning escalation across Cloud, Server, and Single GPU (including Jetson Thor). Defaults to Nemotron 3.5 Bolt E4B and enables vision support for Nemotron 3.5 Bolt 74B, Nemotron 3.5 Super VL, and Nemotron 3 Nano Omni.
 
 ### Removed
 
 - **Old session start and upload endpoints.** `POST /api/start`, the HTTP upload routes and `WS /api/ws?session_id=` are gone. Custom clients should call `POST /api/session-config` and connect with the ticket it returns, and send uploads as RTVI `upload-*` messages over the open connection.
+- **Omni Assistant Subagents (`omni-assistant-subagents`).** Replaced by `vision-assistant-subagents`; `omni-assistant` remains available.
 
 ### Changed
 

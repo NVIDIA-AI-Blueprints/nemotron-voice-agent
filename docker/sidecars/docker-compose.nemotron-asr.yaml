@@ -40,6 +40,7 @@ services:
       - generic-assistant/server
       - generic-assistant/dynamo
       - frontend-backend-live/server
+      - vision-assistant-subagents/server
     environment:
       <<: *nemotron-asr-env
       NIM_TAGS_SELECTOR: type=en-US,mode=str

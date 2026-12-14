@@ -11,7 +11,7 @@ name: nemotron-voice-agent
 #   generic-assistant            Cascaded ASR + LLM + TTS Pipeline (Generic Assistant)
 #   multilingual-assistant       Cascaded Multilingual ASR + LLM + TTS Pipeline (Multilingual Assistant)
 #   omni-assistant               Cascaded Omni LLM + TTS Pipeline (Omni Assistant)
-#   omni-assistant-subagents     Cascaded Omni LLM + TTS Pipeline (Omni Assistant Subagents)
+#   vision-assistant-subagents   Cascaded ASR + VLM + TTS Multi-Agent Pipeline (Vision Assistant Subagents)
 #   frontend-backend-live        Cascaded Frontend/Backend Live Pipeline (Bluebird Cafe)
 #   generic-assistant-livekit    Generic Assistant on LiveKit Agents
 #
@@ -27,7 +27,7 @@ name: nemotron-voice-agent
 #   docker compose --profile generic-assistant up
 #   docker compose --profile multilingual-assistant up
 #   docker compose --profile omni-assistant up
-#   docker compose --profile omni-assistant-subagents up
+#   docker compose --profile vision-assistant-subagents up
 #   docker compose --profile frontend-backend-live up
 #   docker compose --profile generic-assistant-livekit up
 #
@@ -41,8 +41,8 @@ name: nemotron-voice-agent
 #   docker compose --profile multilingual-assistant/dynamo up
 #   docker compose --profile omni-assistant/server up
 #   docker compose --profile omni-assistant/single-gpu up
-#   docker compose --profile omni-assistant-subagents/server up
-#   docker compose --profile omni-assistant-subagents/single-gpu up
+#   docker compose --profile vision-assistant-subagents/server up
+#   docker compose --profile vision-assistant-subagents/single-gpu up
 #   docker compose --profile frontend-backend-live/server up
 #   docker compose --profile frontend-backend-live/single-gpu up
 #   docker compose --profile generic-assistant-livekit/server up

@@ -855,7 +855,10 @@ class RepositoryCatalogTests(unittest.TestCase):
             with self.subTest(recipe=recipe):
                 entry = catalog[recipe]["llm"]["nemotron-bolt-4b"]
                 self.assertEqual(urlparse(entry["base_url"]).hostname, service)
-                self.assertEqual(compose["services"][service]["profiles"], [profile])
+                self.assertEqual(
+                    compose["services"][service]["profiles"],
+                    [profile, f"vision-assistant-subagents/{recipe}"],
+                )
         self.assertEqual(
             urlparse(catalog["single-gpu"]["llm"]["nemotron-bolt-4b"]["streaming_url"]).hostname,
             "nemotron-35-bolt-e4b-vllm",

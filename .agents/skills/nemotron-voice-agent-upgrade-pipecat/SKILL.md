@@ -70,12 +70,12 @@ signatures, trust the actual installed or new source. Use the MCP for intent and
   the installed package and new source. Pipecat reorganizes its module tree between versions.
 - **Generic**: works for any transition. Discover changes and hardcode nothing.
 - **Examples are the unit of work**: 5 examples (`generic`, `multilingual`, `omni_assistant`,
-  `omni_assistant_subagents`, `frontend_backend_live`), each with its own `pipeline.py`. One
+  `vision_assistant_subagents`, `frontend_backend_live`), each with its own `pipeline.py`. One
   agent per example + one cross-cutting agent for `src/nemotron_voice_agent/pipecat/shared/` and `src/nemotron_voice_agent/pipecat/runtime/server.py`.
 - **Custom service subclasses require parent-API review**: explicitly inspect
-  `src/nemotron_voice_agent/pipecat/shared/nvidia_word_tts.py` (`NvidiaWordTTSService`) and `SubagentsSpeakerOmniService` in
-  `src/nemotron_voice_agent/pipecat/examples/omni_assistant_subagents/subagents/speaker/agent.py`, which subclasses Pipecat's
-  `NvidiaOmniLLMService`. Diff their upstream parent services before validating overrides, lifecycle methods,
+  `src/nemotron_voice_agent/pipecat/shared/nvidia_word_tts.py` (`NvidiaWordTTSService`) and `SubagentsSpeakerVisionService` in
+  `src/nemotron_voice_agent/pipecat/examples/vision_assistant_subagents/subagents/speaker/agent.py`, which subclasses Pipecat's
+  `NvidiaLLMService`. Diff their upstream parent services before validating overrides, lifecycle methods,
   settings, frames, and private compatibility contracts.
 - **Server + client move together (RTVI contract)**: the RTVI wire protocol couples the Python server to the
   `@pipecat-ai/*` client packages, so they must be upgraded in lockstep. Bump `clients/pipecat/package.json` to versions

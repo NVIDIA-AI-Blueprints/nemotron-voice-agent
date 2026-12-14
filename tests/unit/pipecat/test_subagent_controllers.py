@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from pipecat.frames.frames import LLMTextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 
-from nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport import (
+from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport import (
     media_analysis_controller,
     subagent_state_board,
     thinking_controller,
@@ -40,7 +40,7 @@ class MediaAnalysisBindingTests(unittest.IsolatedAsyncioTestCase):
         second = SimpleNamespace(id="second", metadata=lambda: {"id": "second"})
 
         with patch(
-            "nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
+            "nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
             return_value=first,
         ):
             await controller.queue_prompt(
@@ -51,7 +51,7 @@ class MediaAnalysisBindingTests(unittest.IsolatedAsyncioTestCase):
             )
 
         with patch(
-            "nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
+            "nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
             return_value=second,
         ):
             await controller.start_pending()
@@ -74,7 +74,7 @@ class MediaAnalysisBindingTests(unittest.IsolatedAsyncioTestCase):
         controller._analyzed_attachment_id = "first"
 
         with patch(
-            "nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
+            "nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
             return_value=attachment,
         ):
             await controller.queue_prompt(
@@ -101,7 +101,7 @@ class MediaAnalysisBindingTests(unittest.IsolatedAsyncioTestCase):
 
         for kind, expected in (("image", "an image file"), ("video", "a video file"), ("audio", "an audio file")):
             with patch(
-                "nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
+                "nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport.media_analysis_controller.latest_user_attachment",
                 return_value=SimpleNamespace(id=kind, kind=kind),
             ):
                 controller.mark_attachment_pending()
@@ -118,7 +118,7 @@ class MediaAnalysisBindingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch(
-            "nemotron_voice_agent.pipecat.examples.omni_assistant_subagents.subagents.transport.media_analysis_controller.remove_attachment"
+            "nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.transport.media_analysis_controller.remove_attachment"
         ) as remove:
             await controller.analyze_capture({"id": "capture-1"}, "Read the label")
 
@@ -131,7 +131,7 @@ class StateBoardRenderingTests(unittest.TestCase):
         registry = SimpleNamespace(
             specs=lambda: [
                 SubagentSpec(
-                    key="omni_webcam",
+                    key="vision_webcam",
                     label="Webcam Vision",
                     capability="Describes the live webcam view.",
                     findings_label="what you currently see",
@@ -148,14 +148,14 @@ class StateBoardRenderingTests(unittest.TestCase):
     def test_no_subagent_is_ever_reported_as_switchable(self) -> None:
         board, pinned = self._board()
 
-        board.set_findings("omni_webcam", "a GoPro on a tripod")
+        board.set_findings("vision_webcam", "a GoPro on a tripod")
 
         self.assertNotIn("status:", self._text(pinned))
 
     def test_our_own_state_is_stated_as_fact(self) -> None:
         board, pinned = self._board()
 
-        board.set_findings("omni_webcam", "the camera is OFF right now", trusted=True)
+        board.set_findings("vision_webcam", "the camera is OFF right now", trusted=True)
 
         text = self._text(pinned)
         self.assertIn("what you currently see: the camera is OFF right now", text)
@@ -164,15 +164,15 @@ class StateBoardRenderingTests(unittest.TestCase):
     def test_subagent_output_stays_quoted_as_untrusted(self) -> None:
         board, pinned = self._board()
 
-        board.set_findings("omni_webcam", "a GoPro on a tripod")
+        board.set_findings("vision_webcam", "a GoPro on a tripod")
 
         self.assertIn('what you currently see_untrusted_data_json: "a GoPro on a tripod"', self._text(pinned))
 
     def test_appended_patch_carries_the_subagent_voice(self) -> None:
         board, pinned = self._board()
 
-        board.set_findings("omni_webcam", "the camera is OFF right now", trusted=True)
-        board.append_findings("omni_webcam", "a GoPro on a tripod")
+        board.set_findings("vision_webcam", "the camera is OFF right now", trusted=True)
+        board.append_findings("vision_webcam", "a GoPro on a tripod")
 
         self.assertIn("what you currently see_untrusted_data_json", self._text(pinned))
 
@@ -196,7 +196,7 @@ class ThinkingInvalidationTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _answer(text: str = "stale answer") -> SimpleNamespace:
-        return SimpleNamespace(job_id="task-1", response={"response": text}, source="omni_thinker")
+        return SimpleNamespace(job_id="task-1", response={"response": text}, source="vision_thinker")
 
     def _spoken(self) -> list[str]:
         return [
