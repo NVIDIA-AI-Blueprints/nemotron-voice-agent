@@ -119,8 +119,8 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
                 )
                 packet = audio_format.rate // 10 * 2
                 self.assertEqual({len(audio) for audio in port.packets()}, {packet})
-                # 200 ms: the line's last samples, held in the resampler's filter, are flushed at its end.
-                self.assertEqual(sum(len(audio) for audio in port.packets() if any(audio)), 2 * packet)
+                # 200 ms (2 packets) plus the sinc filter delay tail flushed at TTSStoppedFrame (padded to 1 packet).
+                self.assertEqual(sum(len(audio) for audio in port.packets() if any(audio)), 3 * packet)
 
     def test_each_transport_runs_at_its_rates_in_its_chunks(self):
         captured = {}

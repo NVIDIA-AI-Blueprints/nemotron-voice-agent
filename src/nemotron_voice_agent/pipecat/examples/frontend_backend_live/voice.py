@@ -2430,6 +2430,7 @@ class Voice:
     ) -> None:
         """Hear each assistant turn's end, the caller's idle spells, and the talker's errors in the pipeline."""
         playout: ContextVar[Playback | None] = ContextVar("playout", default=None)
+        interrupted_playout: Playback | None = None
 
         @user.event_handler("on_before_push_frame")
         async def before_caller_turn(_, frame):
@@ -2439,12 +2440,16 @@ class Voice:
 
         @assistant.event_handler("on_before_process_frame")
         async def identify_playout(_, frame):
+            nonlocal interrupted_playout
             # Pipecat runs its turn callback in a task that inherits this frame's playback.
-            playout.set(frame.metadata.get(PLAYBACK_KEY))
+            playback = frame.metadata.get(PLAYBACK_KEY)
+            playout.set(playback)
+            if isinstance(frame, InterruptionFrame) and playback is not None:
+                interrupted_playout = playback
 
         @assistant.event_handler("on_before_push_frame")
         async def bind_playback(aggregator, frame):
-            playback = playout.get()
+            playback = playout.get() or interrupted_playout
             if isinstance(frame, LLMContextAssistantTimestampFrame) and playback is not None:
                 # Pipecat has appended the assistant aggregation before emitting its timestamp.
                 message = next(
@@ -2459,15 +2464,28 @@ class Voice:
 
         @assistant.event_handler("on_assistant_turn_stopped")
         async def on_assistant_turn_stopped(aggregator, message):
+            nonlocal interrupted_playout
             playback = playout.get()
+            if playback is None and message.interrupted:
+                playback, interrupted_playout = interrupted_playout, None
+            elif playback is interrupted_playout:
+                interrupted_playout = None
             if playback is not None and self.spoken.played(playback, message.content) and message.interrupted:
                 self._mark_cut(aggregator.context, message.content)
             self.bound()
 
         @assistant.event_handler("on_after_process_frame")
-        async def settle_playout_without_transcript(_, frame):
+        async def settle_playout_without_transcript(aggregator, frame):
+            nonlocal interrupted_playout
+            # An interruption with an open Pipecat turn queues _AssistantTurnInterruptedFrame
+            # behind any pending text frames; wait for on_assistant_turn_stopped instead of
+            # settling early with an empty transcript.
+            if isinstance(frame, InterruptionFrame) and getattr(aggregator, "_assistant_turn_interrupted", False):
+                return
             # A boundary with no open Pipecat turn has no callback. Give a queued callback first claim.
             if (playback := frame.metadata.pop(PLAYBACK_KEY, None)) is not None:
+                if playback is interrupted_playout:
+                    interrupted_playout = None
                 asyncio.get_running_loop().call_soon(self.spoken.played, playback, "")
 
         @user.event_handler("on_user_turn_idle")

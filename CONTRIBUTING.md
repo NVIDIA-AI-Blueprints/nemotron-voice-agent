@@ -18,6 +18,14 @@ Use the following workflow for code and documentation contributions:
 6. Sign off every commit to certify the [Developer Certificate of Origin
    (DCO)](#developer-certificate-of-origin-dco) by using `git commit -s`.
 
+## Model Contributions
+
+We only accept **open-source / open-weights models** in this repository (including
+LLM, ASR, TTS, and omni/multimodal models). Contributions adding proprietary or
+closed-weight models will not be accepted. Contributed models must have publicly
+accessible weights under a permissive or open-weights license compatible with
+self-hosted deployment.
+
 ## Developer Certificate of Origin (DCO)
 
 For third-party (external) contributions to the NVIDIA project code, we require a

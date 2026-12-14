@@ -51,7 +51,7 @@ class SerializerTests(unittest.IsolatedAsyncioTestCase):
         return heard
 
     async def test_caller_audio_becomes_frames_at_the_frontends_rate(self):
-        # The resampler holds a little audio back (none at 16 kHz), and a pause drops none of it.
+        # SincStreamAudioResampler keeps pace with its input, and a pause drops none of it.
         for name, audio_format in FORMATS.items():
             with self.subTest(name):
                 steady, paused = await self.heard(audio_format, 30), await self.heard(audio_format, 30, pause_at=10)
@@ -59,7 +59,7 @@ class SerializerTests(unittest.IsolatedAsyncioTestCase):
                 held = [want - got for want, got in zip(sent, steady, strict=True)]
                 self.assertEqual(paused, steady)
                 self.assertTrue(all(0 <= samples <= AUDIO_IN_RATE * 120 // 1000 for samples in held), held)
-                self.assertEqual(held[-1] == 0, audio_format.rate == AUDIO_IN_RATE)
+                self.assertEqual(held[-1], 0)
 
     async def test_every_other_frame_goes_to_the_socket_as_no_frame(self):
         serialize, socket, port = serializer(FORMATS["pcm 24 kHz"])

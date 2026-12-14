@@ -122,7 +122,9 @@ async def speak(*sentences, chunk_ms=200, cut=False, rejected=(), blocked=0, out
             await output.queue_frame(EndWorkerFrame())
 
     @assistant.event_handler("on_after_process_frame")
-    async def settle_playout_without_transcript(_, frame):
+    async def settle_playout_without_transcript(aggregator, frame):
+        if isinstance(frame, InterruptionFrame) and getattr(aggregator, "_assistant_turn_interrupted", False):
+            return
         if playback := frame.metadata.get(PLAYBACK_KEY):
             asyncio.get_running_loop().call_soon(spoken.played, playback, "")
 

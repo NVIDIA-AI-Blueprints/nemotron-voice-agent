@@ -185,7 +185,9 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(isinstance(frame, TTSStartedFrame) for frame in down), 1)
         end = next(i for i, frame in enumerate(down) if isinstance(frame, LLMFullResponseEndFrame))
         texts = [(i, frame.text) for i, frame in enumerate(down) if isinstance(frame, TTSTextFrame)]
-        self.assertEqual([text for i, text in texts if i < end], ["One.", "Two."])
+        # Pipecat 1.16+ drops text from the initial context that timed out with no audio ("One."),
+        # then releases the reopened context's text ("Two.") after its audio finishes.
+        self.assertEqual([text for i, text in texts if i < end], ["Two."])
         self.assertGreater(texts[-1][0], audio[-1])
 
 

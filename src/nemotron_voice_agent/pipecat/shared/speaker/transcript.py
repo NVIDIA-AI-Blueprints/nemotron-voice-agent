@@ -263,7 +263,7 @@ class SpeakerDiarizationProcessor(FrameProcessor):
             is_final = isinstance(frame, TranscriptionFrame)
             await self._publish_interim("" if is_final else frame.text.strip(), frame.timestamp)
             mapped_speaker = getattr(frame, "nvidia_speaker_tag", None)
-            native_speaker = _numeric_speaker_tag(frame.user_id) if is_final else None
+            native_speaker = _native_speaker_tag(frame) if is_final else None
             if mapped_speaker is None and native_speaker is not None:
                 mapped_speaker = self._number_speakers([(native_speaker, frame.text)])[0][0]
             runs = (
@@ -369,8 +369,19 @@ class SpeakerDiarizationProcessor(FrameProcessor):
             self.last_final_speaker_id = speaker_id
 
 
+def _native_speaker_tag(frame: InterimTranscriptionFrame | TranscriptionFrame) -> int | None:
+    """Return Pipecat's native per-speaker tag from ``frame.speaker`` or legacy ``frame.user_id``."""
+    speaker = getattr(frame, "speaker", None)
+    if speaker is not None:
+        tag = _numeric_speaker_tag(getattr(speaker, "label", None))
+        if tag is not None:
+            return tag
+        return _numeric_speaker_tag(getattr(speaker, "number", None))
+    return _numeric_speaker_tag(frame.user_id)
+
+
 def _numeric_speaker_tag(user_id: object) -> int | None:
-    """Return Pipecat's native per-speaker tag when ``user_id`` is numeric."""
+    """Return a numeric speaker tag when ``user_id`` or ``speaker.label`` is numeric."""
     if isinstance(user_id, bool):
         return None
     if isinstance(user_id, int):
@@ -401,6 +412,7 @@ def _copy_transcription_frame(
         "timestamp": frame.timestamp,
         "language": frame.language,
         "result": frame.result,
+        "speaker": getattr(frame, "speaker", None),
     }
     if isinstance(frame, TranscriptionFrame):
         copied = TranscriptionFrame(**common, finalized=frame.finalized)

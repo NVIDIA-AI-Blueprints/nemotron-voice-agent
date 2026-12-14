@@ -52,7 +52,7 @@ class PlaybackOutput(BaseOutputTransport):
     def __init__(self, *args, **kwargs):
         """Keep incomplete PCM packets and the resampler before the transport."""
         super().__init__(*args, **kwargs)
-        self._pcm_resampler = create_stream_resampler(clear_after_secs=None)
+        self._pcm_resampler = create_stream_resampler()
         self._pcm_rate: int | None = None
         self._pcm_source: OutputAudioRawFrame | None = None
         self._pcm_remainder = b""
@@ -78,7 +78,7 @@ class PlaybackOutput(BaseOutputTransport):
         if self._pcm_rate is not None and self._pcm_rate != frame.sample_rate:
             if self._pcm_source is not None:
                 await self._queue_packets(self._pcm_source, await self._pcm_resampler.flush())
-            self._pcm_resampler = create_stream_resampler(clear_after_secs=None)
+            self._pcm_resampler = create_stream_resampler()
         self._pcm_rate = frame.sample_rate
         self._pcm_source = frame
         pcm = await self._pcm_resampler.resample(frame.audio, frame.sample_rate, self.sample_rate)

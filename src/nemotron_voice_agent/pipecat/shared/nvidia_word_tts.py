@@ -115,8 +115,15 @@ class _MagpieWordCommitSequencer(AggregatedFrameSequencer):
         """Commit Magpie ``word`` text with IFS=False (inject spaces)."""
         return super().process_word(word, pts, context_id, False)
 
-    def force_complete(self, context_id: str, last_word_pts: int) -> list[Frame]:
+    def force_complete(
+        self,
+        context_id: str,
+        last_word_pts: int,
+        *,
+        emit_remaining: bool = True,
+    ) -> list[Frame]:
         """Finish a context's slots without committing unspoken remainder."""
+        del emit_remaining
         if self._streaming:
             super()._discard_buffered_words(context_id)
         for slot in self._slots:

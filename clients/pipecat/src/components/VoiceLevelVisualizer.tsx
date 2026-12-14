@@ -91,7 +91,7 @@ export function VoiceLevelVisualizer({
   const track = usePipecatClientMediaTrack("audio", participantType);
 
   useRTVIClientEvent(
-    RTVIEvent.RemoteAudioLevel,
+    RTVIEvent.ClientBotAudioLevel,
     useCallback((rawLevel: number) => {
       setRemoteLevel(normalizeRemoteAudioLevel(rawLevel));
     }, [])
