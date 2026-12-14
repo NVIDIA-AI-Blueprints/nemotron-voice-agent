@@ -16,7 +16,7 @@ applies to the Pipecat Generic Assistant (`nva-pipecat`).
   speaker count with `speaker_diarization_max_speakers` (`8` for Nemotron ASR
   Streaming). The UI shows it but does not change it.
 - For `*/server` deployments, the Compose ASR services run the public
-  `nvcr.io/nim/nvidia/nemotron-asr-streaming:1.4.0` NIM, which tags up to eight
+  `nvcr.io/nim/nvidia/nemotron-asr-streaming:1.5.0` NIM, which tags up to eight
   speakers.
 - For `generic-assistant/single-gpu`, download the diarization and VAD models
   first. Refer to [Deployment Steps](../01-getting-started.md#deployment-steps).

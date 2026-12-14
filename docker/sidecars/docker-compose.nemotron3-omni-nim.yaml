@@ -3,7 +3,7 @@ services:
   nvidia-llm-omni:
     profiles:
       - omni-assistant/server
-    image: nvcr.io/nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:2.0.4-variant
+    image: nvcr.io/nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:2.1.7
     ipc: host
     shm_size: 32GB
     environment:
