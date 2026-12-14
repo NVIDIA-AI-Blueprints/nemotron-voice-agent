@@ -44,7 +44,7 @@ services:
       - "9201:9001"
     profiles:
       - parakeet-ctc-asr
-    image: nvcr.io/nim/nvidia/parakeet-1-1b-ctc-en-us:1.5.3
+    image: nvcr.io/nim/nvidia/parakeet-1-1b-ctc-en-us:1.6.4
 
   parakeet-rnnt-asr:
     <<: *parakeet-asr-base

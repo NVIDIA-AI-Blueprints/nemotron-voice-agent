@@ -75,5 +75,34 @@ services:
         aliases:
           - magpie-multilingual-tts-service
 
+  # Magpie TTS Zeroshot ships as model profiles inside magpie-tts-multilingual.
+  # Access is restricted on NGC. Apply for access before pulling the zeroshot profiles.
+  # Opt-in alternate: publishes its own host ports (50351/9200) so it can run beside
+  # Magpie Multilingual when the GPU has room:
+  #   docker compose --profile <recipe>/server --profile magpie-zeroshot-tts up -d
+  magpie-zeroshot-tts-service:
+    <<: *magpie-multilingual-tts-service-base
+    profiles:
+      - magpie-zeroshot-tts
+    environment:
+      <<: *magpie-multilingual-tts-service-env
+      # batch_size=8 (~13.06 GB GPU / ~4.00 GB CPU). Use batch_size=32 (~41.30 GB GPU /
+      # ~7.08 GB CPU) only on a dedicated GPU.
+      NIM_TAGS_SELECTOR: name=magpie-tts-zeroshot,batch_size=8
+    ports:
+      - "50351:50051"
+      - "9200:9000"
+    volumes:
+      - magpie_zeroshot_tts_cache:/opt/nim/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            # ~13.06 GB VRAM at batch_size=8. Edit device_ids for a second GPU.
+            - driver: nvidia
+              device_ids: ['0']
+              capabilities: [gpu]
+
 volumes:
   tts_cache:
+  magpie_zeroshot_tts_cache:

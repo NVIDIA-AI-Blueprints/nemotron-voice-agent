@@ -16,7 +16,6 @@ include:
   - path: ../sidecars/docker-compose.parakeet-asr.yaml
   - path: ../sidecars/docker-compose.magpie-tts.yaml
   - path: ../sidecars/docker-compose.chatterbox-tts.yaml
-  - path: ../sidecars/docker-compose.magpie-zeroshot-tts.yaml
   - path: ../sidecars/docker-compose.nemotron3-omni.yaml
   - path: ../sidecars/docker-compose.nemo-speech-cpp.yaml
   - path: ../sidecars/docker-compose.coturn.yaml

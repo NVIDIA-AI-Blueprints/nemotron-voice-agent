@@ -238,7 +238,7 @@ For standard `*/server`, inspect the image on its visible LLM GPU:
 ```bash
 docker run --rm --gpus '"device=0"' \
   -e NGC_API_KEY="$NVIDIA_API_KEY" \
-  nvcr.io/nim/nvidia/nemotron-3.5-lightning-30b-a3b:2.1.4 \
+  nvcr.io/nim/nvidia/nemotron-3.5-lightning-30b-a3b:2.1.7 \
   list-model-profiles
 ```
 
@@ -247,7 +247,7 @@ For `server-perf`, inspect the same image with its TP2 GPU assignment:
 ```bash
 docker run --rm --gpus '"device=2,3"' \
   -e NGC_API_KEY="$NVIDIA_API_KEY" \
-  nvcr.io/nim/nvidia/nemotron-3.5-lightning-30b-a3b:2.1.4 \
+  nvcr.io/nim/nvidia/nemotron-3.5-lightning-30b-a3b:2.1.7 \
   list-model-profiles
 ```
 
@@ -256,7 +256,7 @@ For an Omni `*/server` deployment, use its checked-in image and visible GPU:
 ```bash
 docker run --rm --gpus '"device=0"' \
   -e NGC_API_KEY="$NVIDIA_API_KEY" \
-  nvcr.io/nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:2.0.4-variant \
+  nvcr.io/nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:2.1.7 \
   list-model-profiles
 ```
 

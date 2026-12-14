@@ -9,7 +9,7 @@ TTS services are declared in the root [`services.yaml`](../../services.yaml), an
 | Model | Catalog key | Self-hosted compose service | Modelcard |
 |-------|-------------|-----------------------------|-----------|
 | **Magpie TTS Multilingual**: default, streaming multilingual TTS with per-language voices | `magpie-multilingual-tts` | [`docker-compose.magpie-tts.yaml`](../../docker/sidecars/docker-compose.magpie-tts.yaml) | [model card](https://build.nvidia.com/nvidia/magpie-tts-multilingual/modelcard) |
-| **Magpie TTS Zeroshot**: multilingual streaming TTS that supports zero-shot voice cloning and includes built-in female and male voices | `magpie-zeroshot-tts` | [`docker-compose.magpie-zeroshot-tts.yaml`](../../docker/sidecars/docker-compose.magpie-zeroshot-tts.yaml) | [model card](https://build.nvidia.com/nvidia/magpie-tts-zeroshot/modelcard) |
+| **Magpie TTS Zeroshot**: multilingual streaming TTS that supports zero-shot voice cloning and includes built-in female and male voices | `magpie-zeroshot-tts` | [`docker-compose.magpie-tts.yaml`](../../docker/sidecars/docker-compose.magpie-tts.yaml) | [model card](https://build.nvidia.com/nvidia/magpie-tts-zeroshot/modelcard) |
 | **Chatterbox TTS Multilingual**: alternate streaming multilingual TTS | `chatterbox-multilingual-tts` | [`docker-compose.chatterbox-tts.yaml`](../../docker/sidecars/docker-compose.chatterbox-tts.yaml) | [model card](https://build.nvidia.com/resembleai/chatterbox-multilingual-tts/modelcard) |
 
 > Magpie Multilingual is the registry default and the TTS sidecar started by local recipes. Chatterbox and Magpie Zeroshot are opt-in: select their catalog key in the Services tab (or move it to the front of the example's `services.tts` in [`examples_registry.yaml`](../../examples_registry.yaml)). For local NIM, also enable the matching Compose profile (see [Hardware requirements](#hardware-requirements-and-deployment-configs)).
@@ -45,7 +45,7 @@ TTS runs one of these ways, and the repo wires the right one per profile:
   | Alternate | Compose profile | Catalog key | Compose file |
   |-----------|-----------------|-------------|--------------|
   | Chatterbox | `chatterbox-tts` | `chatterbox-multilingual-tts` | [`docker-compose.chatterbox-tts.yaml`](../../docker/sidecars/docker-compose.chatterbox-tts.yaml) |
-  | Magpie Zeroshot | `magpie-zeroshot-tts` | `magpie-zeroshot-tts` | [`docker-compose.magpie-zeroshot-tts.yaml`](../../docker/sidecars/docker-compose.magpie-zeroshot-tts.yaml) |
+  | Magpie Zeroshot | `magpie-zeroshot-tts` | `magpie-zeroshot-tts` | [`docker-compose.magpie-tts.yaml`](../../docker/sidecars/docker-compose.magpie-tts.yaml) |
 
   ```bash
   # Example: Magpie Zeroshot on the server recipe (same pattern for Chatterbox)
@@ -55,7 +55,7 @@ TTS runs one of these ways, and the repo wires the right one per profile:
 
   Then select the matching catalog key in the Services tab (or move it to the front of the example's `services.tts`). To stop the opt-in sidecar, run `docker compose --profile <profile> stop <service>`.
 
-  Magpie Zeroshot NGC access is restricted — apply at the [Magpie TTS Zeroshot NGC page](https://catalog.ngc.nvidia.com/orgs/nim/teams/nvidia/containers/magpie-tts-zeroshot). For audio-prompt cloning, see [Voice cloning / zero-shot](#voice-cloning--zero-shot).
+  Magpie TTS Zeroshot ships as model profiles inside the `magpie-tts-multilingual` container (`NIM_TAGS_SELECTOR=name=magpie-tts-zeroshot,batch_size=8`). Access to the zeroshot profiles is restricted on NGC. Refer to [Voice cloning / zero-shot](#voice-cloning--zero-shot) for audio-prompt cloning.
 - **NeMo-Speech.cpp (single GPU, including Jetson Thor)**: on `*/single-gpu`, an on-device sidecar serves Magpie TTS from local GGUF weights. Every single-GPU recipe uses the `nemo-speech-tts` service (`livekit-nemo-speech` in the LiveKit recipe), reachable by the network alias `nemo-speech` on port `50051`, so one catalog entry covers them. Recipes that include streaming ASR run it separately on port `50052`. The Compose service is `nemo-speech-asr` for Generic Assistant, `nemo-speech-asr-multilingual` for Multilingual Assistant, `nemo-speech-asr-frontend-backend` for Frontend/Backend Live, and `livekit-nemo-speech-asr` for LiveKit. All of them answer on the network alias `nemo-speech-asr`. The Omni recipes run only the TTS service. `scripts/download-nemo-speech-models.sh` also fetches Sparrowhawk TN grammars so digits and dates are spoken as words (`--tts.tn-model-dir=/models/tn_configs`). Magpie TTS on NeMo-Speech.cpp does not advertise Japanese (`ja-JP`) or Mandarin (`zh-CN`). Refer to [Jetson Thor](../03-jetson-thor.md).
 
 ### VRAM & Hardware Support
