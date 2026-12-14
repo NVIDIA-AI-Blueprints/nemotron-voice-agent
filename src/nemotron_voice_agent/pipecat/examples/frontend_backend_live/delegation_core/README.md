@@ -10,7 +10,9 @@ Use [`LocalResponsesClient`](api/local.py) to call the core in process. Include 
 
 Edit the `core` block of the `pipecat.examples.frontend-backend-live` entry in [`examples_registry.yaml`](../../../../../../examples_registry.yaml), then restart the server. [`CoreSettings`](config.py) defines the available keys and defaults. Backend instructions and Core text live under `agent_prompts.Backend` and `agent_prompts.Core` in [`prompts.yaml`](../prompts.yaml). For setup, refer to [Choose a Backend Adapter](../README.md#choose-a-backend-adapter) and [Connect an Agent Harness](../../../../../../docs/how-to/connect-an-agent-harness.md).
 
-Core reserves the work-tool names `cancel_work`, `set_work_state`, `caller_message`, `resolve_questions`, `show`, and `continue_after_call`. Choose different names for app and server functions. The result format controls availability of `show`, and the conversation and adapter settings control availability of `continue_after_call`.
+To suggest alternate ID formats after failed lookups, configure `core.backend.app_output_steps.shape_hints` with both `not_found_pattern`, a regular expression that matches the lookup error, and `hint`, a message template containing `{value}` for the suggested ID. This optional step leaves the recorded tool result intact.
+
+Core reserves the work-tool names `cancel_work`, `set_work_state`, `caller_message`, `resolve_questions`, `show`, and `continue_after_call`. Choose different names for app and server functions. Workers use `cancel_work` and `set_work_state` with single-worker or rule-based routing. In multi-worker sessions with model-based routing, the conductor uses `stop`, `pause`, and `resume` actions. The result format controls availability of `show`, and the conversation and adapter settings control availability of `continue_after_call`.
 
 ## Complete Routing Decisions
 
@@ -26,16 +28,20 @@ The single-worker rule places new input on the newest open work or an eligible c
 
 A routing question asks only what the conductor needs to choose an action or target. The frontend presents it using the session's speaking instructions. Workers ask for the details they need to carry out their assigned tasks.
 
-If the caller says “Pause dinner and check the late showing,” one decision can pause dinner and update the movie task. Core keeps the caller's transcript in the conversation and gives each worker its task brief as routing context. When one line covers several jobs, the conductor supplies each worker's excerpt, and Core validates the line's message ID and sequence. Shared facts go in each relevant task brief or update.
+One decision can pause a dinner booking and update a movie lookup. Workers receive their assignment and relevant conversation. When several jobs share one caller line, the conductor can give each worker the wording it needs. Core validates the line's message ID and sequence.
 
-Core checks input coverage, exact targets, and worker capacity before admitting work. Core can request one repair for a rejected decision when no action ran. Before the conductor submits a decision, `llm-agent` can use the same repair if an open stream fails, a stream times out, or the provider reports a transient failure. Core preserves the recorded outcomes of accepted actions. A task reports business results using its own tool receipts.
+Route a caller message with attachments as a whole to one eligible worker. Responses providers receive images and files, Chat Completions providers receive images with URLs, and harness workers receive a text transcript.
+
+Before admitting work, Core checks input coverage, targets, and capacity. It rejects giving the whole caller line to one worker when another start or update uses that line. Required worker input must fit `core.delegation.context_tokens`. Core can omit summaries of other work. The conductor can correct a refused plan within the same attempt. Core can retry once when a turn ends before submitting a decision.
+
+If newer input replaces a native planning turn that could have reached the model, the harness opens a fresh conductor session with the current routing context.
 
 ## Tool Calls and Delivery
 
 - Core can hold a new app call while the frontend routes a completed caller turn or Core places newer input. When Core cannot confirm delivery of caller input, it blocks new app calls for that task and its continuation. Calls can resume after the worker applies that input or a newer one.
 - After a stop, Core blocks new effects and records the outcomes of calls already in flight. Resuming paused work requires available capacity and settled activity.
-- Workers use `caller_message` for questions or updates while work continues. A question has a stable ID. To resolve it as answered, the worker supplies a newer applied caller input reference through `resolve_questions`. The frontend tracks playback separately.
-- Each task keeps its own history, input, and tool ownership even when several tasks contribute to one response. Refer to the [gateway guide](../../../../../../docs/how-to/use-live-gateway.md) for returning function results and using reconnect.
+- Workers use `caller_message` for questions and updates. A question has a stable ID. To resolve it, the worker supplies a newer applied caller input reference through `resolve_questions`. For screen detail, refer to [Server Delegation](../../../../../../docs/how-to/use-live-gateway.md#server-delegation).
+- Each task keeps its own history, input, and tool ownership even when several tasks contribute to one response. Core retains compact tool receipts when full tool history falls outside the worker's context budget. A worker request requires space for those receipts. Refer to the [gateway guide](../../../../../../docs/how-to/use-live-gateway.md) for returning function results and using reconnect.
 
 ## Usage Observations
 
@@ -45,7 +51,7 @@ Count reported counters for input, output, reasoning, and cache usage. Missing c
 
 ## Extend the Core
 
-Use the [backend port](backend/port.py) for worker input, tool admission, and results. The IM owns routing and task records. Each adapter owns model calls and worker sessions. Keep Agent Client Protocol (ACP) behavior specific to an agent in its agent class.
+Use the [backend port](backend/port.py) for worker input, tool admission, and results. Implement `ContextualToolSource` when a server tool needs recorded playback and caller turn evidence for its own approval checks. The IM owns routing and task records. Each adapter owns model calls and worker sessions. Keep Agent Client Protocol (ACP) behavior specific to an agent in its agent class.
 
 | Component | Registry |
 | --- | --- |

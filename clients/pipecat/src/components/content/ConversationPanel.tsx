@@ -10,7 +10,7 @@ import {
   type ConversationMessage,
   type ConversationMessagePart,
 } from "@pipecat-ai/client-react";
-import { uploadAttachment } from "../../api";
+import { useUploader } from "../../hooks/useUploader";
 import { useApp } from "../../context/useApp";
 import { useStickToBottom } from "../../hooks/useStickToBottom";
 import {
@@ -178,7 +178,7 @@ function AgentTaskCard({ task }: Readonly<{ task: AgentTask }>) {
           {task.attachmentName && <p><strong>Attachment:</strong> {task.attachmentName}</p>}
           {task.query && <p><strong>Query:</strong> {task.query}</p>}
           {task.stage && <p><strong>Stage:</strong> {task.stage}</p>}
-          {task.detail && <p>{task.detail}</p>}
+          {task.detail && <p className="agent-task-detail">{task.detail}</p>}
           {task.workers && task.workers.length > 0 && (
             <ul className="agent-task-workers" aria-label="Backend jobs">
               {task.workers.map((worker) => (
@@ -253,6 +253,7 @@ export function ConversationPanel() {
     setCurrentSessionId,
   } = useApp();
   const { messages } = usePipecatConversation();
+  const upload = useUploader();
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
   const attachmentsRef = useRef<LocalAttachment[]>([]);
@@ -376,8 +377,10 @@ export function ConversationPanel() {
               stringField(message, "reasoning") ||
               `${previous?.reasoning || ""}${stringField(message, "reasoning_delta")}`,
             response:
-              stringField(message, "response") ||
-              `${previous?.response || ""}${stringField(message, "response_delta")}`,
+              message.response === null
+                ? ""
+                : stringField(message, "response") ||
+                  `${previous?.response || ""}${stringField(message, "response_delta")}`,
             attachmentName: attachmentNameFromMessage(message) || previous?.attachmentName || "",
             createdAt: previous?.createdAt || now,
             updatedAt: now,
@@ -432,7 +435,7 @@ export function ConversationPanel() {
       },
     ]);
     try {
-      const uploaded = await uploadAttachment(currentSessionId, file, kind);
+      const uploaded = await upload(file, { target: "attachment", name: file.name, kind });
       setAttachments((prev) =>
         prev.map((attachment) =>
           attachment.id === localId

@@ -1,14 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Restrict verification to tool effects explicitly declared read-only by their trusted server source."""
+"""Bind application capabilities and limit verification to tools their source declares read-only."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import ToolSource
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+    ContextualToolSource,
+    ToolCallContext,
+    ToolSource,
+)
+
+
+class BoundToolSource:
+    """Pass host evidence to a source that opted into it."""
+
+    def __init__(self, source: ContextualToolSource, context: Callable[[], ToolCallContext]):
+        """Bind to the task that will execute the call."""
+        self.source, self.context, self.label = source, context, source.label
+        self.read_only_tools = getattr(source, "read_only_tools", frozenset())
+
+    def tools(self) -> list[dict]:
+        """Expose the source's original function definitions."""
+        return self.source.tools()
+
+    async def execute(self, call_id: str, name: str, arguments: str) -> str:
+        """Supply the current applied input at the execution boundary."""
+        return await self.source.execute_with_context(call_id, name, arguments, self.context())
 
 
 class ReadOnlySource:

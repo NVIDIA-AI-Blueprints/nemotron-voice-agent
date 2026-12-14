@@ -1004,6 +1004,10 @@ body {
   margin-top: var(--space-1);
 }
 
+.agent-task-detail {
+  white-space: pre-wrap;
+}
+
 .agent-task-workers {
   display: grid;
   gap: var(--space-1);

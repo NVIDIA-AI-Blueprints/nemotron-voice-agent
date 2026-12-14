@@ -8,6 +8,7 @@ import asyncio
 import json
 import unittest
 import unittest.mock
+from dataclasses import replace
 
 import yaml
 from pipecat.frames.frames import (
@@ -48,10 +49,10 @@ from tests.unit.pipecat.frontend_helpers import (
 )
 
 TEXTS = PROMPTS.cascade
-ROUTING = CallSpec("talker", ("speak", "delegate", "wait"), "the hint")
+ROUTING = CallSpec("talker", ("speak", "delegate", "wait"), "the hint", "the handoff hint")
 RELAY = CallSpec("writer", ("speak",), "the answer hint")
-DECIDE = Request("Decide.", "Runtime data.", "\n\n", "Caller: ", calls=True)
-WORD = Request("Word it.", "Update: Earl Grey.")
+DECIDE = Request("Decide.", "Runtime data.", calls=True)
+WORD = Request("Word it.", "Update: Earl Grey.", keep_user_turns=True, tail_before_latest=False)
 CONTEXT = [
     {"role": "user", "content": "What teas?"},
     {"role": "assistant", "content": "Let me check."},
@@ -155,22 +156,40 @@ def texts(frames) -> str:
 class FormatTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_call_adjusts_its_request_and_leaves_the_context(self):
         context = [dict(message) for message in CONTEXT]
-        joined = "Result: Earl Grey.\nCaller: Tea, please.\nAnd cake.\n\nRuntime data."
-        for call, system, last in (
-            (routing(), "Decide.", joined),
+        decide = replace(DECIDE, history=tuple(context), latest_turn_start=context[3])
+        for call, system, contents in (
+            (
+                TalkerCall(spec=ROUTING, request=decide, streams=True),
+                "Decide.",
+                ("Result: Earl Grey.", "Runtime data.", "Tea, please.\nAnd cake."),
+            ),
             (
                 TalkerCall(spec=RELAY, request=WORD, text="Said."),
                 "Word it.",
-                "Result: Earl Grey.\nTea, please.\nAnd cake.\nUpdate: Earl Grey.",
+                ("Result: Earl Grey.", "Tea, please.", "And cake.", "Update: Earl Grey."),
             ),
         ):
             with self.subTest(call=call.role):
                 service, chat = talker(decision("wait"), make=lambda call=call: call)
                 await run(service, context)
                 said = [{"role": "user", "content": "What teas?"}, {"role": "assistant", "content": "Let me check."}]
-                sent = [{"role": "system", "content": system}, *said, {"role": "user", "content": last}]
+                sent = [
+                    {"role": "system", "content": system},
+                    *said,
+                    *({"role": "user", "content": content} for content in contents),
+                ]
                 self.assertEqual(chat.requests[0]["messages"], sent)
                 self.assertEqual(context, CONTEXT)
+
+        earlier = {"role": "user", "content": "Read the total.\nassistant: It is twelve dollars."}
+        latest = {"role": "user", "content": "Is that correct?"}
+        request = replace(DECIDE, latest_turn_start=latest)
+        _, dialogue, runtime, caller = request.messages([earlier, latest])
+        self.assertEqual(
+            dialogue["content"],
+            "Earlier dialogue, for context only:\nuser: Read the total.\n  assistant: It is twelve dollars.",
+        )
+        self.assertEqual((runtime["content"], caller), ("Runtime data.", latest))
 
     async def test_each_call_sends_its_strict_decision_schema(self):
         service, chat = talker(decision("wait"), make=routing)
@@ -179,9 +198,10 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["response_format"]["json_schema"]["name"], "voice_decision")
         self.assertTrue(request["response_format"]["json_schema"]["strict"])
         schema = request["response_format"]["json_schema"]["schema"]
-        self.assertEqual(list(schema["properties"]), ["action", "speech"])  # the action decodes first
+        self.assertEqual(list(schema["properties"]), ["action", "speech", "lead_in"])  # the action decodes first
         self.assertEqual(schema["properties"]["action"]["enum"], ["speak", "delegate", "wait"])
         self.assertEqual(schema["properties"]["speech"]["description"], "the hint")
+        self.assertEqual(schema["properties"]["lead_in"]["description"], "the handoff hint")
         self.assertEqual((request["temperature"], request["stream"]), (0.0, True))
 
     async def test_the_entrys_level_is_sent_and_nothing_steps_down(self):
@@ -211,20 +231,66 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         context = [asked, {"role": "assistant", "content": "Sure."}, made, result, checked]
         context += [{"role": "user", "content": "Thanks."}]
         joined = {"role": "assistant", "content": "Sure.", "tool_calls": [call]}
-        routed = [asked, joined, result, checked, {"role": "user", "content": "Thanks.\n\nRuntime data."}]
+        thanks, runtime = {"role": "user", "content": "Thanks."}, {"role": "user", "content": "Runtime data."}
+        routed = [asked, joined, result, checked, thanks, runtime]
         self.assertEqual(DECIDE.messages(context)[1:], routed)
-        alone = [asked, made, result, {"role": "user", "content": "Runtime data."}]
+        alone = [asked, made, result, runtime]
         self.assertEqual(DECIDE.messages([asked, made, result])[1:], alone)
-        worded = [asked, {"role": "assistant", "content": "Sure.\nLet me check."}]
-        assert WORD.messages(context)[1:] == [*worded, {"role": "user", "content": "Thanks.\nUpdate: Earl Grey."}]
+        worded = [asked, {"role": "assistant", "content": "Sure."}, checked, thanks]
+        self.assertEqual(WORD.messages(context)[1:], [*worded, {"role": "user", "content": "Update: Earl Grey."}])
         relay = Layout(TEXTS, TEXTS.json_rules).relay(
-            "Help with the menu.", "Earl Grey is available.", "Playback note."
+            "Help with the menu.", "Earl Grey is available.", "Playback note.", single_answer=True
         )
-        history = relay.messages(CONTEXT)[-2]["content"]
-        self.assertTrue(history.endswith("Caller: Tea, please.\nAnd cake.\nPlayback note."))
+        messages = relay.messages(CONTEXT)
+        self.assertIn(TEXTS.writer_notes.amounts, messages[0]["content"])
+        self.assertIn(TEXTS.writer_notes.ready_cue, messages[0]["content"])
+        self.assertEqual(
+            messages[-5:],
+            [
+                {"role": "user", "content": "Result: Earl Grey."},
+                {"role": "user", "content": "Tea, please."},
+                {"role": "user", "content": "And cake."},
+                {"role": "user", "content": "Playback note."},
+                {
+                    "role": "user",
+                    "content": f"<current_update>\n{TEXTS.update_label}Earl Grey is available.\n</current_update>",
+                },
+            ],
+        )
+        for label in (TEXTS.progress_label, None):
+            with self.subTest(progress_label=label):
+                prompts = TEXTS.model_copy(update={"progress_label": label})
+                progress = Layout(prompts, prompts.json_rules).progress(
+                    "Help with the menu.", "Checking today's availability.", "Playback note."
+                )
+                rendered = (
+                    label + "Checking today's availability."
+                    if label is not None
+                    else TEXTS.update_label + TEXTS.work_in_progress.format(items="Checking today's availability.")
+                )
+                self.assertEqual(
+                    progress.messages(CONTEXT)[-2:],
+                    [
+                        {"role": "user", "content": "Playback note."},
+                        {"role": "user", "content": f"<current_update>\n{rendered}\n</current_update>"},
+                    ],
+                )
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_a_delegate_lead_in_can_accompany_the_handoff(self):
+        for lead in ({}, {"lead_in": "I'll check the menu."}):
+            with self.subTest(lead=lead):
+                reply = {"action": "delegate", "speech": "The item is out of stock.", **lead}
+                async with CallHarness([chunk(json.dumps(reply)), chunk(finish="stop")]) as call:
+                    await call.say("Can I order the special?")
+                    await call.until(lambda: call.port.inputs, "the handoff")
+                    if lead:
+                        await call.hear(lead["lead_in"])
+                    await call.quiet()
+                    self.assertEqual(call.tts.spoken, list(lead.values()))
+                    self.assertEqual(len(call.port.inputs), 1)
+
     async def test_a_speak_streams_its_words_in_a_numbered_response(self):
         service, _ = talker(decision("speak", "Sure, take your time.", size=4), make=routing)
         frames = await run(service)
@@ -291,7 +357,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("response_format", request)
         self.assertNotIn("parallel_tool_calls", request)
 
-    async def test_plain_text_is_a_reply_spoken_as_it_streams(self):
+    async def test_plain_text_is_a_reply_when_the_stream_has_no_routing_call(self):
         reply = [chunk("\n\n"), chunk("Hello there. "), chunk("How can I help?"), chunk(finish="stop")]
         async with CallHarness(reply, style="tools") as call:
             self.assertIsInstance(call.talker, TalkerTools)
@@ -301,6 +367,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
             request = call.request(0)
             framed = TEXTS.tool_frame_before + "You are Remy." + TEXTS.frame_after + "\n" + TEXTS.tool_routing
             self.assertEqual(request["messages"][0]["content"], framed + "\n" + TEXTS.tool_rules)
+            self.assertIn(TEXTS.decision_cue, request["messages"][-2]["content"])
             self.assertEqual([tool["function"]["name"] for tool in request["tools"]], ["delegate", "wait"])
             self.assertEqual(request["tool_choice"], "auto")
             self.assertNotIn("response_format", request)

@@ -20,12 +20,11 @@ from nemotron_voice_agent.pipecat.shared.delegation_contract import (
 )
 
 MAX_TRANSCRIPT_CHARS = 6000
-_PLAYBACK_STATES = {
-    Outcome.HANDED: "queued",
-    Outcome.PLAYING: "playing",
-    Outcome.SYNTHESIS_FAILED: "partial",
-    Outcome.CUT: "interrupted",
-    Outcome.NOT_HEARD: "not_heard",
+_PLAYBACK_LABELS = {
+    "handed": "queued",
+    "synthesis_failed": "partial",
+    "playback_failed": "partial",
+    "cut": "interrupted",
 }
 
 
@@ -118,9 +117,9 @@ class HeardLog:
     def presented(self, line: Line, evidence: dict, *, replaces: int | None = None) -> None:
         """Journal the line's playback disposition and publication identities for the next delegation."""
         if line.outcome is Outcome.HEARD:
-            state = "complete" if evidence["complete_conveyance"] else "partial"
+            state = "complete" if line.fully_played else "partial"
         else:
-            state = _PLAYBACK_STATES[line.outcome]
+            state = _PLAYBACK_LABELS.get(line.playback_state, line.playback_state)
         text = line.text
         if state in ("interrupted", "partial"):
             text = line.heard.rstrip() + self.cut_mark if state == "interrupted" else line.heard
@@ -190,12 +189,6 @@ class HeardLog:
                 setattr(entry, key, value)
             entry.seq = self._noted
             self._noted += 1
-
-    def replace_agent(self, line: int, text: str) -> None:
-        """Set line ``line``'s text: a streamed reply's words so far, then the whole reply."""
-        for entry in self.entries:
-            if entry.line == line:
-                self._update(entry, text=text, generated_text=text)
 
     def unsay(self, line: int) -> None:
         """Remove line ``line``, which nobody heard, unless a delegation carried it already."""
@@ -279,7 +272,8 @@ class HeardLog:
                     kept.add(entry.seq)
                     size += cost
         lines = []
-        context: CallerContext = {"caller_turns": [], "playback": []}
+        context_notes = [*earlier]
+        context: CallerContext = {"caller_turns": [], "playback": [], "notes": context_notes}
         omitting = self.omitted_before is not None
         for entry in recent:
             if not entry.pinned and entry.seq not in kept:
@@ -287,6 +281,7 @@ class HeardLog:
                 continue
             if omitting:
                 lines.append(self.words.omitted)
+                context_notes.append(self.words.omitted)
                 omitting = False
             lines.append(self._labeled(entry))
             if entry.kind is Heard.CALLER:
@@ -297,10 +292,14 @@ class HeardLog:
                     context["playback"].extend({**receipt, "results": [result]} for result in entry.results)
                 else:
                     context["playback"].append(receipt)
+            if entry.kind in (Heard.CONTEXT, Heard.INSTRUCTION):
+                context_notes.append(self._labeled(entry))
         if omitting:
             lines.append(self.words.omitted)
+            context_notes.append(self.words.omitted)
         before = [self.words.earlier, *earlier] if earlier else []
         note = [self.words.unheard] if unheard else []
+        context_notes.extend(note)
         text = "\n".join([*before, self.words.header, *lines, *note])
         caller_excerpt = "\n".join(entry.text for entry in recent if entry.kind is Heard.CALLER)
         items = [

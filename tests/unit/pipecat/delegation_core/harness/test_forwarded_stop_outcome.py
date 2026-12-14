@@ -180,7 +180,7 @@ class PendingCoreOutput(IMCase):
         self.assertTrue(
             any(
                 item.get("call_id") == call["call_id"] and item.get("output") == "Accepted before slot."
-                for item in task.thread_items
+                for item in im.retained_thread(task.task_id)
             )
         )
         self.assertEqual(len(native.sent), 1)

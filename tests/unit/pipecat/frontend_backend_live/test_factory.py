@@ -472,9 +472,9 @@ class DefaultPromptTests(RootCase, unittest.IsolatedAsyncioTestCase):
         self.addCleanup(pipeline.bot_root.cache_clear)
         self.enterContext(patch.object(pipeline, "frontend_adapters", return_value={"cascade": StubAdapter}))
 
-    async def system_message(self, build) -> str:
+    async def system_message(self, build, answer="Done.") -> str:
         """Return the backend model's instructions for a request that sets none, on the core ``build`` makes."""
-        chat = FakeChat([chunk("Done.", finish="stop")])
+        chat = FakeChat([chunk(answer, finish="stop")])
         with patch.object(providers, "AsyncOpenAI", return_value=chat):
             core = build()
             self.addAsyncCleanup(core.aclose)
@@ -508,6 +508,6 @@ class DefaultPromptTests(RootCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live, compose(groups["Backend"]["generic"]["content"].strip(), *notes))
         self.assertNotIn(channel, live)
         self.assertNotIn("Bluebird", live)
-        ui_bot = await self.system_message(self.ui_bot_core)
+        ui_bot = await self.system_message(self.ui_bot_core, '{"speak":"Done.","display":null}')
         cafe = f"{groups['Backend']['cafe']['content'].strip()}\n\n{channel}"
         self.assertEqual(ui_bot, compose(cafe, *notes, core["texts.result_formats.speak_display"]["content"]))

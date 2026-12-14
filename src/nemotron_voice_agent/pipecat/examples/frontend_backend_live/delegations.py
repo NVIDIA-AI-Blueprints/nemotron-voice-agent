@@ -21,6 +21,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import
 from nemotron_voice_agent.pipecat.shared.delegation_contract import (
     APP_RESULT_WINDOW,
     TERMINALS,
+    WORK_STATUS_EVENT,
     AppResultState,
     is_progress,
 )
@@ -42,6 +43,7 @@ class ReadyResult:
     speak: str
     attribution: Attribution | None = field(default=None, kw_only=True)
     routing_question: bool = field(default=False, kw_only=True)
+    source_outcome: bool = field(default=False, kw_only=True)
 
     @property
     def unworded(self) -> str:
@@ -80,7 +82,14 @@ class Results(Protocol):
 class WorkResults(Protocol):
     """Optional private branch bookkeeping; ordinary Responses listeners remain compatible."""
 
-    def work_binding(self, branch_ref: str, delegation_id: str) -> None:
+    def work_binding(
+        self,
+        branch_ref: str,
+        delegation_id: str,
+        *,
+        predecessors: tuple[str, ...] = (),
+        predecessor_items: tuple[str, ...] = (),
+    ) -> None:
         """Associate a genuine source with a Work without moving past hearing."""
 
     def work_ended(self, branch_ref: str, delegation_id: str) -> None:
@@ -239,6 +248,9 @@ class DelegationReader:
             self.observe("delegation.provenance_refused", delegation_id=delegation_id)
             return
         observed_frame = actual_response_id in self._handled_frames
+        if kind == WORK_STATUS_EVENT:
+            self._restore_work(delegation_id, event, actual_response_id)
+            return
         if not self._restore_work(delegation_id, event, actual_response_id):
             return
         if kind == "response.created":
@@ -330,6 +342,8 @@ class DelegationReader:
 
     def _restore_work(self, delegation_id: str, event: dict, response_id: str | None, *, replay: bool = False) -> bool:
         """Apply a complete private snapshot before reading its ordinary event."""
+        if event.get("type") == WORK_STATUS_EVENT and response_id not in self.ownership.frames:
+            return False
         try:
             provenance = self.ownership.apply(delegation_id, event, response_id)
         except ValueError as error:
@@ -339,10 +353,7 @@ class DelegationReader:
             return True
         self.worknote.sync_ownership(self.ownership)
         if isinstance(self.results, WorkResults):
-            for owner, view in self.ownership.owners.items():
-                if transport := self.ownership.transport(owner):
-                    for branch in view.branches:
-                        self.results.work_binding(branch, transport)
+            self._bind_work(self.results)
         if not replay and event.get("type") == "response.in_progress":
             response = event.get("response") or {}
             watched = self.open.get(delegation_id)
@@ -359,15 +370,29 @@ class DelegationReader:
         self._owner_settlements(provenance, replay=replay)
         return True
 
+    def _bind_work(self, results: WorkResults) -> None:
+        """Bind scopes before transferring predecessor evidence in the order Core linked it."""
+        continuations = {binding.branch_ref: binding for binding in self.ownership.continuations()}
+        sources: dict[str, list[str]] = {ref: [] for ref in continuations}
+        for owner, view in self.ownership.owners.items():
+            if transport := self.ownership.transport(owner):
+                for branch in view.state.branches:
+                    if branch in sources:
+                        sources[branch].append(transport)
+                    else:
+                        results.work_binding(branch, transport)
+        for branch, transports in sources.items():
+            binding = continuations[branch]
+            for transport in transports:
+                results.work_binding(
+                    branch, transport, predecessors=binding.predecessors, predecessor_items=binding.predecessor_items
+                )
+
     def _owner_settlements(self, provenance: Provenance, *, replay: bool) -> None:
         for settlement in provenance.owner_settlements:
             if replay:
                 self._replayed_settlements.add(settlement.owner_ref)
-                self._failed_branches.update(
-                    row.branch_ref
-                    for row in settlement.obligations
-                    if row.branch_ref is not None and row.terminal_outcome == "failed"
-                )
+                self._failed_branches.update(settlement.state.failed)
             if settlement.owner_ref == provenance.owner_ref:
                 continue  # The actual current terminal still follows its ordinary event path.
             transport = self.ownership.transport(settlement.owner_ref)
@@ -432,9 +457,8 @@ class DelegationReader:
         view = self.ownership.owners.get(owner_ref) if owner_ref is not None else self.ownership.view(watched.id)
         if view is None:
             return
-        for row in view.obligations:
-            branch = row.branch_ref
-            if branch is None or row.terminal_outcome != "failed" or branch in self._failed_branches:
+        for branch in view.state.failed:
+            if branch in self._failed_branches:
                 continue
             self._failed_branches.add(branch)
             self._work_notice(
@@ -628,7 +652,7 @@ class DelegationReader:
 
     def _composite_pending(self, watched: Watched) -> bool:
         view = self.ownership.view(watched.id)
-        return self.ownership.is_composite(watched.id) and view is not None and view.pending
+        return self.ownership.is_composite(watched.id) and view is not None and view.state.pending
 
     def _started(self, watched: Watched, item: dict, *, seen: Seen | None = None) -> None:
         """Note an item that starts: a backend call, other than the display, runs now."""
@@ -656,6 +680,7 @@ class DelegationReader:
                 self.item_text(item),
                 attribution=attribution,
                 routing_question=scope is not None and scope.routing_question,
+                source_outcome=scope is not None and scope.attribution is None and not scope.routing_question,
             )
             self.outcome_arrived(delegation_id)
             self.display.answered(result)
@@ -752,13 +777,7 @@ class DelegationReader:
         """Check the response's exact Core owner for a fully settled transfer."""
         frame = self.ownership.frames.get(watched.response.id) if watched.response is not None else None
         view = self.ownership.owners.get(frame[0]) if frame is not None and frame[1] == watched.id else None
-        return bool(
-            view is not None
-            and view.disposition in (None, disposition)
-            and view.obligations
-            and not view.pending
-            and all(row.branch_ref is not None and row.state == "transferred" for row in view.obligations)
-        )
+        return bool(view is not None and view.disposition in (None, disposition) and view.state.transferred)
 
     def _completed_ending(self, watched: Watched) -> Ending:
         """Classify a completed response without replaying its speech or ownership changes."""
@@ -788,14 +807,8 @@ class DelegationReader:
         elif (
             view is not None
             and view.disposition in (None, "answered")
-            and len(view.branches) == 1
-            and view.obligations
-            and all(
-                row.state == "settled"
-                and row.terminal_outcome == "answered"
-                and not (row.delivery_pending or row.publication_pending)
-                for row in view.obligations
-            )
+            and len(view.state.branches) == 1
+            and view.state.answered
         ):
             # A held final can be intentionally superseded by an exact continuation. The canonical
             # source is still answered; missing obsolete wording is not an unknown or failed action.
@@ -809,24 +822,18 @@ class DelegationReader:
         view = self.ownership.owners.get(owner_ref) if owner_ref is not None else self.ownership.view(watched.id)
         if view is None or not isinstance(self.results, WorkResults):
             return
-        for branch in view.branches:
-            rows = [row for row in view.obligations if row.branch_ref == branch]
-            if (
-                branch not in self._ended_branches
-                and rows
-                and all(
-                    row.state == "settled" and not (row.delivery_pending or row.publication_pending) for row in rows
-                )
-            ):
-                self._ended_branches.add(branch)
-                self.results.work_ended(branch, watched.id)
+        for branch in view.state.settled:
+            if branch in self._ended_branches:
+                continue
+            self._ended_branches.add(branch)
+            self.results.work_ended(branch, watched.id)
 
     def _finish(self, watched: Watched, how: Ending, line: str = "") -> None:
         """End the delegation with no result to come: say its line, if any, and forget what it told."""
         if line:
             view = self.ownership.view(watched.id)
-            if view is not None and len(view.branches) == 1:
-                (branch,) = view.branches
+            if view is not None and len(view.state.branches) == 1:
+                (branch,) = view.state.branches
                 self._failed_branches.add(branch)
                 self._work_notice(watched, line, branch)
             else:

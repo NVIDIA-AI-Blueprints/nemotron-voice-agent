@@ -31,6 +31,7 @@ class AgentAdapter:
         self.source = source
         self.max_running: int = source.settings.max_running
         self.workers: LlmAdapter = source.workers.new()
+        self.tools = self.workers.tools
         self._conductor: LlmConductor | None = None
 
     @staticmethod
@@ -58,6 +59,10 @@ class AgentAdapter:
     def start(self, task: TaskContext) -> BackendRun:
         """Start one task as an ``LlmRun`` of the session's workers; no model call happens before its ``events()``."""
         return self.workers.start(task)
+
+    async def format_result(self, model: str | None, payload: dict) -> dict | None:
+        """Format the completed result with the worker's provider."""
+        return await self.workers.format_result(model, payload)
 
     def start_control(self, task: ControlContext, *, parent: BackendRun | None = None) -> ControlRun:
         """Interpret this task's control input with its worker, without a conductor or business sources."""

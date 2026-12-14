@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-import json
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -31,12 +30,11 @@ class LineKind(StrEnum):
 
 
 class Outcome(StrEnum):
-    """Where a line stands."""
+    """How a finished line settled."""
 
-    HANDED = "handed"
-    PLAYING = "playing"
     HEARD = "heard"
     SYNTHESIS_FAILED = "synthesis_failed"
+    PLAYBACK_FAILED = "playback_failed"
     CUT = "cut"
     NOT_HEARD = "not_heard"
 
@@ -53,22 +51,59 @@ class Line:
     tells: tuple[str, ...] = ()
     again: bool = True
     number: int = 0
-    outcome: Outcome = Outcome.HANDED
+    outcome: Outcome | None = None
     heard: str = ""
     audio_started: bool = False
     retried: bool = False
     work_refs: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     work_tells: frozenset[str] = field(default_factory=frozenset, kw_only=True)
+    item_ends: tuple[tuple[int, tuple[Any, ...]], ...] = field(default=(), kw_only=True)
     publication_items: tuple[dict, ...] = field(default=(), kw_only=True)
     handoff_request: tuple[tuple[int, str], ...] = field(default=(), kw_only=True)
+    confirmed_items: frozenset[Any] = field(default_factory=frozenset, kw_only=True)
+
+    @property
+    def playback_state(self) -> str:
+        """Project the final outcome or the current state before settlement."""
+        if self.outcome is None:
+            return "playing" if self.audio_started else "handed"
+        return self.outcome.value
+
+    @property
+    def fully_played(self) -> bool:
+        """Whether Pipecat recorded all the words from a completed line."""
+        return self.outcome is Outcome.HEARD and self.heard == self.text
+
+    def items_with_audio(self, sentences: Sequence[tuple[str, bool]]) -> frozenset[Any]:
+        """Confirm sections against ordered synthesis and playout evidence for each sentence."""
+        cursor = 0
+        missing = []
+        for words, played in sentences:
+            remaining = self.text[cursor:]
+            start = cursor + len(remaining) - len(remaining.lstrip())
+            words = words.strip()
+            if not words or not self.text.startswith(words, start):
+                break
+            cursor = start + len(words)
+            if not played:
+                missing.append((start, cursor))
+        completed = set()
+        start = 0
+        for end, items in self.item_ends:
+            if end <= cursor and not any(begin < end and start < stop for begin, stop in missing):
+                completed.update(items)
+            start = end
+        return frozenset(completed)
 
 
 @dataclass(frozen=True)
-class Cut:
-    """An interruption's cut while a line's audio played: its lines settle once the aggregator reports what played."""
+class Playback:
+    """Lines awaiting the assistant aggregator's transcript for one playback boundary."""
 
-    lines: tuple[Line, ...]
-    playing: Line
+    line: Line
+    outcome: Outcome
+    dropped: tuple[Line, ...] = ()
+    sentences: tuple[tuple[str, bool], ...] = ()
 
 
 class Settled(Protocol):
@@ -94,13 +129,14 @@ class SpokenLines:
         self.told: dict[str, list[Line]] = {}
         self.work_told: dict[str, list[Line]] = {}
         self._work_cutoffs: dict[str, int] = {}
+        self._inherit_through: dict[str, int] = {}
+        self._predecessor_items: dict[str, frozenset[str]] = {}
         self._delegation_cutoffs: dict[str, int] = {}
         self._bindings: dict[str, set[str]] = {}
         self._line_work: WeakKeyDictionary[Line, set[str]] = WeakKeyDictionary()
         self._orders: WeakKeyDictionary[Line, int] = WeakKeyDictionary()
         self._sequence = 0
-        self.cuts: dict[int, Cut] = {}
-        self.ended_lines: dict[int, Line] = {}
+        self._finishing: dict[int, Line] = {}
         self.presentations: deque[Line] = deque(maxlen=64)
 
     def handed(self, line: Line) -> None:
@@ -111,20 +147,19 @@ class SpokenLines:
 
     def in_flight(self) -> bool:
         """Return whether a line is handed and not settled."""
-        return bool(self.lines or self.ended_lines or self.cuts)
+        return bool(self.lines or self._finishing)
 
     def in_flight_lines(self) -> Iterator[Line]:
         """Return lines whose playback evidence has not settled."""
         yield from self.lines.values()
-        yield from self.ended_lines.values()
-        for cut in self.cuts.values():
-            yield from cut.lines
+        yield from self._finishing.values()
 
     def export_attachment(self, flights: list[Line]) -> tuple[dict, Iterator[tuple[int, dict]]]:
         """Keep scope cutoffs with playback rows, ordered by retention priority."""
         return {
             "presentation_sequence": self._sequence,
             "presentation_cutoffs": dict(self._work_cutoffs),
+            "continuation_playback": dict(self._inherit_through),
             "delegation_cutoffs": dict(self._delegation_cutoffs),
         }, self._attachment_rows(flights)
 
@@ -158,6 +193,7 @@ class SpokenLines:
         """Restore playback evidence after work ownership is known, without resuming audio."""
         self._sequence = max(self._sequence, snapshot.get("presentation_sequence", 0))
         self._work_cutoffs.update(snapshot.get("presentation_cutoffs", {}))
+        self._inherit_through.update(snapshot.get("continuation_playback", {}))
         self._delegation_cutoffs.update(snapshot.get("delegation_cutoffs", {}))
         work_refs = frozenset(work_refs)
         for row in snapshot.get("presentations", ()):
@@ -167,7 +203,7 @@ class SpokenLines:
                 row["text"],
                 delegation_ids=tuple(row.get("delegation_ids", ())),
                 number=row["line_id"],
-                outcome=Outcome(row["state"]),
+                outcome=None if row["state"] in ("handed", "playing") else Outcome(row["state"]),
                 heard=row["recorded_sentence_prefix"],
                 audio_started=row["audio_started"],
                 work_refs=frozenset(row["work_refs"]),
@@ -183,10 +219,6 @@ class SpokenLines:
             for reference in row.get("told", row.get("context_delegation_ids", row.get("delegation_ids", ()))):
                 self.told.setdefault(reference, []).append(line)
 
-    def told_text(self, delegation_id: str) -> str | None:
-        """Return presentation state and recorded words for a delegation, if any."""
-        return self.context_text((delegation_id,))
-
     def heard_handoff(
         self, text: str, delegation_id: str, branch_ref: str | None, request: tuple[tuple[int, str], ...]
     ) -> bool:
@@ -200,9 +232,9 @@ class SpokenLines:
             and line.delegation_ids == (delegation_id,)
             and self._work_refs(line) == work_refs
             and line.handoff_request == request
-            and line.outcome is Outcome.HEARD
-            and line.heard == line.text == text
-            for line in self._context_lines(() if refs else (delegation_id,), refs)
+            and line.fully_played
+            and line.text == text
+            for line in self.context_lines(() if refs else (delegation_id,), refs)
         )
 
     def register(self, line: Line) -> None:
@@ -213,18 +245,26 @@ class SpokenLines:
         if not line.work_tells:
             for delegation_id in line.tells:
                 self._line_work.setdefault(line, set()).update(self._bindings.get(delegation_id, ()))
+        if self._predecessor_items:
+            publications = self._publication_ids(line)
+            for branch_ref, selected in self._predecessor_items.items():
+                if publications and publications <= selected and self._eligible(line, branch_ref):
+                    self._associate(line, branch_ref)
 
     def bind_work(self, branch_ref: str, delegation_id: str) -> None:
         """Associate actual unscoped lead-ins with a host-known branch, without rewriting the Line."""
         self._bindings.setdefault(delegation_id, set()).add(branch_ref)
         for line in tuple(self._orders):
             if not line.work_tells and delegation_id in line.tells:
-                self._line_work.setdefault(line, set()).add(branch_ref)
-                if line.heard and self._eligible(line, branch_ref):
-                    rows = self.work_told.setdefault(branch_ref, [])
-                    if line not in rows:
-                        rows.append(line)
+                self._associate(line, branch_ref)
         self._prune_work_scopes()
+
+    def _associate(self, line: Line, branch_ref: str) -> None:
+        self._line_work.setdefault(line, set()).add(branch_ref)
+        if line.heard and self._eligible(line, branch_ref):
+            rows = self.work_told.setdefault(branch_ref, [])
+            if line not in rows:
+                rows.append(line)
 
     def _prune_work_scopes(self) -> None:
         """Keep cutoff guards only while a remembered line or active association can still reference them."""
@@ -239,21 +279,34 @@ class SpokenLines:
             sources.update((*line.tells, *line.delegation_ids))
         self._delegation_cutoffs = {ref: cutoff for ref, cutoff in self._delegation_cutoffs.items() if ref in sources}
 
-    def inherit_work(self, branch_ref: str, predecessor: str) -> None:
-        """Reference actual predecessor lines for the same input obligation, without a transfer graph or replay."""
-        if branch_ref == predecessor:
-            return
-        for line in tuple(self._orders):
-            if (
-                predecessor in self._work_refs(line)
-                and self._eligible(line, predecessor)
-                and self._eligible(line, branch_ref)
-            ):
-                self._line_work.setdefault(line, set()).add(branch_ref)
-                if line.heard:
-                    rows = self.work_told.setdefault(branch_ref, [])
-                    if line not in rows:
-                        rows.append(line)
+    def retain_continuations(self, branches: Collection[str]) -> None:
+        """Keep handover boundaries only for retained work branches."""
+        self._inherit_through = {ref: cut for ref, cut in self._inherit_through.items() if ref in branches}
+        self._predecessor_items = {ref: items for ref, items in self._predecessor_items.items() if ref in branches}
+
+    def inherit_work(
+        self, branch_ref: str, predecessors: Collection[str], *, predecessor_items: Collection[str] = ()
+    ) -> None:
+        """Carry the exact predecessor's existing lines, including ones still in flight."""
+        through = self._inherit_through.setdefault(branch_ref, self._sequence)
+        if predecessor_items and self._work_cutoffs.get(branch_ref, -1) < through:
+            self._predecessor_items[branch_ref] = frozenset(predecessor_items)
+        for line, order in tuple(self._orders.items()):
+            if not self._eligible(line, branch_ref):
+                continue
+            matches = self._work_refs(line).intersection(predecessors)
+            if order <= through and any(self._eligible(line, ref) for ref in matches):
+                self._associate(line, branch_ref)
+            elif selected := self._predecessor_items.get(branch_ref):
+                publications = self._publication_ids(line)
+                if publications and publications <= selected:
+                    self._associate(line, branch_ref)
+
+    @staticmethod
+    def _publication_ids(line: Line) -> frozenset[str]:
+        return frozenset(item.said.item_id for item in line.items if hasattr(item, "said")) or frozenset(
+            item["item_id"] for item in line.publication_items
+        )
 
     def _work_refs(self, line: Line) -> frozenset[str]:
         return line.work_refs | line.work_tells | frozenset(self._line_work.get(line, ()))
@@ -268,21 +321,8 @@ class SpokenLines:
             not refs or any(self._eligible(line, ref) for ref in refs)
         )
 
-    def context_text(
-        self,
-        delegation_ids: Sequence[str] = (),
-        work_refs: Sequence[str] = (),
-    ) -> str | None:
-        """Render each line's playback state and recorded words for the Writer."""
-        rows = []
-        for line in self._context_lines(delegation_ids, work_refs):
-            row = self.presentation(line)
-            del row["text"]
-            row["results"] = transcript_results(row["results"])
-            rows.append(row)
-        return json.dumps(rows, ensure_ascii=False) if rows else None
-
-    def _context_lines(self, delegation_ids: Sequence[str], work_refs: Sequence[str]) -> tuple[Line, ...]:
+    def context_lines(self, delegation_ids: Sequence[str], work_refs: Sequence[str]) -> tuple[Line, ...]:
+        """Return relevant playback lines in their original order."""
         selected: set[Line] = set()
         candidates = [*self.presentations, *self.in_flight_lines()]
         for delegation_id in delegation_ids:
@@ -302,7 +342,7 @@ class SpokenLines:
 
     def context_stamp(self, delegation_ids: Sequence[str], work_refs: Sequence[str]) -> tuple:
         """Invalidate wording for material playback loss, not normal queued-to-completed advancement."""
-        loss = {Outcome.CUT, Outcome.NOT_HEARD, Outcome.SYNTHESIS_FAILED}
+        loss = {Outcome.CUT, Outcome.NOT_HEARD, Outcome.SYNTHESIS_FAILED, Outcome.PLAYBACK_FAILED}
         return tuple(
             (
                 line.number,
@@ -312,7 +352,15 @@ class SpokenLines:
                 else None,
                 line.outcome in loss,
             )
-            for line in self._context_lines(delegation_ids, work_refs)
+            for line in self.context_lines(delegation_ids, work_refs)
+        )
+
+    def awaiting_result_playback(self, delegation_ids: Sequence[str], work_refs: Sequence[str]) -> bool:
+        """Whether earlier results in this context still await their playback record."""
+        predecessor_items = {item for ref in work_refs for item in self._predecessor_items.get(ref, ())}
+        return any(line.results and line.outcome is None for line in self.context_lines(delegation_ids, work_refs)) or (
+            bool(predecessor_items)
+            and any(self._publication_ids(line).intersection(predecessor_items) for line in self.in_flight_lines())
         )
 
     def presentation(self, line: Line) -> dict:
@@ -331,11 +379,11 @@ class SpokenLines:
             "line_id": line.number,
             "sequence": self._orders.get(line, 0),
             "kind": line.kind.value,
-            "state": line.outcome.value,
+            "state": line.playback_state,
             "text": line.text,
             "recorded_sentence_prefix": line.heard,
             "audio_started": line.audio_started,
-            "complete_conveyance": line.outcome is Outcome.HEARD and line.heard == line.text,
+            "complete_conveyance": line.fully_played,
             "work_refs": sorted(line.work_refs),
             "context_work_refs": sorted(self._work_refs(line)),
             "delegation_ids": list(line.delegation_ids),
@@ -348,6 +396,7 @@ class SpokenLines:
     def forget_work(self, branch_ref: str) -> None:
         """Consume only this branch's prior context; in-flight old progress cannot reappear when it settles."""
         self._work_cutoffs[branch_ref] = self._sequence
+        self._predecessor_items.pop(branch_ref, None)
         self.work_told.pop(branch_ref, None)
         for delegation_id, lines in tuple(self.told.items()):
             retained = [line for line in lines if self._work_refs(line) != frozenset((branch_ref,))]
@@ -378,74 +427,72 @@ class SpokenLines:
     def started(self, number: int) -> None:
         """Note response ``number``'s first audio."""
         line = self.lines.get(number)
-        if line is not None:
-            line.outcome = Outcome.PLAYING
+        if line is not None and not line.audio_started:
             line.audio_started = True
             note = getattr(self.settled, "audio_started", None)
             if callable(note):
                 note(line)
 
-    def ended(self, number: int, *, synthesis_failed: bool = False) -> bool:
-        """Return whether this response awaits the aggregator's words, settling any silent line."""
+    def ended(self, number: int, *, outcome: Outcome = Outcome.HEARD, retryable: bool = False) -> Playback | None:
+        """Take a finished response off the output and wait for its aggregator transcript."""
         line = self.lines.get(number)
         if line is None:
-            return False
-        if line.outcome is Outcome.PLAYING:
-            if synthesis_failed:
-                line.outcome = Outcome.SYNTHESIS_FAILED
-            self.ended_lines[number] = self.lines.pop(number)
-            return True
-        self._silent(line)
-        return False
+            return None
+        if not line.audio_started:
+            if outcome is not Outcome.PLAYBACK_FAILED:
+                self._silent(line)
+                return None
+            if retryable and self._retry_silent(line):
+                return None
+        self._finishing[number] = self.lines.pop(number)
+        return Playback(line, outcome)
 
-    def end_played(self, number: int, played: str) -> None:
-        """Settle an exact ended line with the aggregator's text for that response."""
-        line = self.ended_lines.pop(number, None)
-        if line is not None:
-            line.heard = played
-            outcome = Outcome.SYNTHESIS_FAILED if line.outcome is Outcome.SYNTHESIS_FAILED else Outcome.HEARD
-            self._settle(line, outcome)
-
-    def cut(self, number: int | None, interruption: int, *, newest: int | None = None) -> None:
+    def cut(self, number: int | None, *, newest: int | None = None) -> Playback | None:
         """Drop the lines the talker started before the interruption that reached the output.
 
         ``number`` heads the playout; when its audio played, the lines settle once the aggregator reports what played.
         """
         mark = newest if newest is not None else max(self.lines, default=0)
-        lines = tuple(self.lines.pop(each) for each in list(self.lines) if each <= mark)
-        playing = next((line for line in lines if line.number == number and line.outcome is Outcome.PLAYING), None)
+        lines = {each: self.lines.pop(each) for each in list(self.lines) if each <= mark}
+        playing = lines.get(number) if number is not None else None
+        if playing is not None and not playing.audio_started:
+            playing = None
         if playing is None:
-            self._settle_cut(lines, None, "")
-        else:
-            self.cuts[interruption] = Cut(lines, playing)
-
-    def cut_played(self, interruption: int, played: str) -> bool:
-        """Settle the exact cut with only its recorded words and return whether it was pending."""
-        cut = self.cuts.pop(interruption, None)
-        if cut is None:
-            return False
-        self._settle_cut(cut.lines, cut.playing, played)
-        return True
-
-    def _settle_cut(self, lines: Sequence[Line], playing: Line | None, heard: str) -> None:
-        """Settle a cut's lines in order: ``playing`` cut after ``heard``, when any; the others not heard."""
-        for line in lines:
-            if line is playing:
-                line.heard = heard
-                self._settle(line, Outcome.CUT)
-            else:
-                line.heard = ""
+            for line in lines.values():
                 self._settle(line, Outcome.NOT_HEARD)
+            return None
+        self._finishing.update(lines)
+        return Playback(playing, Outcome.CUT, tuple(line for line in lines.values() if line is not playing))
+
+    def played(self, playback: Playback, transcript: str) -> bool:
+        """Settle each line once using the words recorded by Pipecat for its boundary."""
+        played = playback.line
+        if self._finishing.get(played.number) is not played:
+            return False
+        for line in sorted((played, *playback.dropped), key=lambda each: each.number):
+            self._finishing.pop(line.number)
+            if line is played:
+                line.heard = transcript
+                if playback.outcome in (Outcome.SYNTHESIS_FAILED, Outcome.PLAYBACK_FAILED):
+                    line.confirmed_items = line.items_with_audio(playback.sentences)
+                self._settle(line, playback.outcome)
+            else:
+                self._settle(line, Outcome.NOT_HEARD)
+        return True
 
     def _silent(self, line: Line) -> None:
         """Say ``line``, which produced no audio, once more, or settle it as not heard."""
-        if line.again and not line.retried:
-            line.retried, line.outcome = True, Outcome.HANDED
-            self.lines.pop(line.number, None)
-            self.observe("line.retried", line=line.number)
-            self.settled.say_again(line)
-        else:
+        if not self._retry_silent(line):
             self._settle(line, Outcome.NOT_HEARD, audio_exhausted=True)
+
+    def _retry_silent(self, line: Line) -> bool:
+        if not line.again or line.retried:
+            return False
+        line.retried = True
+        self.lines.pop(line.number, None)
+        self.observe("line.retried", line=line.number)
+        self.settled.say_again(line)
+        return True
 
     def _settle(self, line: Line, outcome: Outcome, *, audio_exhausted: bool = False) -> None:
         self.lines.pop(line.number, None)

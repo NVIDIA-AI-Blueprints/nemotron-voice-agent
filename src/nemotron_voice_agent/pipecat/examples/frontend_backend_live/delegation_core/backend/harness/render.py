@@ -9,19 +9,18 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
-    ConductorInput,
-    Request,
-    Steering,
-    TaskSummary,
-    WorkSummary,
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.conductor_context import (
+    context,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+    WorkerAnswer,
     WorkerData,
+    WorkerDraft,
     is_output_content,
+    model_items,
 )
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_EXCERPT_CHARS
 
+from ..port import ConductorInput, Steering, WorkSummary
 from .settings import HarnessPrompts
 
 
@@ -42,15 +41,6 @@ def output_text(item: Mapping[str, Any] | None) -> str | None:
     return content_text(output) if isinstance(output, str) or is_output_content(output) else json.dumps(output)
 
 
-def request_text(request: Request) -> str:
-    """Return the words of a request's user messages."""
-    return "\n".join(
-        text
-        for item in request.input
-        if item.get("role") == "user" and (text := content_text(item.get("content")).strip())
-    )
-
-
 class Renderer:
     """The writer of the IM's items as the agent's prompt text, by the ``backend.harness.prompts`` templates."""
 
@@ -62,13 +52,15 @@ class Renderer:
         """Write ``items`` as a transcript: one paragraph per message, call or output, an output naming its call."""
         names: dict[str, str] = {}
         parts = []
-        for item in items:
+        for item in model_items(items):
             line = self._item(item, names)
             if line:
                 parts.append(line)
         return "\n\n".join(parts)
 
     def _item(self, item: dict, names: dict[str, str]) -> str:
+        if isinstance(item, (WorkerAnswer, WorkerDraft)):
+            return item.reference()
         kind = item.get("type", "message")
         if kind == "function_call":
             names[item.get("call_id", "")] = item.get("name", "")
@@ -79,11 +71,11 @@ class Renderer:
         if kind != "message":
             return ""
         text = content_text(item.get("content")).strip()
-        if not text or isinstance(item, WorkerData):
-            return text
         role = item.get("role")
+        if not text or (isinstance(item, WorkerData) and role != "assistant"):
+            return text
         if role == "developer":
-            return json.dumps({"role": "developer", "id": item.get("id"), "content": text}, ensure_ascii=False)
+            return f"Application context:\n{text}"
         template = self.prompts.assistant if role == "assistant" else self.prompts.user
         return template.format(text=text)
 
@@ -96,83 +88,74 @@ class Renderer:
         return self.transcript(steering.items)
 
     def conductor_input(self, given: ConductorInput, *, fresh: bool) -> str:
-        """Write one ``decide()``'s input; ``fresh`` when the session has read nothing of the conversation."""
-        conversation = given.conversation if fresh else given.conversation[given.new_from :]
-        requests = []
-        for request in given.arrivals:
-            text = request_text(request)
-            if request.caller_lines:
-                text = json.dumps({"source_lines": request.caller_lines}, ensure_ascii=False) + "\n" + text
-            requests.append(self.prompts.arrival.format(delegation=request.delegation_id, text=text))
-        arrivals = "\n\n".join(requests)
-        works = "\n".join(
-            [json.dumps({"routing_targets": given.routing_targets()}), *(self._work(work) for work in given.works)]
+        """Present new requests and current work in separate blocks."""
+        data = context(given, fresh=fresh)
+        arrivals = "\n\n".join(
+            self.prompts.arrival.format(delegation=row["delegation_id"], text=self._dialogue(row["messages"]))
+            for row in data["new_requests"]
         )
-        if given.available_worker_slots is not None:
-            works += "\n" + json.dumps({"available_worker_slots": given.available_worker_slots})
-        if given.attempt > 1:
-            works += "\n" + json.dumps({"placement_attempt": given.attempt})
-        if given.decision_rejection is not None:
-            works += "\n" + json.dumps({"decision_rejection": given.decision_rejection})
-        if given.clarifications:
-            works += "\n" + json.dumps({"pending_clarifications": given.clarifications})
-        if given.control_actions:
-            works += "\n" + json.dumps({"control_actions": given.control_actions})
+        works = [self._work(summary, row) for summary, row in zip(given.works, data["works"], strict=True)]
+        works.append("Eligible routing targets: " + json.dumps(data["routing_targets"], ensure_ascii=False))
+        if "available_worker_slots" in data:
+            works.append(f"Available worker slots: {data['available_worker_slots']}")
+        if "placement_attempt" in data:
+            works.append("The previous turn ended without a complete decision.")
+        if questions := data.get("pending_clarifications"):
+            works.append("Pending routing questions:\n" + self._rows(questions))
+        if outcomes := data.get("control_actions"):
+            works.append("Recent routing outcomes:\n" + self._rows(outcomes))
+        conversation = [self._dialogue(data.get("conversation", ()))]
+        if references := data.get("previous_backend_replies"):
+            conversation.append("Earlier backend replies (reference only):\n" + "\n".join(references))
         return self.prompts.conductor_input.format(
             arrivals=arrivals or self.prompts.none,
-            works=works or self.prompts.none,
-            conversation=self.transcript(conversation) or self.prompts.none,
+            works="\n\n".join(works),
+            conversation="\n\n".join(part for part in conversation if part) or self.prompts.none,
         )
 
-    def _work(self, work: WorkSummary) -> str:
-        requests = "; ".join(
-            json.dumps(
-                {
-                    "delegation_id": request.delegation_id,
-                    "delivery": request.delivery,
-                    "text": (
-                        request_text(request)[-CALLER_EXCERPT_CHARS:]
-                        if request.caller_excerpt is None
-                        else request.caller_excerpt
-                    ),
-                },
-                ensure_ascii=False,
+    @staticmethod
+    def _rows(rows: Sequence[dict]) -> str:
+        return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+    @staticmethod
+    def _dialogue(messages: Sequence[dict]) -> str:
+        parts = []
+        for row in messages:
+            role = row["role"]
+            if source := row.get("source_message_id"):
+                parts.append(f"Caller [{source}, sequence {row['sequence']}]: {row['text']}")
+            elif role in ("user", "assistant"):
+                parts.append(f"{'Caller' if role == 'user' else 'Assistant'}: {row['text']}")
+            else:
+                parts.append(row["text"])
+        return "\n".join(parts)
+
+    def _work(self, summary: WorkSummary, row: dict) -> str:
+        tasks = []
+        for task, view in zip(summary.tasks, row["tasks"], strict=True):
+            state = {
+                key: value
+                for key, value in view.items()
+                if key not in ("task_id", "brief", "answer", "question", "questions")
+            }
+            question = self._rows(view["questions"]) if "questions" in view else view.get("question")
+            tasks.append(
+                self.prompts.task.format(
+                    task=task.task_id,
+                    state=json.dumps(state, ensure_ascii=False),
+                    seconds=round(task.seconds),
+                    brief=self.prompts.brief.format(brief=task.brief) if task.brief else "",
+                    question=self.prompts.question.format(question=question) if question else "",
+                    steps=", ".join(task.steps) or self.prompts.none,
+                    note=task.progress or self.prompts.none,
+                    answer=self.prompts.answer.format(answer=view["answer"]) if "answer" in view else "",
+                )
             )
-            for request in work.requests
-        )
         return self.prompts.work.format(
-            work=work.work_id,
-            state=work.state,
-            after_call=self.prompts.after_call if work.after_call else "",
-            carrier=work.carrier,
-            requests=requests or self.prompts.none,
-            tasks="\n".join(self._task(task) for task in work.tasks),
-        )
-
-    def _task(self, task: TaskSummary) -> str:
-        excerpt = task.answer if task.answer is not None else task.answer_end
-        state = {
-            "state": task.state,
-            "stop": task.stop,
-            "answer_publication": task.answer_publication,
-            "tool_results": task.tool_results,
-            "tool_results_omitted": task.tool_results_omitted,
-        }
-        for name in ("continues", "successor_task_id", "successor_work_id", "steering"):
-            value = getattr(task, name)
-            if value is not None:
-                state[name] = value
-        return self.prompts.task.format(
-            task=task.task_id,
-            state=json.dumps(state),
-            seconds=round(task.seconds),
-            brief=self.prompts.brief.format(brief=task.brief) if task.brief else "",
-            question=self.prompts.question.format(question=json.dumps(task.questions, ensure_ascii=False))
-            if task.questions
-            else self.prompts.question.format(question=task.question)
-            if task.question
-            else "",
-            steps=", ".join(task.steps) or self.prompts.none,
-            note=task.progress or self.prompts.none,
-            answer=self.prompts.answer.format(answer=excerpt) if excerpt else "",
+            work=summary.work_id,
+            state=summary.state,
+            after_call=self.prompts.after_call if summary.after_call else "",
+            carrier=summary.carrier,
+            requests=self._rows(row["requests"]) + "\n" if row.get("requests") else "",
+            tasks="\n".join(tasks),
         )

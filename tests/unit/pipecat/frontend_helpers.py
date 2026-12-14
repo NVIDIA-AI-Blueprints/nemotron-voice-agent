@@ -61,6 +61,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import
     FrontendSpec,
     build_frontend,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import PlaybackOutput
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import LLM_SERVICES, RESPONSE_FORMATS
@@ -81,8 +82,11 @@ SENTENCE = re.compile(r"\s*(.+?[.!?])\s+", re.S)
 
 
 def decision(action: str, speech: str = "", *, size: int = 6, finish: str = "stop") -> list:
-    """Return a streamed ``{action, speech}`` decision: its JSON in pieces of ``size`` characters, then its finish."""
-    text = json.dumps({"action": action, "speech": speech})
+    """Return the decision as JSON chunks, with speech for a reply and lead_in for a handoff."""
+    body = {"action": action, "speech": "" if action == "delegate" else speech}
+    if action == "delegate":
+        body["lead_in"] = speech
+    text = json.dumps(body)
     return [chunk(text[at : at + size]) for at in range(0, len(text), size)] + [chunk(finish=finish)]
 
 
@@ -203,21 +207,29 @@ class SpeakingOutput(FrameProcessor):
             await self.broadcast_frame(BotStoppedSpeakingFrame)
 
 
-class TransportOutput(BaseOutputTransport):
+class AudioSink(BaseOutputTransport):
     """Pipecat's own output transport, writing reply audio in real time in chunks of ``chunk_ms``."""
 
-    def __init__(self, *, chunk_ms: int = 200, **kwargs):
+    def __init__(self, *, chunk_ms: int = 200, reject_first: bool = False, **kwargs):
         chunks = chunk_ms // 10
         params = TransportParams(audio_out_enabled=True, audio_out_sample_rate=24000, audio_out_10ms_chunks=chunks)
         super().__init__(params, **kwargs)
+        self.reject_first = reject_first
 
     async def start(self, frame):
         await super().start(frame)
         await self.set_transport_ready(frame)
 
     async def write_audio_frame(self, frame) -> bool:
+        if self.reject_first:
+            self.reject_first = False
+            return False
         await asyncio.sleep(len(frame.audio) / (frame.sample_rate * 2 * frame.num_channels))
         return True
+
+
+class TransportOutput(PlaybackOutput, AudioSink):
+    """Exercise the example's playback tracking with timed audio writes."""
 
 
 class HeldStream(FakeStream):

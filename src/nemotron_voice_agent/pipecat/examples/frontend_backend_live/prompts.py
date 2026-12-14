@@ -40,14 +40,37 @@ class WriterNotes(StrictSettings):
 
     told: StrictStr
     newer: StrictStr
+    heard_label: StrictStr = "What the caller already heard:\n"
+    heard_task_label: StrictStr | None = None
+    pending: StrictStr = "<pending_work>\nStill working:\n{work}\n</pending_work>"
+    unfinished: StrictStr
+    outcome: StrictStr = "Outcome of the caller's request:\n{text}"
+    amounts: StrictStr | None = None
+    ready_cue: StrictStr | None = None
+    interrupted_cue: StrictStr | None = None
+    interrupted_pending_cue: StrictStr | None = None
+    outcome_cue: StrictStr | None = None
+    task_cue: StrictStr | None = None
+
+    @field_validator("heard_task_label")
+    @classmethod
+    def check_heard_task_label(cls, template: str | None) -> str | None:
+        """Check the playback label with the name supplied by the frontend."""
+        if template is not None:
+            try:
+                template.format(task="task")
+            except (ValueError, KeyError, IndexError, AttributeError) as exc:
+                raise ValueError("heard_task_label must format with {task}") from exc
+        return template
 
 
 class CallHints(StrictSettings):
-    """The description of ``speech`` in each call's JSON schema, by the call's role."""
+    """Descriptions of the frontend model calls' JSON output fields."""
 
     talker: StrictStr
     answer: StrictStr
     progress: StrictStr
+    lead_in: StrictStr
 
 
 class RoutingTools(StrictSettings):
@@ -58,7 +81,7 @@ class RoutingTools(StrictSettings):
 
 
 class WorkTexts(StrictSettings):
-    """The words of one open delegation's line in the work note."""
+    """Labels and task descriptions in the frontend's work summary."""
 
     item: StrictStr
     progress_item: StrictStr
@@ -68,6 +91,10 @@ class WorkTexts(StrictSettings):
     steps: StrictStr
     waiting: StrictStr
     update: StrictStr
+    request_group: StrictStr = "Caller request: {request}"
+    task_status: StrictStr = "Task status"
+    ready_results: StrictStr = "Ready to tell"
+    work_item: StrictStr = "Work item {number}"
 
 
 class TranscriptText(StrictSettings):
@@ -99,8 +126,10 @@ class PromptSet(StrictSettings):
     typed_request_label: StrictStr
     work_texts: WorkTexts
     update_label: StrictStr
+    progress_label: StrictStr | None = None
     answer_cue: StrictStr | None = None
     routing_question: StrictStr | None = None
+    source_outcome: StrictStr | None = None
     notice_update: StrictStr
     attachment_note: StrictStr | None = None
     result_label: StrictStr
@@ -113,16 +142,32 @@ class PromptSet(StrictSettings):
     frame_after: StrictStr
     writer_frame_before: StrictStr
     writer_frame_after: StrictStr
-    caller_label: StrictStr
     runtime_label: StrictStr
     decision_cue: StrictStr
-    newest_turn: StrictStr
     json_rules: StrictStr
+    writer_batch_rules: StrictStr
+    routing_json_rules: StrictStr
     tool_frame_before: StrictStr | None = None
     tool_routing: StrictStr | None = None
     tool_rules: StrictStr | None = None
     tools: RoutingTools = RoutingTools()
     empty_turn_note: StrictStr
+
+    @field_validator("writer_batch_rules")
+    @classmethod
+    def check_writer_batch_rules(cls, template: str) -> str:
+        """Check that the batch rules can include the reply's field names."""
+        try:
+            fields = {
+                (name, spec, conversion)
+                for _, name, spec, conversion in Formatter().parse(template)
+                if name is not None
+            }
+            if fields != {("keys", "", None)}:
+                raise ValueError("missing {keys}")
+        except ValueError as exc:
+            raise ValueError("writer_batch_rules must format with {keys}") from exc
+        return template
 
     @field_validator("notice_update")
     @classmethod
@@ -182,6 +227,11 @@ class Prompts:
             raise KeyError(f"agent_prompts.{group}.{name} in {self.path} has no text")
         return content.strip()
 
+    def preset_routing(self, name: str) -> str:
+        """Read optional Talker-only instructions for a catalog preset."""
+        entries = self.agent_prompts.get("Routing")
+        return self.text("Routing", name) if isinstance(entries, Mapping) and name in entries else ""
+
     def with_overrides(self, overrides: Mapping[str, str], *, editable: set[str]) -> Prompts:
         """Apply the browser's edits to this session's prompt snapshot, retaining catalog separators."""
         groups = dict(self.agent_prompts)
@@ -222,18 +272,15 @@ def _group[T: StrictSettings](model: type[T], groups: Mapping[str, Any], group: 
     try:
         return model.model_validate(nested)
     except ValidationError as error:
-        raise ValueError(f"{where}: {error}{catalog_migration_hint(path)}") from None
+        raise ValueError(f"{where}: {error}{catalog_hint(path)}") from None
 
 
-def catalog_migration_hint(path: Path) -> str:
-    """Point custom catalog users to the current prompt and tool contracts."""
+def catalog_hint(path: Path) -> str:
+    """Point custom catalog users to the shipped prompt and tool definitions."""
     shipped = Path(__file__).with_name("prompts.yaml").resolve()
     if path.resolve() == shipped:
         return ""
-    return (
-        "\nTo update a custom Live catalog, start from the shipped prompts.yaml and reapply your custom text "
-        "using the current Cascade, Lines, and Core entries and tool schemas."
-    )
+    return "\nUse the Cascade, Lines, and Core entries and tool schemas from the shipped prompts.yaml."
 
 
 def load_prompts() -> Prompts:

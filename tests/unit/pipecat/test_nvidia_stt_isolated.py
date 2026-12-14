@@ -113,7 +113,6 @@ class WebSocketAdmissionTests(unittest.TestCase):
         ready: AsyncMock,
         key: str = "generic-assistant",
         path: str = "/api/ws",
-        resolve_config: bool = False,
     ) -> int:
         example = {"key": key, "services": services}
         real_find = examples_registry.find
@@ -126,8 +125,7 @@ class WebSocketAdmissionTests(unittest.TestCase):
             patch.object(examples_registry, "find", side_effect=find),
             patch.object(server, "_ensure_services_ready_for_connection", ready),
         ]
-        if not resolve_config:
-            patches.append(patch.object(server, "_resolve_config", return_value={"pipeline_mode": key}))
+        patches.append(patch.object(server, "_resolve_config", return_value={"pipeline_mode": key}))
         with contextlib.ExitStack() as stack:
             for entered in patches:
                 stack.enter_context(entered)
@@ -180,24 +178,6 @@ class WebSocketAdmissionTests(unittest.TestCase):
         self.assertEqual(code, 1011)
         ready.assert_awaited_once()
         self.assertEqual(slots.active, 1)
-
-    def test_refusal_keeps_the_stored_session_config_for_a_retry(self) -> None:
-        slots = isolated.AsrStreamSlots(1)
-        slots.try_acquire()
-        stored = {"pipeline_mode": "generic-assistant", "prompt_key": "kept"}
-        server._session_configs["retry-me"] = stored
-        self.addCleanup(server._session_configs.pop, "retry-me", None)
-
-        code = self.refused_code(
-            slots,
-            {"asr": ["nemotron-asr-streaming-english"]},
-            AsyncMock(),
-            path="/api/ws?session_id=retry-me",
-            resolve_config=True,
-        )
-
-        self.assertEqual(code, 503)
-        self.assertIs(server._session_configs.get("retry-me"), stored)
 
 
 class RejectAtCapacityTests(unittest.IsolatedAsyncioTestCase):

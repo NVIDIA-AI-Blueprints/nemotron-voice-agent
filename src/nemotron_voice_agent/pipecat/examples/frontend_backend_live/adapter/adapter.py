@@ -138,6 +138,7 @@ class CascadeAdapter(PipelineHost):
         user_params,
         talker: type[TalkerChat] = TalkerChat,
         response_format: ResponseFormat = RESPONSE_FORMATS[JsonSchema.name],
+        preset_routing: str = "",
     ):
         """Hold everything the session needs; nothing runs until :meth:`start`."""
         super().__init__()
@@ -147,6 +148,7 @@ class CascadeAdapter(PipelineHost):
         self.instructions, self.stt, self.tts, self.user_params = instructions, stt, tts, user_params
         self.prompts, self.talker = prompts, talker
         self.item_text, self.response_format = item_text, response_format
+        self.preset_routing = preset_routing
         self.frontend: Frontend | None = None
         self.voice: Voice | None = None
         self._closed = False
@@ -166,13 +168,15 @@ class CascadeAdapter(PipelineHost):
         voice, tts_entry = session.audio.output.voice, catalog.service("tts")
         overrides = {"tts_voice_id": listed_voice(voice["id"], tts_entry)} if isinstance(voice, dict) else {}
         endpoint = catalog.model(live.slot, overrides)
+        custom_instructions = own_instructions(session)
         return cls(
             session,
             transport,
             connection,
             live_config=live,
             frontend_endpoint=endpoint,
-            instructions=own_instructions(session) or prompts.text("Talker", live.prompt),
+            instructions=custom_instructions or prompts.text("Talker", live.prompt),
+            preset_routing=prompts.preset_routing(live.prompt) if custom_instructions is None else "",
             prompts=prompts,
             stt=build_stt(overrides, catalog.service("asr")),
             tts=build_tts(overrides, tts_entry),
@@ -227,6 +231,7 @@ class CascadeAdapter(PipelineHost):
             user_params=self.user_params,
             delegation=delegation,
             item_text=self.item_text,
+            preset_routing=self.preset_routing,
         )
         edges = self.edges(
             transport=self.transport,
@@ -244,8 +249,8 @@ class CascadeAdapter(PipelineHost):
         if self.voice is None:
             return None
         voice = self.voice
-        routing = voice.layout.routing("\n\n".join(voice.instructions), voice.worknote.line(), "")
-        messages = routing.messages(voice.conversation(labeled=True))
+        routing = voice.layout.routing("\n\n".join(voice.instructions), voice.worknote.line())
+        messages = routing.messages(voice.conversation(routing=True))
         return LLMContextSummarizationUtil.estimate_context_tokens(LLMContext(messages))
 
     def context_window_tokens(self) -> int | None:
@@ -280,6 +285,7 @@ class CascadeAdapter(PipelineHost):
             "config": self.live_config.model_dump(),
             "prompts": {"cascade": self.prompts.cascade.model_dump(), "lines": self.prompts.lines.model_dump()},
             "instructions": self.instructions,
+            "preset_routing": self.preset_routing,
             "endpoint": endpoint,
             "delegation": self.config.delegation.model_dump(),
         }
@@ -333,7 +339,7 @@ class CascadeAdapter(PipelineHost):
         return {
             "model": self.frontend_endpoint.model,
             "prompt": self._talker_prompt(),
-            "messages": self.voice.conversation(labeled=True),
+            "messages": self.voice.conversation(),
         }
 
     def _talker_prompt(self) -> list[dict]:
@@ -347,7 +353,8 @@ class CascadeAdapter(PipelineHost):
         parts = [{"source": part.source, "text": part.text} for part in layout.routing_parts(instructions)]
         rules = layout.routing_texts.rules
         parts.append({"source": rules.source, "text": rules.text})
-        parts.append({"source": "runtime data, after the conversation", "text": self.voice.runtime_data()})
+        if runtime := self.voice.runtime_data():
+            parts.append({"source": "runtime data", "text": runtime})
         return parts
 
     async def close(self) -> None:

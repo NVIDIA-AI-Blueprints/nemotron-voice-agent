@@ -16,7 +16,9 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     CallerMessage,
     Cancel,
     CompleteDecision,
+    ContextBudgetExceeded,
     DecisionRejected,
+    IncompleteDecision,
     Start,
     Steer,
     TaskSpec,
@@ -27,7 +29,11 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     RECORD_TEXT_CHARS,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData, message_text
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+    WorkerData,
+    input_item,
+    message_text,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import MAX_KEPT_CLOSED
 from tests.unit.pipecat.core_helpers import load
 from tests.unit.pipecat.delegation_core.helpers import (
@@ -121,6 +127,15 @@ class WorksCase(IMCase):
 
 
 class PlacementTests(WorksCase):
+    async def test_a_worker_can_start_with_room_for_only_one_copy_of_its_assignment(self):
+        brief = "Find available rooms. " + "x" * 1100
+        adapter = ScriptedAdapter([answer()], conductor=planned(split(brief)), max_running=2)
+        im = self.session(adapter, context_tokens=500)
+        events = await self.request(im, "Check the availability.", "D1", timeout=2)
+        self.assertEqual(texts(events), ["Done."])
+        (worker,) = adapter.runs
+        self.assertEqual(str(worker.histories[0]).count(brief), 1)
+
     async def test_operational_status_without_work_is_rejected_before_effects_and_can_be_clarified(self):
         rejected = []
 
@@ -183,20 +198,15 @@ class PlacementTests(WorksCase):
             if source == "D2":
                 return await place(Steer((source,), (WorkTarget("W1", ("W1.2",)),)))
             attempts.append(given.attempt)
-            if given.attempt == 1:
-                self.assertIsNone(given.decision_rejection)
-                before = len(im.ledger.controls), list(im.ledger.works)
-                try:
-                    return await place(Steer((source,), (WorkTarget("W1", ("W1.2",)),)))
-                except DecisionRejected as error:
-                    rejected.append(json.loads(str(error)))
-                    self.assertEqual((len(im.ledger.controls), list(im.ledger.works)), before)
-                    self.assertEqual(im.ledger.delegations[source].state, "queued")
-                    self.assertIn(source, im.arrivals)
-                    self.assertNotIn(im._decision_epoch, im.executor.submissions)
-                    raise
+            before = len(im.ledger.controls), list(im.ledger.works)
+            with self.assertRaises(DecisionRejected) as refusal:
+                await place(Steer((source,), (WorkTarget("W1", ("W1.2",)),)))
+            rejected.append(json.loads(str(refusal.exception)))
+            self.assertEqual((len(im.ledger.controls), list(im.ledger.works)), before)
+            self.assertEqual(im.ledger.delegations[source].state, "queued")
+            self.assertIn(source, im.arrivals)
+            self.assertNotIn(im._decision_epoch, im.executor.submissions)
             current = next(task for work in given.works for task in work.tasks if task.task_id == "W2.1")
-            self.assertEqual(json.loads(given.decision_rejection), rejected[0])
             self.assertEqual((current.continues, current.steering), ("W1.2", "continuable"))
             return await place(Steer((source,), (WorkTarget("W2", ("W2.1",)),)))
 
@@ -211,7 +221,7 @@ class PlacementTests(WorksCase):
         await self.request(im, "Check both orders.", "D1", timeout=2)
         await self.request(im, "Update the second order.", "D2", timeout=2)
         events = await self.request(im, "Continue with that order.", "D3", timeout=2)
-        self.assertEqual((attempts, texts(events), len(adapter.runs)), ([1, 2], ["Latest status."], 4))
+        self.assertEqual((attempts, texts(events), len(adapter.runs)), ([1], ["Latest status."], 4))
         self.assertEqual((rejected[0]["reason"], rejected[0]["executed"]), ("continued_targets", False))
         self.assertEqual(self.traced("im.decision.rejected"), rejected)
         self.assertEqual(
@@ -228,7 +238,7 @@ class PlacementTests(WorksCase):
         )
         self.assertEqual(im.ledger.tasks["W1.2"].successor_task_id, "W2.1")
         self.assertEqual(im.ledger.tasks["W2.1"].successor_task_id, "W3.1")
-        self.assertEqual(len([row for row in self.traced("im.decide.retry") if row["delegation_ids"] == ["D3"]]), 1)
+        self.assertFalse(self.traced("im.decide.retry"))
 
     async def test_a_continued_target_does_not_replay_a_valid_independent_stop(self):
         attempts = []
@@ -300,10 +310,16 @@ class PlacementTests(WorksCase):
         )
         await self.request(im, "Check these separate matters.", "D1", timeout=2)
         await self.request(im, "Continue the other order.", "D2", timeout=2)
+        answer_id = im.ledger.tasks["W2.1"].answer_item_id
         for number in range(3, MAX_KEPT_CLOSED + 5):
             await self.request(im, "A separate job.", f"D{number}", timeout=2)
         self.assertNotIn("W2", im.ledger.works)
         self.assertNotIn("W2.1", im.thread_history)
+        _, history = im.conversation.window()
+        reference = next(item for item in history if item.get("id") == answer_id)
+        rendered = input_item(reference)
+        self.assertEqual(rendered["role"], "user")
+        self.assertEqual(rendered["content"][0]["text"], "Earlier worker answer (reference only):\nIts continuation.\n")
         predecessor = im.ledger.tasks["W1.2"]
         self.assertEqual((predecessor.successor_work_id, predecessor.successor_task_id), ("W2", "W2.1"))
         self.assertEqual(im.task_steering_state(predecessor), "continued")
@@ -315,6 +331,60 @@ class PlacementTests(WorksCase):
         self.assertIsNone(im.ledger.tasks["W1.1"].successor_task_id)
         self.assertEqual(im.ledger.tasks["W1.1"].questions[0].owner_task_id, "W1.1")
         self.assertEqual((list(im.ledger.works), len(adapter.runs)), before)
+
+    async def test_completed_tool_evidence_survives_pruning_only_in_the_exact_continuation(self):
+        last = MAX_KEPT_CLOSED + 5
+
+        async def route(given, place):
+            source = given.arrivals[0].delegation_id
+            number = int(source[1:])
+            if number == 1:
+                tasks = (TaskSpec("Check the account."), TaskSpec("Check the other account."))
+            elif number <= last:
+                tasks = (TaskSpec("Continue the account check.", f"W{number - 1}.1"),)
+            else:
+                tasks = (TaskSpec("An independent lookup."),)
+            return await place(Start((source,), tasks))
+
+        def result(identity, value):
+            def recorded(run):
+                run.task.tool_started(call_item("lookup", {}, identity), "accounts")
+                run.task.tool_outcome(identity, value, "done")
+
+            return Act(recorded)
+
+        verified = "Verified usage was 15.1 GB. " + "details " * 250
+        im, adapter = self.scripted_session(
+            [result("call_verified", verified), answer()],
+            [result("call_independent", "Unrelated result."), answer()],
+            conductor=ScriptedConductor(route),
+            max_running=2,
+        )
+        for number in range(1, last + 1):
+            await self.request(im, "Check the usage.", f"D{number}", timeout=2)
+
+        self.assertEqual(len(im.ledger.works), MAX_KEPT_CLOSED)
+        self.assertNotIn("W1", im.ledger.works)
+        self.assertNotIn("call_verified", im.ledger.actions)
+        worker = adapter.runs[-1]
+        context = str(worker.histories[0])
+        self.assertIn("Verified usage was 15.1 GB", context)
+        self.assertNotIn("Unrelated result", context)
+        self.assertNotIn("Verified usage was 15.1 GB", str(worker.task.conversation.backend_state_for_budget(200)))
+        with self.assertRaises(ContextBudgetExceeded):
+            worker.task.history(extra=ask("New request. " + "x" * (4 * (im.settings.context_tokens - 200))))
+
+        worker.task.conversation.join(
+            [
+                call_item("lookup", {}, "call_verified"),
+                {"type": "function_call_output", "call_id": "call_verified", "output": "A distinct result."},
+            ]
+        )
+        state = json.loads(worker.task.backend_state()[0]["content"][0]["text"])["private_backend_state"]
+        self.assertEqual(state["execution_facts"][0]["output"], verified)
+
+        await self.request(im, "Look up a new account.", f"D{last + 1}", timeout=2)
+        self.assertNotIn("Verified usage was 15.1 GB", str(adapter.runs[-1].histories[0]))
 
     async def test_a_task_waiting_for_the_app_holds_no_slot(self):
         gates = [asyncio.Event(), asyncio.Event()]
@@ -359,7 +429,7 @@ class PlacementTests(WorksCase):
             batches.append(sources)
             if len(batches) == 1:
                 callbacks.append(asyncio.create_task(place(Start(sources))))
-                return
+                raise IncompleteDecision("The turn ended before the callback could apply a decision")
             await place(Start(sources))
 
         adapter = ScriptedAdapter([answer("Current result.")], conductor=ScriptedConductor(plan), max_running=2)
@@ -409,17 +479,23 @@ class PlacementTests(WorksCase):
         self.assertEqual(task.progress, "Checking stock.")
         gate.set()
 
-    async def test_an_omitted_bound_source_is_rejected_before_effects_and_corrected_in_the_same_call(self):
+    async def test_a_complete_decision_cancels_older_starts_and_preserves_later_work(self):
         receipts, callbacks = [], []
         stop = Cancel(("D2",), (), scope="all")
-        decision = CompleteDecision((stop, Start(("D3",))))
+        earlier = Start(("D1",), (TaskSpec("Find available rooms."), TaskSpec("Check room rates.")))
+        later = Start(("D3",), (TaskSpec("Check shop hours."),))
+        decision = CompleteDecision((earlier, stop, later), model_authored=True)
 
         async def complete(given, place):
             callbacks.append(place)
             with self.assertRaisesRegex(DecisionRejected, "missing: D3"):
                 await place(stop)
+            with self.assertRaisesRegex(DecisionRejected, "Targeted stops require existing Work IDs.*scope: all"):
+                await place(CompleteDecision((Cancel(("D2",), (WorkTarget("D2"),)), Start(("D1",)), Start(("D3",)))))
+            with self.assertRaisesRegex(DecisionRejected, "A stop with scope: all cannot also select targets"):
+                await place(CompleteDecision((earlier, Cancel(("D2",), (WorkTarget("W1"),), scope="all"), later)))
             with self.assertRaisesRegex(DecisionRejected, "A stopped queued request cannot also be used"):
-                await place(CompleteDecision((*decision.actions, Start(("D1",)))))
+                await place(CompleteDecision((Start(("D1", "D3")), stop)))
             self.assertEqual((im.arrivals, im.ledger.works, im.ledger.controls), (["D1", "D2", "D3"], {}, {}))
             self.assertFalse(adapter.runs)
             receipts.extend(await asyncio.gather(place(decision), place(decision)))
@@ -441,7 +517,9 @@ class PlacementTests(WorksCase):
         await self.until(lambda: len(receipts) == 2, "both duplicate submission receipts")
         original, duplicate = receipts
         self.assertEqual(original, duplicate)
-        self.assertEqual(json.loads(original)["actions"][0]["receipt"]["cancelled_delegation_ids"], ["D1"])
+        stopped, started = json.loads(original)["actions"]
+        self.assertEqual(stopped["receipt"]["cancelled_delegation_ids"], ["D1"])
+        self.assertEqual(started["sources"], ["D3"])
         self.assertEqual(await callbacks[0](decision), TEXTS.refusal("ended"))
         no_work = await self.request(im, "Cancel all current tasks.", "D4", timeout=2)
         self.assertEqual((answers(no_work), no_work[-1]["type"]), ([TEXTS.no_active_work_line], "response.completed"))
@@ -451,9 +529,12 @@ class PlacementTests(WorksCase):
         receipts = []
 
         async def invalid_then_partial(given, place):
-            invalid = CompleteDecision((Start(("D2",)), Steer(("D9",), (WorkTarget("W1"),))))
-            with self.assertRaisesRegex(ValueError, "bound pending caller sources"):
+            invalid = CompleteDecision((Start(("D2",)), Steer(("D2.2",), (WorkTarget("W1"),))))
+            with self.assertRaises(DecisionRejected) as refused:
                 await place(invalid)
+            self.assertIn('pending request IDs ["D2", "D3", "D4"]', str(refused.exception))
+            self.assertIn('Remove these non-pending IDs: ["D2.2"]', str(refused.exception))
+            self.assertIn("Use source_message_id in caller_lines", str(refused.exception))
             self.assertEqual((list(im.ledger.works), len(adapter.runs), len(im.ledger.controls)), (["W1"], 1, 1))
             self.assertEqual(im.ledger.delegations["D2"].state, "queued")
             receipts.append(
@@ -480,7 +561,9 @@ class PlacementTests(WorksCase):
         )
         first = im.admit(ask("Check the tea order."), delegation_id="D1")
         await self.until(lambda: len(adapter.runs) == 1, "tea order started")
-        second = im.admit(ask("Send the coffee order."), delegation_id="D2", settings=APP)
+        second = im.admit(
+            [*ask("Send the coffee order."), *ask("Use the saved address.")], delegation_id="D2", settings=APP
+        )
         third = im.admit(ask("Stop both orders."), delegation_id="D3")
         fourth = im.admit(ask("Check the menu."), delegation_id="D4", settings=APP)
         tea, coffee, stop_result, menu = await asyncio.gather(*(read(r) for r in (first, second, third, fourth)))
@@ -556,6 +639,16 @@ class PlacementTests(WorksCase):
                 await self.request(im, "And for two.", "D2", timeout=2)
                 linked = (im.ledger.works["W2"].continues, adapter.runs[1].task.continues)
                 self.assertEqual(linked, (continues, continues))
+                previous = im.ledger.tasks["W1.1"]
+                reference = next(
+                    item for item in adapter.runs[1].histories[0] if item.get("id") == previous.answer_item_id
+                )
+                self.assertEqual(reference["role"], "assistant")
+                rendered = input_item(reference)
+                self.assertEqual(rendered["role"], "user")
+                self.assertEqual(
+                    rendered["content"][0]["text"], f"Earlier worker answer (reference only):\n{previous.answer}\n"
+                )
                 dequeued = [fields["continues"] for fields in self.traced("backend.dequeue")]
                 self.assertEqual(dequeued, [None, continues])
 
@@ -657,7 +750,7 @@ class SteeringTests(WorksCase):
         self.assertNotIn(QUESTION, str(adapter.runs[2].histories[0]))
         done.set()
 
-    async def test_the_records_list_a_steered_request_once_under_the_work_it_joins(self):
+    async def test_a_steer_keeps_caller_text_separate_from_the_selected_work_records(self):
         food, drink = asyncio.Event(), asyncio.Event()
         scripts = ([answer()], [wait(food), checkpoint(), answer()], [wait(drink), checkpoint(), answer()])
         plans = (
@@ -679,8 +772,12 @@ class SteeringTests(WorksCase):
         for run in adapter.runs[1:]:
             with self.subTest(run.task.task_id):
                 (batch,) = [given.steering for given in run.boundaries if given.steering is not None]
-                lines = {line["work"]: line["requests"] for line in records_of(batch.items[-1])}
-                self.assertEqual(lines, {"W2": ["Food and a drink.", "Make it vegan."]})
+                (state,) = records_of(batch.items[-1])
+                self.assertNotIn("requests", state)
+                self.assertEqual(sum("Make it vegan." in str(item) for item in batch.items), 1)
+        await self.until(lambda: "W2" not in im.works, "the work to finish")
+        records_head = TEXTS.records_block.split("{records}")[0].rstrip()
+        self.assertNotIn(records_head, str(im.conversation.window()[1]))
 
 
 class EndingsTests(IMCase):
@@ -735,7 +832,11 @@ class EndingsTests(IMCase):
                     second = im.admit(ask("What happened to that order?"), delegation_id="D2")
                     await self.until(lambda adapter=adapter: len(adapter.runs) == 3, "the delayed exact continuation")
                     current = adapter.runs[2].task
-                    own, settings, receipts = current.view.own(), current.request(), dict(current.input_receipts)
+                    own, settings, receipts = (
+                        current.conversation.own(),
+                        current.request(),
+                        dict(current.input_receipts),
+                    )
                     await self.request(im, "An unrelated secret request.", "D3", timeout=2)
                     adapter.runs[3].task.tool_outcome("call_unrelated", "Unrelated secret result.", "done")
 
@@ -754,7 +855,8 @@ class EndingsTests(IMCase):
                     current.refresh_history()
                     self.assertEqual(current.history(), history)
                     self.assertEqual(
-                        (current.view.own(), current.request(), current.input_receipts), (own, settings, receipts)
+                        (current.conversation.own(), current.request(), current.input_receipts),
+                        (own, settings, receipts),
                     )
                     self.assertEqual(current.history_mode, "focused" if focused else "shared")
                     state = json.loads(current.backend_state()[0]["content"][0]["text"])["private_backend_state"]
@@ -1443,10 +1545,10 @@ class AfterCallTests(WorksCase):
         self.assertEqual((kept.after_call, task.answer), (True, long[:RECORD_TEXT_CHARS]))
         self.assertEqual(task.steps, ("lookup: done",) * RECORD_STEPS)
         self.assertEqual((plain.after_call, plain.tasks[0].answer), (False, None))
-        lines = {line["work"]: line for line in im.records()}
+        kept_state, plain_state, _ = im.records()
         records = ([long[:RECORD_TEXT_CHARS]], ["lookup: done"] * RECORD_STEPS)
-        self.assertEqual((lines["W1"]["answers"], lines["W1"]["steps"]), records)
-        self.assertEqual(sorted(lines["W2"]), ["requests", "state", "steps", "work"])
+        self.assertEqual((kept_state["answers"], kept_state["steps"]), records)
+        self.assertEqual(plain_state, {"state": "answered"})
 
     async def test_the_keep_time_starts_again_when_the_job_ends(self):
         gate = asyncio.Event()

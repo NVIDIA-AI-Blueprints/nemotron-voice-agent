@@ -14,7 +14,7 @@ from nemotron_voice_agent.pipecat.shared.delegation_contract import OPTIONS, Cal
 from nemotron_voice_agent.pipecat.shared.ids import uid
 
 from ..backend.port import CallerLine, DecisionRejected
-from ..items import WorkerData, is_message
+from ..items import RoutedInput, WorkerData, WorkRecords, is_message
 
 SETTINGS = ("model", "instructions", "tools", "tool_choice", "max_output_tokens", *OPTIONS)
 
@@ -141,7 +141,11 @@ class InputScope:
                 excerpt["sequence"] = index
             excerpts.append(excerpt)
         selected_lines = frozenset((source, index) for source, index, _ in selected)
-        whole_lines = frozenset((line.source_message_id, line.sequence) for line in selections if line.excerpt is None)
+        whole_lines = frozenset(
+            (source, index)
+            for source, index, line_text in selected
+            if line_text.split() == words[source][index].split()
+        )
         whole_sources = frozenset(
             source
             for source in {identity for identity, _ in whole_lines}
@@ -150,14 +154,16 @@ class InputScope:
         note = {"task_input": text, "source_message_ids": list(words), "source_excerpts": excerpts}
         if playback:
             note["playback"] = playback
+        if notes := dict.fromkeys(note for source in words if source in contexts for note in contexts[source]["notes"]):
+            note["notes"] = list(notes)
         item = routing_context(note)
         covered = frozenset(_scope_key(source) for source in items if not isinstance(source, ClarificationReceipt))
         return cls(covered, item, selected_lines, whole_lines, whole_sources)
 
     def conflicts(self, other: InputScope) -> bool:
-        """Reject a whole source or line that another independent task also uses."""
-        if any(("id", identity) in other.covered for identity in self.whole_sources) or any(
-            ("id", identity) in self.covered for identity in other.whole_sources
+        """Reject overlapping lines. A worker without line selections receives its whole covered sources."""
+        if (not other.selected_lines and any(("id", identity) in other.covered for identity in self.whole_sources)) or (
+            not self.selected_lines and any(("id", identity) in self.covered for identity in other.whole_sources)
         ):
             return True
         return bool(self.whole_lines & other.selected_lines or other.whole_lines & self.selected_lines)
@@ -262,9 +268,10 @@ def user_message(text: str) -> dict:
 
 def routing_context(note: dict, *, starts_request: bool = True) -> WorkerData:
     """Render a conductor's routing data for the assigned worker."""
-    return WorkerData(
-        user_message(json.dumps({"conductor_routing_context": note}, ensure_ascii=False)),
-        id=uid("routing_context"),
+    item = user_message(json.dumps({"conductor_routing_context": note}, ensure_ascii=False))
+    return RoutedInput(
+        {**item, "id": uid("routing_context")},
+        note,
         starts_request=starts_request,
     )
 
@@ -278,7 +285,8 @@ def with_parts(items: list[dict], *texts: str) -> list[dict]:
     parts = [{"type": "input_text", "text": text} for text in texts if text]
     if not parts:
         return items
-    return [*deepcopy(items), {"type": "message", "role": "developer", "id": uid("backend_context"), "content": parts}]
+    records = WorkRecords(type="message", role="developer", id=uid("backend_context"), content=parts)
+    return [*deepcopy(items), records]
 
 
 def records_parts(template: str, closing: str, records: Iterable[dict]) -> tuple[str, ...]:

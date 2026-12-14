@@ -16,6 +16,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     ConductorInput,
     Decision,
     DecisionRejected,
+    IncompleteDecision,
     Place,
     PlacementExpired,
 )
@@ -146,15 +147,17 @@ class HarnessConductor:
             mailbox = self.mailbox
 
             def reject(error: DecisionRejected) -> str:
+                if turn.rejection is not None or given.attempt > 1:
+                    turn.failure = error
+                    mailbox.put_nowait(Wake())
                 turn.rejection = error
-                mailbox.put_nowait(Wake())
-                return json.dumps({"status": "rejected", "error": str(error)})
+                return error.tool_output()
 
             async def placed(decision: Decision | DecisionRejected) -> str:
                 if turn.superseded:
                     return json.dumps({"status": "superseded", "executed": False})
-                if turn.rejection is not None:
-                    return json.dumps({"status": "rejected", "error": str(turn.rejection)})
+                if turn.failure is not None and turn.rejection is not None:
+                    return turn.rejection.tool_output()
                 if turn.control_started:
                     if decision == turn.decision:
                         return turn.receipt or json.dumps({"status": "pending"})
@@ -248,15 +251,18 @@ class HarnessConductor:
         """Read one turn through completion, rejection, or retirement."""
         async with self._reading:
             mailbox = self.mailbox
-            while turn.ended is None and turn.rejection is None and turn is self.turn:
+            while turn.ended is None and turn.failure is None and turn is self.turn:
                 (await mailbox.get()).apply(turn)
             if turn is self.turn:
-                if turn.rejection is not None and turn.ended is None:
-                    raise turn.rejection
+                if turn.failure is not None and turn.ended is None:
+                    raise turn.failure
                 await self._judge(turn)
 
     async def _judge(self, turn: _Turn) -> None:
-        """Require a typed successful native terminal and one completed control envelope."""
+        """Require a successful terminal and one completed decision.
+
+        For superseded turns, reuse only a quiescent session whose prompt never reached the agent.
+        """
         ended = turn.ended
         counters = usage.round_counters(ended.usage, self.usage, ended.invocation_usage, agent=self.settings.agent)
         self.usage = usage.snapshot(ended.usage)
@@ -265,7 +271,7 @@ class HarnessConductor:
         turn.timer.cancel()
         self.turn = None
         if turn.superseded:
-            if not ended.terminal_confirmed or not self.session.quiescent:
+            if ended.dispatch != "not_dispatched" or not ended.terminal_confirmed or not self.session.quiescent:
                 await self._retire(cancel=False)
             return
         if turn.rejection is not None:
@@ -274,7 +280,7 @@ class HarnessConductor:
         if completion.outcome == "succeeded" and turn.control_completed:
             return
         if completion.outcome == "succeeded" and not turn.control_started:
-            raise DecisionRejected("Conductor response must contain one complete decision call")
+            raise IncompleteDecision("Conductor response must contain one complete decision call")
         logger.warning(
             "harness.conductor_turn_ended outcome={} error={} control_completed={}",
             completion.outcome,
@@ -284,7 +290,7 @@ class HarnessConductor:
         connection_lost = not ended.terminal_confirmed and not self.runtime.client.alive
         await self._retire(cancel=False)
         if connection_lost and not turn.control_started:
-            raise DecisionRejected("Conductor connection closed before a decision was submitted")
+            raise IncompleteDecision("Conductor connection closed before a decision was submitted")
         raise ConductorRoundFailed(f"The harness conductor turn failed: {ended.error or ended.stop_reason}")
 
     def _report_usage(self, turn: _Turn, counters: dict | None, *, ending: str | None) -> None:

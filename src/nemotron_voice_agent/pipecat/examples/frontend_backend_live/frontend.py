@@ -24,8 +24,8 @@ from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.preroll import SpeechPreroll
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services import speech_mode
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import (
+    PlaybackText,
     SentenceAudioPositions,
-    SilentLines,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Voice
 
@@ -71,6 +71,7 @@ class FrontendSpec:
     delegation: DelegationPort
     item_text: Callable[[dict], str]
     display: Callable[[PipelineWorker], DisplaySink] | None = None
+    preset_routing: str = ""
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ def build_frontend(spec: FrontendSpec, edges: FrontendEdges) -> Frontend:
         empty_turn_note=spec.prompts.empty_turn_note,
         delegation=spec.delegation,
         item_text=spec.item_text,
+        preset_routing=spec.preset_routing,
     )
     context = LLMContext(voice.seed(spec.seed))
     empty_turn = EmptyUserTurnConfig(interrupted_prompt=spec.prompts.empty_turn_note, idle_prompt=None)
@@ -105,7 +107,7 @@ def build_frontend(spec: FrontendSpec, edges: FrontendEdges) -> Frontend:
     middle = [spec.stt, user, spec.talker, spec.tts, *mode.text_hold(), SpeechPreroll(spec.config.tts_preroll_ms)]
     if any(isinstance(output, BaseOutputTransport) for output in edges.outputs):
         middle.append(SentenceAudioPositions())
-    processors = [*edges.around(middle, [SilentLines(voice.spoken)]), assistant]
+    processors = [*edges.around(middle, [PlaybackText(voice.spoken)]), assistant]
     worker = PipelineWorker(
         Pipeline(processors),
         **edges.worker,

@@ -302,6 +302,12 @@ class FakeTaskContext:
     def history(self, extra=()):
         return [*self.items, *extra]
 
+    def check_history_fit(self, extra, *, pending_calls=(), unconfirmed_calls=()):
+        pass
+
+    def defer_unapplied_input(self):
+        pass
+
     def refresh_history(self, *, unconfirmed_calls=()):
         pass
 
@@ -815,6 +821,8 @@ class ClosesWhenLetGo(ScriptedAdapter):
 class StartEach:
     """A conductor that starts a Work of its own for every arrival, which waits its turn for a slot."""
 
+    model_placement = True
+
     async def decide(self, given, place):
         await place(CompleteDecision(tuple(Start((arrival.delegation_id,)) for arrival in given.arrivals)))
 
@@ -822,6 +830,8 @@ class StartEach:
 @dataclass
 class ScriptedConductor:
     """A conductor that hands every ``decide()`` to ``plan(given, place)``; it keeps what it was given and told."""
+
+    model_placement = True
 
     plan: object
     given: list = field(default_factory=list)

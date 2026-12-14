@@ -38,6 +38,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision
     TalkerDecision,
     decision_from_output_text,
     decision_schema,
+    section_keys,
     unusable_decision,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.tool_handlers import build_handlers
@@ -87,22 +88,22 @@ class ResponseFormat(Protocol):
     def routing_texts(self, prompts: PromptSet) -> RoutingTexts:
         """Return the texts a routing call frames its instructions in, with their sources."""
 
-    def reply(self, streams: bool) -> Reply:
+    def reply(self, streams: bool, spec: CallSpec) -> Reply:
         """Return a reader for one reply; ``streams``: a ``speak``'s words go to speech as they arrive."""
 
 
 class JsonDecision:
-    """The JSON decision: the decision rules (``json_rules``) ask for one object, read as it streams."""
+    """A JSON routing decision, read as it streams."""
 
-    entries = ("frame_before", "routing", "json_rules")
+    entries = ("frame_before", "routing", "routing_json_rules")
 
     def routing_texts(self, prompts: PromptSet) -> RoutingTexts:
         """Return the texts its :attr:`entries` name."""
         return RoutingTexts.named(prompts, *self.entries)
 
-    def reply(self, streams: bool) -> JsonReply:
+    def reply(self, streams: bool, spec: CallSpec) -> JsonReply:
         """Return a reader of the JSON decision."""
-        return JsonReply(streams)
+        return JsonReply(streams, sections=spec.sections)
 
 
 class JsonSchema(JsonDecision):
@@ -161,9 +162,9 @@ class ToolCalls:
         """Return the texts its :attr:`entries` name."""
         return RoutingTexts.named(prompts, *self.entries)
 
-    def reply(self, streams: bool) -> ToolReply:
-        """Return a reader of the reply's text and calls."""
-        return ToolReply(streams)
+    def reply(self, streams: bool, spec: CallSpec) -> ToolReply:
+        """Keep the reply's text until its tool choice is known."""
+        return ToolReply()
 
 
 TOOL_TEXT = TypeAdapter(Tool)
@@ -184,9 +185,10 @@ def routing_tools(prompts: PromptSet) -> ToolsSchema:
 class JsonReply:
     """The JSON decision as it streams: a routing ``speak``'s words go out once its action has decoded."""
 
-    def __init__(self, streams: bool):
+    def __init__(self, streams: bool, *, sections: int = 0):
         """Read the ``action`` and ``speech`` fields as they decode; ``streams``: a ``speak`` goes out as it does."""
-        self.streams = streams
+        self.sections = sections
+        self.streams = streams and not sections
         self.action, self.speech = JsonStringFieldStreamer("action"), JsonStringFieldStreamer("speech")
         self.raw = self.verb = self.held = ""
 
@@ -207,7 +209,7 @@ class JsonReply:
 
     def decision(self, metadata: dict, finish: str | None) -> TalkerDecision:
         """Return the reply's first JSON object as a decision; a reply the token limit cut is ``incomplete_output``."""
-        return decision_from_output_text(self.raw, metadata, finish_reason=finish)
+        return decision_from_output_text(self.raw, metadata, finish_reason=finish, sections=self.sections)
 
 
 @dataclass
@@ -220,11 +222,10 @@ class ToolCall:
 
 
 class ToolReply:
-    """A reply of the tool-calling talker's routing call: its text is a ``speak``, a routing tool's call the move."""
+    """Read a complete tool-routing reply before releasing any of its text."""
 
-    def __init__(self, streams: bool):
-        """Read the reply's text and calls; ``streams``: its words go to speech as they arrive."""
-        self.streams = streams
+    def __init__(self):
+        """Collect the text and calls from one streamed reply."""
         self.calls: dict[int, ToolCall] = {}
         self.text = ""
 
@@ -235,7 +236,7 @@ class ToolReply:
         return {"content": self.text, "tool_calls": calls}
 
     def feed(self, delta: ChoiceDelta) -> str:
-        """Note the delta's call fragments and say no text beside them; else return its text from the first word on.
+        """Collect text and tool fragments without sending speech.
 
         Each fragment carrying part of a call's name carries the call's id, so Pipecat runs the call under the id
         the voice hands the turn over under.
@@ -251,9 +252,9 @@ class ToolReply:
                     call.name += fragment.function.name or ""
                     call.arguments += fragment.function.arguments or ""
             return ""
-        text = delta.content if self.text else delta.content.lstrip()
-        self.text += text
-        return text if self.streams else ""
+        text = delta.content or ""
+        self.text += text if self.text else text.lstrip()
+        return ""
 
     def decision(self, metadata: dict, finish: str | None) -> TalkerDecision:
         """Return the move of the first ``TOOL_DECISIONS`` name a call made, else a ``speak`` unless cut or empty."""
@@ -273,9 +274,11 @@ class ToolReply:
                 return replace(decide(arguments, diagnostics), call_id=call.id)
         if finish == "length":
             return unusable_decision(diagnostics, "incomplete_output")
+        if calls:
+            return unusable_decision(diagnostics, "invalid_decision")
         if self.text:
             return TalkerDecision("speak", self.text, diagnostics)
-        return unusable_decision(diagnostics, "invalid_decision" if calls else "empty_output")
+        return unusable_decision(diagnostics, "empty_output")
 
     def _in_order(self) -> list[ToolCall]:
         return [self.calls[index] for index in sorted(self.calls)]
@@ -428,7 +431,7 @@ class DecisionReplyMixin:
             f"{call.role} reply (one-shot, finish_reason={finish or 'unknown'}, {duration_ms} ms in all): "
             f"{json.dumps(reply, ensure_ascii=False)}"
         )
-        return decision_from_output_text(reply or "", {}, finish_reason=finish)
+        return decision_from_output_text(reply or "", {}, finish_reason=finish, sections=call.spec.sections)
 
     async def get_chat_completions(self, context: LLMContext) -> AsyncIterator[ChatCompletionChunk]:
         """Run the call the voice chooses for this run: no request, a line with no model call, or the decision."""
@@ -490,7 +493,7 @@ class DecisionReplyMixin:
         Pipecat runs calls only after the stream anyway. A reply that opens with calls yields a bare copy of its first
         chunk at once, so its time to first byte stops at the reply's start.
         """
-        reply = call.format.reply(call.streams)
+        reply = call.format.reply(call.streams, call.spec)
         finish, calls, opened = None, [], False
         chunks = stream.__aiter__()
         try:
@@ -641,44 +644,59 @@ CALL_FIELDS = ("tool_calls", "tool_call_id")
 
 @dataclass(frozen=True)
 class Request:
-    """Frame Pipecat's messages with ``system`` first and ``tail`` last; ``joiner=None`` keeps the tail separate."""
+    """Frame Pipecat's messages with system instructions and optional application data before the latest turn."""
 
     system: str
     tail: str
-    joiner: str | None = "\n"
-    label: str = ""
     calls: bool = False
     include_history: bool = True
-    prior_note: str = ""
+    history: tuple[dict, ...] | None = None
+    history_prefixes: dict[int, str] = field(default_factory=dict)
+    latest_turn_start: dict | None = None
+    tail_before_latest: bool = True
+    background: str = ""
+    keep_user_turns: bool = False
 
     def messages(self, messages: Sequence[dict]) -> list[dict]:
         """Return the request's messages from Pipecat's ``messages``, which it leaves as they are."""
         if not self.include_history:
             messages = ()
+        elif self.history is not None:
+            messages = self.history
         if messages and messages[0].get("role") == "system":
             messages = messages[1:]
-        if self.prior_note:
-            messages = (*messages, {"role": "developer", "content": self.prior_note})
         joined: list[dict] = []
         previous = None
-        for message in messages:
+        tail = self.tail
+        for index, message in enumerate(messages):
+            if message is self.latest_turn_start:
+                if joined and all(
+                    old.get("role") in ("user", "assistant") and not _is_call(old) for old in messages[:index]
+                ):
+                    dialogue = "\n".join(
+                        f"{old['role']}: " + "\n  ".join(old["content"].splitlines()) for old in joined
+                    )
+                    joined = [{"role": "user", "content": f"Earlier dialogue, for context only:\n{dialogue}"}]
+                if self.tail_before_latest and tail:
+                    joined.append({"role": "user", "content": tail})
+                    tail, previous = "", "developer"
             role, content = message.get("role"), standard_message_text(message)
+            content = self.history_prefixes.get(id(message), "") + content
             if role == "tool" or message.get("tool_calls"):
                 previous = role
                 if self.calls:
                     _add_call(joined, message)
                 continue
-            if self.label and role == "user" and previous == "developer":
-                content = self.label + content
+            merge = previous == role and role != "developer" and (role != "user" or not self.keep_user_turns)
             previous, role = role, "user" if role == "developer" else role
-            if joined and joined[-1]["role"] == role and not _is_call(joined[-1]):
+            if merge and joined and joined[-1]["role"] == role and not _is_call(joined[-1]):
                 joined[-1]["content"] += "\n" + content
             else:
                 joined.append({"role": role, "content": content})
-        if self.joiner is not None and joined and joined[-1]["role"] == "user":
-            joined[-1]["content"] += self.joiner + self.tail
-        else:
-            joined.append({"role": "user", "content": self.tail})
+        if self.background:
+            joined.append({"role": "user", "content": self.background})
+        if tail:
+            joined.append({"role": "user", "content": tail})
         return [{"role": "system", "content": self.system}, *joined]
 
 
@@ -725,87 +743,161 @@ class RoutingTexts:
 class Layout:
     """The request each call of the talker sends (:class:`Request`)."""
 
-    def __init__(self, prompts: PromptSet, json_rules: str):
+    def __init__(self, prompts: PromptSet, json_rules: str, *, preset_routing: str = ""):
         """Lay requests out in ``prompts``' words, the decision rules ``json_rules`` after each call's instructions."""
         self.prompts, self.json_rules = prompts, json_rules
+        self.preset_routing = preset_routing
         self.routing_texts = RoutingTexts.named(prompts, *JsonDecision.entries)
 
     def routing_parts(self, instructions: Sequence[PromptPart]) -> list[PromptPart]:
         """Return the routing call's instructions part by part, in the order they are sent, each with its source."""
         texts = self.routing_texts
         frame_after = PromptPart("agent_prompts.Cascade.frame_after", self.prompts.frame_after)
-        return [texts.frame_before, *instructions, frame_after, texts.routing]
+        preset = [PromptPart("preset routing", self.preset_routing, "\n\n")] if self.preset_routing else []
+        return [
+            texts.frame_before,
+            *instructions,
+            *preset,
+            frame_after,
+            texts.routing,
+        ]
 
-    def runtime_data(self, work_line: str = "", turn: str = "", note: str = "") -> str:
-        """Return the routing call's last user entry: its label, work line, newest turn, ``note`` and cue."""
+    def runtime_data(self, work_line: str = "", note: str = "") -> str:
+        """Put work status and routing guidance before the caller's words."""
         prompts = self.prompts
-        newest = prompts.newest_turn.format(turn=turn) + "\n" if turn else ""
-        noted = note + "\n" if note else ""
-        work = f"{work_line}\n\n" if work_line else ""
-        return prompts.runtime_label + "\n" + work + newest + noted + prompts.decision_cue
+        body = "\n\n".join(value for value in (work_line, note) if value)
+        status = f"{prompts.runtime_label}\n{body}" if body else ""
+        guidance = (
+            f"Routing policy for the following caller turn:\n{prompts.decision_cue}" if prompts.decision_cue else ""
+        )
+        return "\n\n".join(part for part in (status, guidance) if part)
 
-    def routing(self, instructions: str, work_line: str, turn: str, note: str = "") -> Request:
+    def routing(self, instructions: str, work_line: str, note: str = "") -> Request:
         """Return the routing call's request, which keeps the talker's tool calls and their results."""
         parts = self.routing_parts([PromptPart("instructions", instructions)])
         text = "".join(part.sep + part.text for part in parts)
-        runtime = self.runtime_data(work_line, turn, note)
+        runtime = self.runtime_data(work_line, note)
         rules = self.routing_texts.rules.text
-        return Request(text + "\n" + rules, runtime, "\n\n", self.prompts.caller_label, calls=True)
+        return Request(text + "\n" + rules, runtime, calls=True)
 
-    def note(self, told: str | None, newer_requests: Sequence[dict] = ()) -> str:
-        """Return the notes an update carries: what the caller already heard of it, and newer requests still open."""
+    def note(self, told: str | None, related: str = "", *, pending: str = "") -> str:
+        """Return playback, related caller requests, and pending work as background for this update."""
         notes = self.prompts.writer_notes
         text = notes.told.format(told=told) if told else ""
-        if newer_requests:
-            text += notes.newer.format(requests=json.dumps(newer_requests, ensure_ascii=False))
+        if related:
+            text += notes.newer.format(requests=related)
+        if pending:
+            text += "\n\n" + notes.pending.format(work=pending)
         return text
 
     def relay(
-        self, instructions: str, content: str, note: str, *, turn: str = "", routing_question: bool = False
+        self,
+        instructions: str,
+        content: str,
+        note: str,
+        *,
+        interrupted: str = "",
+        has_pending: bool = False,
+        routing_question: bool = False,
+        source_outcome: bool = False,
+        single_task: bool = False,
+        single_answer: bool = False,
+        sections: int = 0,
     ) -> Request:
         """Return the Writer's instructions and a distinct final message for the current update."""
-        parts = self.answer_parts([PromptPart("instructions", instructions)], routing_question=routing_question)
-        request = self._writer(parts, content, "")
-        if routing_question and self.prompts.routing_question:
-            return replace(request, prior_note=note.strip())
-        newest = self.prompts.newest_turn.format(turn=turn) if turn else ""
-        cue = self.prompts.answer_cue if note or newest else ""
-        tail = "\n\n".join(part for part in (cue, newest, request.tail) if part)
-        return replace(request, tail=tail, prior_note=note.strip("\n"))
+        parts = self.answer_parts(
+            [PromptPart("instructions", instructions)],
+            routing_question=routing_question,
+            source_outcome=source_outcome,
+            with_context=bool(note) or single_task,
+            sections=sections,
+        )
+        notes = self.prompts.writer_notes
+        cue = None
+        if source_outcome:
+            cue = notes.outcome_cue
+        elif not routing_question:
+            if single_task:
+                cue = notes.task_cue
+            elif single_answer:
+                cue = notes.ready_cue
+            elif interrupted:
+                cue = notes.interrupted_pending_cue if has_pending and not content else None
+                cue = cue or notes.interrupted_cue
+            if notes.amounts:
+                cue = f"{notes.amounts} {cue}" if cue else notes.amounts
+        ready = self.prompts.update_label + content if content else ""
+        resume = notes.unfinished.format(text=interrupted) if interrupted else ""
+        return self._writer(parts, ready, note, cue=cue, resume=resume)
 
     def progress(self, instructions: str, update: str, note: str) -> Request:
         """Return progress instructions with a distinct final message for the work's update."""
-        return self._writer(self.progress_parts([PromptPart("instructions", instructions)]), update, note)
+        label = self.prompts.progress_label
+        if label is None:
+            update = self.prompts.work_in_progress.format(items=update)
+            label = self.prompts.update_label
+        return self._writer(self.progress_parts([PromptPart("instructions", instructions)]), label + update, note)
 
-    def answer_parts(self, instructions: Sequence[PromptPart], *, routing_question: bool = False) -> list[PromptPart]:
+    def answer_parts(
+        self,
+        instructions: Sequence[PromptPart],
+        *,
+        routing_question: bool = False,
+        source_outcome: bool = False,
+        with_context: bool = False,
+        sections: int = 0,
+    ) -> list[PromptPart]:
         """Return the system instructions of an answer or a routing question in their request order."""
-        rules = (
-            ("routing_question",) if routing_question and self.prompts.routing_question else ("commentary", "answer")
-        )
-        return self._writer_parts(instructions, rules)
+        if routing_question and self.prompts.routing_question:
+            rules = ("routing_question",)
+        elif source_outcome and self.prompts.source_outcome:
+            rules = ("commentary", "source_outcome")
+        else:
+            rules = ("commentary", "answer")
+            if with_context and self.prompts.answer_cue:
+                rules += ("answer_cue",)
+        return self._writer_parts(instructions, rules, sections=sections)
 
     def progress_parts(self, instructions: Sequence[PromptPart]) -> list[PromptPart]:
         """Return the progress system instructions in their request order."""
         return self._writer_parts(instructions, ("progress",))
 
-    def _writer_parts(self, instructions: Sequence[PromptPart], rules: Sequence[str]) -> list[PromptPart]:
+    def _writer_parts(
+        self, instructions: Sequence[PromptPart], rules: Sequence[str], *, sections: int = 0
+    ) -> list[PromptPart]:
+        format_part = PromptPart("agent_prompts.Cascade.json_rules", self.json_rules, "\n")
+        if sections:
+            keys = ", ".join(json.dumps(key) for key in ("action", *section_keys(sections)))
+            format_part = PromptPart(
+                "agent_prompts.Cascade.writer_batch_rules",
+                self.prompts.writer_batch_rules.format(keys=keys),
+                "\n",
+            )
         return [
             self._part("writer_frame_before"),
             *instructions,
             self._part("writer_frame_after"),
-            *(self._part(name, "\n" if index == 0 else "") for index, name in enumerate(rules)),
-            PromptPart("agent_prompts.Cascade.json_rules", self.json_rules, "\n"),
+            *(self._part(name, "\n" if index == 0 or name == "answer_cue" else "") for index, name in enumerate(rules)),
+            format_part,
         ]
 
     def _part(self, name: str, sep: str = "") -> PromptPart:
         return PromptPart(f"agent_prompts.Cascade.{name}", getattr(self.prompts, name), sep)
 
-    def _writer(self, parts: Sequence[PromptPart], update: str, note: str) -> Request:
+    def _writer(
+        self, parts: Sequence[PromptPart], update: str, note: str, *, cue: str | None = None, resume: str = ""
+    ) -> Request:
         system = "".join(part.sep + part.text for part in parts)
-        context = note.strip("\n")
-        current = self.prompts.update_label + update
-        tail = f"{context}\n\n{current}" if context else current
-        return Request(system, tail, joiner=None, label=self.prompts.caller_label)
+        if cue:
+            system = f"{system.rstrip()}\n\n{cue}"
+        current = f"<current_update>\n{update}\n</current_update>" if update else ""
+        return Request(
+            system,
+            "\n\n".join(filter(None, (current, resume))),
+            tail_before_latest=False,
+            background=note.strip(),
+            keep_user_turns=True,
+        )
 
 
 def floored(decision: TalkerDecision, *, work_open: bool, holding: str) -> TalkerDecision:

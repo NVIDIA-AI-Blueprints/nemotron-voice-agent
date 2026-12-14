@@ -13,6 +13,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
 
 from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError
+from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
 
 if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import DelegationRequestState
@@ -29,6 +30,7 @@ KEPT_EVENTS = frozenset(
         "response.completed",
         "response.failed",
         "response.incomplete",
+        WORK_STATUS_EVENT,
     }
 )
 
@@ -68,6 +70,7 @@ class DeliveryMailbox:
         """Start empty; this owner outlives each attachment and has exactly one backend reader."""
         self.entries: list[Entry] = []
         self.keys: set[tuple] = set()
+        self._work_status: dict[tuple, tuple[tuple, Entry]] = {}
         self.bytes = 0
         self.exhausted = False
         self.recovering_calls: dict[str, RecoveringCall] = {}
@@ -101,7 +104,30 @@ class DeliveryMailbox:
             key = delegation_id, kind, frame, digest
         if key in self.keys:
             return DUPLICATE
-        return self._append(key, Entry(delegation_id, deepcopy(event)))
+        scope = delegation_id, frame
+        previous = self._work_status.get(scope)
+        revision = event.get(WORK_STATUS_REVISION)
+        if previous is not None and type(revision) is int:
+            if revision >= previous[1].event[WORK_STATUS_REVISION]:
+                if kind == WORK_STATUS_EVENT:
+                    available_bytes = MAX_BYTES - self.bytes + self._size(previous[1])
+                    if self._size(Entry(delegation_id, event)) > available_bytes:
+                        return None
+                self._forget_work_status(scope)
+            elif kind == WORK_STATUS_EVENT:
+                return None
+        if kind == WORK_STATUS_EVENT and type(revision) is not int:
+            return None
+        entry = self._append(key, Entry(delegation_id, deepcopy(event)))
+        if entry is not None and kind == WORK_STATUS_EVENT:
+            self._work_status[scope] = (key, entry)
+        return entry
+
+    def _forget_work_status(self, scope: tuple) -> None:
+        key, entry = self._work_status.pop(scope)
+        self.entries.remove(entry)
+        self.keys.discard(key)
+        self.bytes -= self._size(entry)
 
     def record_request(
         self, request_ref: str, state: DelegationRequestState, delegation_id: str | None = None
@@ -139,16 +165,20 @@ class DeliveryMailbox:
             return None
         if self.exhausted:
             raise MailboxFull()
-        retained_bytes = self.bytes + self._size(entry)
+        extra_bytes = self._size(entry)
         if replace_last:
-            retained_bytes -= self._size(self.entries[-1])
-        if len(self.entries) + (not replace_last) > MAX_ITEMS or retained_bytes > MAX_BYTES:
-            self.exhausted = True
-            raise MailboxFull()
+            extra_bytes -= self._size(self.entries[-1])
+        while len(self.entries) + (not replace_last) > MAX_ITEMS or self.bytes + extra_bytes > MAX_BYTES:
+            if entry.event.get("type") == WORK_STATUS_EVENT:
+                return None
+            if not self._work_status:
+                self.exhausted = True
+                raise MailboxFull()
+            self._forget_work_status(next(iter(self._work_status)))
         # Keep the compacted submission's dedup key. Each replacement retires at most one such key,
         # and the resulting disposition remains a retained record subject to the same item limit.
         self.keys.add(key)
-        self.bytes = retained_bytes
+        self.bytes += extra_bytes
         if replace_last:
             self.entries[-1] = entry
         else:

@@ -44,7 +44,7 @@ class TaskCard:
     status: str = "queued"
     stage: str = ""
     query: str | None = None
-    detail: str = ""
+    details: dict[str, str] = field(default_factory=dict)
     answers: list[str] = field(default_factory=list)
     workers: dict[str, dict[str, str]] = field(default_factory=dict)
     routing_failed: bool = False
@@ -116,8 +116,9 @@ class RtviTaskCards:
             self._update(delegation_id, stage=line)
 
     def shown(self, delegation_id: str, item: dict) -> None:
-        """Show the display part, the ``show`` call's output, as the card's detail."""
-        self._update(delegation_id, detail=str(item.get("output") or ""))
+        """Keep each completed display item on the delegation's card."""
+        self._card(delegation_id).details[item.get("id") or ""] = str(item.get("output") or "")
+        self._update(delegation_id)
 
     def answered(self, result: ReadyResult) -> None:
         """Add a ready result to the card's response."""
@@ -137,6 +138,8 @@ class RtviTaskCards:
         for name, value in changes.items():
             setattr(card, name, value)
         status = card.phase()
+        detail = "\n\n".join(dict.fromkeys(card.details.values()))
+        response = "\n\n".join(card.answers)
         message = {
             "type": CARD_MESSAGE,
             "task_id": delegation_id,
@@ -145,8 +148,8 @@ class RtviTaskCards:
             "status_label": STATUS_LABELS.get(status, status),
             "stage": card.stage,
             "query": card.query or "",
-            "detail": card.detail,
-            "response": "\n\n".join(card.answers),
+            "detail": detail,
+            "response": None if detail and response == detail else response,
         }
         if card.workers:
             message["workers"] = list(card.workers.values())

@@ -19,6 +19,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passth
 )
 from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention import DUPLICATE, DeliveryMailbox
 from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.sender import Request
+from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
 from tests.unit.pipecat.live_helpers import Stream, response
 
 PRIVATE = "_nva_work"
@@ -42,32 +43,26 @@ CALL = {
 def provenance(response_id="response-1"):
     """Use separate canonical-owner and outer transport identities, as legacy late frames do."""
     return {
-        "version": 1,
-        "conversation_ref": "opaque-conversation",
+        "extension": "opaque to the gateway",
         "response_id": response_id,
         "owner_ref": "canonical-owner",
         "owner_revision": 0,
-        "bindings": [{"branch_ref": "branch-b", "owner_ref": "canonical-owner", "revision": 0}],
-        "obligations": [
-            {
-                "obligation_ref": "input-b",
-                "branch_ref": "branch-b",
-                "state": "active",
-                "delivery_pending": False,
-                "publication_pending": True,
-                "terminal_outcome": None,
-                "stop_outcome": None,
-                "to_owner_ref": None,
-            }
-        ],
-        "item_attribution": None,
-        "owner_settlements": [],
     }
 
 
 def tagged(events):
     """Copy actual response-shaped events, retaining private facts outside their output items."""
     return [{**deepcopy(event), PRIVATE: provenance()} for event in events]
+
+
+def status(revision, state):
+    """Report revisions independently of the producer's private task state."""
+    return {
+        "type": WORK_STATUS_EVENT,
+        "response_id": "response-1",
+        WORK_STATUS_REVISION: revision,
+        PRIVATE: {**provenance(), "state": state},
+    }
 
 
 class View:
@@ -131,12 +126,14 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         result = {**ANSWER, "content": [{"type": "output_text", "text": business}]}
         ordinary = response("response-1", result)
         created, answer, terminal = tagged(ordinary)
+        queued, running = status(1, "queued"), status(2, "running")
         repeated = {**deepcopy(answer), "sequence_number": 3}
-        await self.delegation._read(request, Stream([created, answer, repeated, terminal]), None)
-        self.assertEqual([row[2] for row in self.listener.seen], [created, answer, terminal])
+        await self.delegation._read(request, Stream([created, queued, running, answer, repeated, terminal]), None)
+        self.assertEqual([row[2] for row in self.listener.seen], [created, queued, running, answer, terminal])
         entries = [entry.event for entry in self.delegation.mailbox.entries]
-        self.assertEqual([row["type"] for row in entries], [row["type"] for row in (created, answer, terminal)])
-        self.assertEqual([row[PRIVATE] for row in entries], [row[PRIVATE] for row in (created, answer, terminal)])
+        retained = (created, running, answer, terminal)
+        self.assertEqual([row["type"] for row in entries], [row["type"] for row in retained])
+        self.assertEqual([row[PRIVATE] for row in entries], [row[PRIVATE] for row in retained])
         self.assertEqual([row["event"] for row in self.view.events], [sanitize_response_event(row) for row in ordinary])
         self.assertEqual(sum(row["event"].get("item") == result for row in self.view.events), 1)
         self.assertTrue(all(PRIVATE not in row["event"] for row in self.view.events))
@@ -146,7 +143,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.listener.seen.clear()
         self.view.events.clear()
         await self.delegation.resume_attachment()
-        self.assertEqual(len(self.listener.restored), 3)
+        self.assertEqual(len(self.listener.restored), 4)
         self.assertEqual([event for _, event in self.listener.restored], before)
         kinds = [row[0] for row in self.listener.seen]
         self.assertLess(kinds.index("provenance"), kinds.index("event"))
@@ -190,6 +187,39 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JournalTests(unittest.TestCase):
+    def test_new_task_state_and_then_an_ordinary_event_replace_the_private_snapshot(self):
+        mailbox = DeliveryMailbox()
+        queued, running = status(1, "queued"), status(2, "running")
+        completed = tagged(response("response-1", ANSWER))[-1]
+        completed[WORK_STATUS_REVISION] = 3
+        self.assertNotIn(WORK_STATUS_REVISION, sanitize_response_event(completed))
+        retention = "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention"
+        with mock.patch(f"{retention}.MAX_ITEMS", 1):
+            mailbox.record("transport", queued)
+            prior_bytes = mailbox.bytes
+            with mock.patch(f"{retention}.MAX_BYTES", prior_bytes + 20):
+                self.assertIsNone(mailbox.record("transport", status(2, "x" * 100)))
+                self.assertEqual([entry.event for entry in mailbox.replay()], [queued])
+                self.assertEqual(mailbox.bytes, prior_bytes)
+                self.assertEqual(mailbox.record("transport", queued), DUPLICATE)
+                self.assertIsNotNone(mailbox.record("transport", running))
+            self.assertEqual([entry.event for entry in mailbox.replay()], [running])
+            mailbox.record("transport", queued)
+            self.assertEqual([entry.event for entry in mailbox.replay()], [running])
+            mailbox.record("transport", completed)
+            self.assertIsNone(mailbox.record("other", running))
+        self.assertEqual(
+            [(entry.event["type"], entry.event[WORK_STATUS_REVISION]) for entry in mailbox.replay()],
+            [(completed["type"], completed[WORK_STATUS_REVISION])],
+        )
+        self.assertFalse(mailbox.exhausted)
+
+        mailbox = DeliveryMailbox()
+        with mock.patch(f"{retention}.MAX_ITEMS", 1):
+            mailbox.record("old", running)
+            self.assertIsNotNone(mailbox.record("transport", completed))
+        self.assertEqual([entry.event["type"] for entry in mailbox.replay()], [completed["type"]])
+
     def test_private_metadata_consumes_the_existing_journal_byte_budget(self):
         raw = tagged(response("response-1", ANSWER))[1]
         size = len(json.dumps(raw, ensure_ascii=False).encode())

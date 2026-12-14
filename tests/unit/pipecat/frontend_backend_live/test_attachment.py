@@ -26,7 +26,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     BranchSources,
 )
 from tests.unit.pipecat.frontend_backend_live.test_delegations import mcp_call, message
-from tests.unit.pipecat.frontend_backend_live.test_work_ownership import edge, response_opened, snapshot, tagged
+from tests.unit.pipecat.frontend_backend_live.test_work_ownership import response_opened, snapshot, tagged
 from tests.unit.pipecat.frontend_helpers import CallHarness, decision
 
 
@@ -106,38 +106,71 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
             for event in response_opened(value):
                 voice.reader.on_delegation_event(value.owner_ref, event)
 
-        original = snapshot(bindings=[Binding("A", "D3", 0)], obligations=[edge("A")])
-        for branch in ("A", "A2"):
-            with self.subTest(branch):
+        def heard(voice, number, words):
+            line = Line(LineKind.LEAD_IN, words, number=number, work_tells=frozenset(("A",)))
+            voice.spoken.handed(line)
+            voice.spoken.started(number)
+            voice.spoken.played(voice.spoken.ended(number), words)
+
+        original = snapshot(bindings=[Binding("A", "D3", 0)])
+        for branch, replay_origin, already_continued in (
+            ("A", True, False),
+            ("A2", False, False),
+            ("A2", True, False),
+            ("A2", True, True),
+            ("A3", False, False),
+            ("A3", True, True),
+        ):
+            with self.subTest(branch=branch, replay_origin=replay_origin, already_continued=already_continued):
                 old, fresh = CallHarness(), CallHarness()
                 replay(old.voice, original)
                 note = old.voice.worknote
-                note.progress("D3", "Checking dinner availability.", attribution=Attribution("A", "D3", 0))
-                sources, _ = note.prepare_progress((note.branches["A"].progress_key,), 1)
-                note.progress_offered(sources)
-                self.assertEqual(len(sources), 1)
-                note.progress_worded(sources)
+                expected_offers = int(not (already_continued and branch == "A3"))
+                if expected_offers:
+                    note.progress("D3", "Checking dinner availability.", attribution=Attribution("A", "D3", 0))
+                    sources, _ = note.prepare_progress((note.branches["A"].progress_key,), 1)
+                    note.progress_offered(sources)
+                    self.assertEqual(len(sources), 1)
+                    note.progress_worded(sources)
+                heard(old.voice, 1, "I checked dinner availability.")
+
+                revision = int(branch == "A")
+                ancestors = {"A": (), "A2": ("A",), "A3": ("A2",)}
+                continued = snapshot(
+                    "D4",
+                    "resp4",
+                    bindings=[Binding(branch, "D4", revision, predecessors=ancestors[branch]), Binding("B", "D4", 0)],
+                )
+                middle = snapshot("D5", "resp5", bindings=[Binding("A2", "D5", 0, predecessors=("A",))])
+                if already_continued:
+                    replay(old.voice, middle if branch == "A3" else continued)
+                    if branch == "A3":
+                        note.branch_ended("A2")
+                    heard(old.voice, 2, "A separate update in the original work.")
+                    note.branches["A"].progress_offers += 1
 
                 restore_attachment(fresh.voice, export_attachment(old.voice))
-                replay(fresh.voice, original)
-                revision = int(branch == "A")
-                replay(
-                    fresh.voice,
-                    snapshot(
-                        "D4",
-                        "resp4",
-                        bindings=[Binding(branch, "D4", revision), Binding("B", "D4", 0)],
-                        obligations=[replace(edge("A"), branch_ref=branch), edge("B", owner="D4")],
-                    ),
-                )
+                if replay_origin:
+                    replay(fresh.voice, original)
+                replay(fresh.voice, continued)
+                if branch == "A3":
+                    replay(fresh.voice, middle)
                 note = fresh.voice.worknote
                 note.progress("D4", "Checking dinner availability.", attribution=Attribution(branch, "D4", revision))
                 note.progress("D4", "Checking the movie times.", attribution=Attribution("B", "D4", 0))
                 resume_presentation(fresh.voice)
 
-                self.assertEqual((note.branches[branch].progress_offers, note.branches["B"].progress_offers), (1, 0))
-                self.assertEqual([entry.branch_ref for entry in note.quiet_candidates(1)], ["B"])
+                self.assertEqual(
+                    (note.branches[branch].progress_offers, note.branches["B"].progress_offers), (expected_offers, 0)
+                )
+                self.assertEqual(
+                    {entry.branch_ref for entry in note.quiet_candidates(1)},
+                    {"B"} if expected_offers else {"B", branch},
+                )
                 self.assertTrue(note.branches[branch].news)
+                [line] = fresh.voice.spoken.context_lines((), (branch,))
+                self.assertEqual(line.heard, "I checked dinner availability.")
+                self.assertEqual(fresh.voice.spoken.context_lines((), ("B",)), ())
                 self.assertEqual((fresh.chat.requests, fresh.tts.spoken, fresh.port.inputs), ([], [], []))
 
     async def test_new_speech_does_not_reuse_a_restored_lines_identity(self):
@@ -266,8 +299,7 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         def play(voice, line):
             voice.spoken.handed(line)
             voice.spoken.started(line.number)
-            voice.spoken.ended(line.number)
-            voice.spoken.end_played(line.number, line.text)
+            voice.spoken.played(voice.spoken.ended(line.number), line.text)
 
         old, fresh = CallHarness(), CallHarness()
         proof = snapshot()
@@ -286,8 +318,8 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
             text = f"Reply {number}. " + "Receipt information. " * 100 + "🚆"
             play(old.voice, Line(LineKind.REPLY, text, number=number))
         self.assertNotIn(lead_in, old.voice.spoken.presentations)
-        told = old.voice.spoken.context_text(work_refs=("A",))
-        self.assertIn(lead_in.text, told)
+        self.assertEqual(old.voice.spoken.context_lines((), ("A",)), (lead_in,))
+        told = old.voice.spoken.presentation(lead_in)
         _, carried = old.voice.heard_log.delegation_input()
         old.voice.heard_log.sent(carried)
         playing = Line(LineKind.RESULT, "This result was still playing.", number=66)
@@ -331,9 +363,11 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fresh.voice.spoken.in_flight())
         for number in range(67, 131):
             play(fresh.voice, Line(LineKind.REPLY, "An unrelated reply.", number=number))
-        self.assertEqual(fresh.voice.spoken.context_text(work_refs=("A",)), told)
-        self.assertIsNone(fresh.voice.spoken.context_text(work_refs=("B",)))
-        self.assertEqual(fresh.voice.spoken.told_text("D3"), old.voice.spoken.told_text("D3"))
+        [restored] = fresh.voice.spoken.context_lines((), ("A",))
+        self.assertEqual(fresh.voice.spoken.presentation(restored), told)
+        self.assertEqual(fresh.voice.spoken.context_lines((), ("B",)), ())
+        self.assertEqual(fresh.voice.spoken.context_lines(("D3",), ()), (restored,))
+        self.assertEqual(old.voice.spoken.context_lines(("D3",), ()), (lead_in,))
         retained = fresh.context.get_messages()
         self.assertEqual([message["content"] for message in fresh.voice._undecided()], [pending["content"]])
         self.assertIn(unknown, retained)

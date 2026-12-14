@@ -3,12 +3,12 @@
   "cases": [
     {
       "id": "nemotron-voice-agent-upgrade-pipecat-explicit-range",
-      "prompt": "Upgrade pipecat-ai from 1.7.0 to 1.9.0 in this repository.",
+      "prompt": "Upgrade pipecat-ai from 1.15.0 to 1.17.0 in this repository.",
       "expected_skill": "nemotron-voice-agent-upgrade-pipecat",
-      "expected_output": "Reads the pipecat-ai release notes for every release in the 1.7.0..1.9.0 range (and each pipecat* subpackage's notes), scans pyproject.toml/uv.lock and clients/pipecat/package.json, implements the migration per example, and runs the gap-analysis loop until clean.",
+      "expected_output": "Reads the pipecat-ai release notes for every release in the 1.15.0..1.17.0 range (and each pipecat* subpackage's notes), scans pyproject.toml/uv.lock and clients/pipecat/package.json, implements the migration per example, and runs the gap-analysis loop until clean.",
       "assertions": [
         "Loaded nemotron-voice-agent-upgrade-pipecat/SKILL.md and ran the phases in order.",
-        "Read release notes for every release in the 1.7.0..1.9.0 range before editing.",
+        "Read release notes for every release in the 1.15.0..1.17.0 range before editing.",
         "Scanned both the Python (pyproject.toml/uv.lock) and client (clients/pipecat/package.json) dependency surfaces.",
         "Iterated the gap-analysis loop until zero gaps and gated on uv sync, ruff, and pytest."
       ]

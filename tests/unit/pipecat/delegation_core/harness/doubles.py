@@ -13,6 +13,7 @@ import itertools
 import json
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +158,7 @@ class FakeSession:
         self.capabilities = HarnessCapabilities()
         self.binding = SessionBinding("fake-connection", self.id, "acp", 1, "fake", "worker")
         self._states: dict[int, PromptState] = {}
+        self._terminal_callbacks: dict[int, dict[object, Callable[[PromptEnded], None]]] = {}
         self.reject_next_prompt = False
         self.hold_next_prompt = False
         self.dispatch_pending = None
@@ -181,6 +183,14 @@ class FakeSession:
 
     def prompt_state(self, prompt: int) -> PromptState:
         return self._states[prompt]
+
+    def on_prompt_terminal(self, prompt: int, callback: Callable[[PromptEnded], None]) -> Callable[[], None]:
+        if terminal := self.prompt_state(prompt).terminal:
+            return asyncio.get_running_loop().call_soon(callback, terminal).cancel
+        token = object()
+        callbacks = self._terminal_callbacks.setdefault(prompt, {})
+        callbacks[token] = callback
+        return lambda: callbacks.pop(token, None)
 
     def _send(self, kind: str, text: str, may_dispatch=None) -> int:
         number = next(self._numbers)
@@ -250,6 +260,8 @@ class FakeSession:
         self._states[prompt].phase, self._states[prompt].terminal = "ended", ended
         self.mailbox.put_nowait(ended)
         self._ended.pop(prompt).set()
+        for callback in self._terminal_callbacks.pop(prompt, {}).values():
+            asyncio.get_running_loop().call_soon(callback, ended)
 
     def say(self, message_id: str, *chunks: str, thought: bool = True) -> None:
         if thought:

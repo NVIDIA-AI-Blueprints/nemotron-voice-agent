@@ -15,6 +15,22 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.task_card
 
 
 class TaskCardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_response_matching_the_display_is_shown_once(self):
+        sent = []
+
+        async def queue_frame(frame):
+            sent.append(frame.data)
+
+        cards = RtviTaskCards(queue_frame)
+        summary = "The order is ready."
+        cards.answered(ReadyResult("item_d1", "msg_1", summary))
+        cards.shown("item_d1", {"id": "mcp_1", "output": summary})
+        await asyncio.sleep(0)
+
+        self.assertEqual(sent[0]["response"], summary)
+        self.assertEqual(sent[-1]["detail"], summary)
+        self.assertIsNone(sent[-1]["response"])
+
     async def test_a_card_follows_its_delegation_to_its_end(self):
         sent: list[dict] = []
 
@@ -40,8 +56,17 @@ class TaskCardTests(unittest.IsolatedAsyncioTestCase):
         cards.observe("im.task.state", **lookup, state="cancelled")
         cards.ended("item_d2", Ending.ANSWERED)
         cards.progress("item_d1", "Checking the menu.")
-        shown = {"type": "mcp_call", "name": "show", "output": "Latte, large, $5.50", "status": "completed"}
+        shown = {
+            "type": "mcp_call",
+            "id": "mcp_1",
+            "name": "show",
+            "output": "Latte, large, $5.50",
+            "status": "completed",
+        }
         cards.shown("item_d1", shown)
+        cards.shown("item_d1", {**shown, "id": "mcp_2", "output": "Tax: $0.47"})
+        cards.shown("item_d1", shown)
+        cards.shown("item_d1", {**shown, "id": "mcp_3"})
         cards.answered(ReadyResult("item_d1", "msg_1", "Your latte is in the cart."))
         cards.answered(ReadyResult("item_d1", "msg_2", "Your total is $5.97."))
         cards.observe("im.task.state", **worker, state="answered")
@@ -68,7 +93,7 @@ class TaskCardTests(unittest.IsolatedAsyncioTestCase):
         final = next(card for card in reversed(sent) if card["task_id"] == "item_d1")
         self.assertEqual((final["type"], final["agent"], final["task_id"]), ("agent-task-update", "backend", "item_d1"))
         self.assertEqual((final["stage"], final["query"]), ("answered", "Order a large latte."))
-        self.assertEqual(final["detail"], "Latte, large, $5.50")
+        self.assertEqual(final["detail"], "Latte, large, $5.50\n\nTax: $0.47")
         self.assertEqual(final["response"], "Your latte is in the cart.\n\nYour total is $5.97.")
         self.assertEqual(
             final["workers"],

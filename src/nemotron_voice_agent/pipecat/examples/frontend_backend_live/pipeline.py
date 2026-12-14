@@ -41,6 +41,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import
     FrontendSpec,
     build_frontend,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.output import playback_output
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services import build_stt, build_tts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.task_cards import RtviTaskCards
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns import SmartTurn
@@ -243,10 +244,11 @@ async def bot(runner_args: RunnerArguments) -> None:
             delegation=delegation,
             item_text=message_text,
             display=lambda worker: cards,
+            preset_routing=prompts.preset_routing(prompt_key),
         ),
         FrontendEdges(
             inputs=[transport.input(), *audio_recorder.inputs],
-            outputs=[*audio_recorder.outputs, transport.output()],
+            outputs=[*audio_recorder.outputs, playback_output(transport)],
             worker={
                 "params": build_pipeline_params(enable_metrics=True, enable_usage_metrics=True),
                 "idle_timeout_secs": runner_args.pipeline_idle_timeout_secs,

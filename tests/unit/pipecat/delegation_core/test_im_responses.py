@@ -6,6 +6,7 @@
 """An IM session's responses: admission, the items and notes it writes, its instructions, history, failures, close."""
 
 import asyncio
+import json
 from unittest import mock
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
@@ -17,11 +18,14 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.notes import ProgressNotes
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import StopReason
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stream import (
     ResponseBook,
     ResponseStream,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import WorkLedger
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
+from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT
 from tests.unit.pipecat.delegation_core.helpers import (
     CORE_SETTINGS,
     DEFAULTS,
@@ -31,22 +35,31 @@ from tests.unit.pipecat.delegation_core.helpers import (
     Fail,
     IMCase,
     OwnCall,
+    RecordingTools,
     ScriptedAdapter,
     ScriptedConductor,
+    ScriptedProvider,
     ScriptStep,
     StartEach,
     answer,
     app_call,
     ask,
     call_item,
+    call_round,
+    gated,
+    items_of,
     planned,
     progress,
     read_all,
     records_of,
     said,
     say,
+    text_round,
     texts,
     wait,
+)
+from tests.unit.pipecat.delegation_core.helpers import (
+    adapter as llm_adapter,
 )
 
 SPEAK_DISPLAY = SpeakDisplay(TEXTS.result_formats["speak_display"])
@@ -65,13 +78,28 @@ def cut(reason):
 
 
 class ResponseTests(IMCase):
-    async def test_a_response_reports_its_items_and_the_newest_usage(self):
+    async def test_a_response_publishes_caller_facing_items_and_the_newest_usage(self):
         usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
-        steps = [say("Looking."), OwnCall(), say("Almost."), OwnCall(), answer(usage=usage)]
-        events = await read_all(self.session(ScriptedAdapter(steps)).admit(ask("Find teas.")).stream)
+        note, draft = "Opening the menu.", "Let me look."
+        gate = asyncio.Event()
+        steps = [progress(note), say(draft), OwnCall(), say("Almost."), OwnCall(), wait(gate), answer(usage=usage)]
+        adapter = ScriptedAdapter(steps)
+        im = self.session(adapter)
+        (stream,) = await self.admit_each(im, "Find teas.")
+        (run,) = adapter.runs
+        await self.until(lambda: draft in str(run.task.conversation.own()), "the worker's draft to be retained")
+        self.assertNotIn(draft, str(im.history))
+        gate.set()
+        events = await read_all(stream)
         indexes = [e["output_index"] for e in events if e["type"] == "response.output_item.done"]
         self.assertEqual(indexes, list(range(len(indexes))))
         self.assertEqual(events[-1]["response"]["usage"], usage)
+        self.assertEqual(said(events), [("commentary", note), ("final_answer", "Done.")])
+        history = str(run.histories[-1])
+        self.assertNotIn(note, history)
+        self.assertIn(draft, history)
+        self.assertNotIn(draft, run.task.record.progress or "")
+        self.assertNotIn(draft, str(im.history))
 
     async def test_admission_refuses_a_full_queue_a_used_id_and_a_close(self):
         async def routing(given, place):
@@ -111,7 +139,7 @@ class ResponseTests(IMCase):
         )
         two = await self.request(im, "Find teas.", "D1")
         retried = await self.request(im, "Find coffee.", "D2")
-        self.assertEqual(said(two), [("commentary", "First."), ("final_answer", "Last.")])
+        self.assertEqual(said(two), [("final_answer", "Last.")])
         self.assertEqual((said(retried), retried[-1]["type"]), ([("final_answer", "Done.")], "response.completed"))
         self.assertNotIn("Half an answ", str(retried))
 
@@ -174,16 +202,6 @@ class ResponseTests(IMCase):
         gate.set()
         return said(await read_all(stream))
 
-    async def test_notes_stay_out_of_the_history_and_commentary_stays(self):
-        gate = asyncio.Event()
-        adapter = ScriptedAdapter([progress("Opening the menu."), say("Let me look."), OwnCall(), wait(gate), answer()])
-        (stream,) = await self.admit_each(self.session(adapter), "Find teas.")
-        gate.set()
-        await read_all(stream)
-        history = str(adapter.runs[0].histories[-1])
-        self.assertNotIn("Opening the menu.", history)
-        self.assertIn("Let me look.", history)
-
     async def test_the_work_tools_follow_the_result_format(self):
         plain, envelope = (
             ["cancel_work", "set_work_state", "caller_message", "resolve_questions"],
@@ -192,11 +210,20 @@ class ResponseTests(IMCase):
         for result_format, offered in ((None, plain), (SPEAK_DISPLAY, envelope)):
             with self.subTest(offered=offered):
                 gate = asyncio.Event()
-                adapter = ScriptedAdapter([wait(gate), answer()])
-                await self.admit_each(self.session(adapter, result_format=result_format), "Hi.")
+                reply = (
+                    '{"speak":"Tea is available.","display":"Earl Grey, $3.25"}'
+                    if result_format
+                    else "Tea is available."
+                )
+                adapter = ScriptedAdapter([wait(gate), answer(reply)])
+                (stream,) = await self.admit_each(self.session(adapter, result_format=result_format), "Hi.")
                 tools = adapter.runs[0].task.tools()
                 self.assertEqual([tool["name"] for tool in tools.tools()], offered)
                 gate.set()
+                events = await read_all(stream)
+                display = [(item["name"], item["output"]) for item in items_of(events, "mcp_call")]
+                self.assertEqual(display, [("show", "Earl Grey, $3.25")] if result_format else [])
+                self.assertEqual(texts(events), ["Tea is available."])
         schema, (tool, *_) = TEXTS.work_tools["show"], tools.tools()
         self.assertEqual((tool["description"], tool["parameters"]), (schema["description"], dict(schema["parameters"])))
         with self.assertRaises(ValueError):
@@ -207,6 +234,96 @@ class ResponseTests(IMCase):
         with self.assertRaises(ToolNotExecuted) as error:
             await tools.execute("c2", "book_table", "{}")
         self.assertEqual(str(error.exception), unknown)
+
+    async def test_format_retry_uses_only_the_completed_answer_and_never_reruns_tools(self):
+        original = "Your tea is booked.\nIt costs $4.50.\nPickup counter."
+        notice = f"[Pickup notice] {original}"
+        speech, display = "Your tea is booked.\nIt costs $4.50.", "Pickup counter."
+        paired = json.dumps({"speak": speech, "display": display})
+        malformed = f"```json\n{paired}\n```"
+        broken_json = '```json\n{"speak":"Incomplete"\n```'
+        code = 'Here is the example.\n\n```python\nprint(42)\n\n{"example": 42}\n```'
+        missing_display = json.dumps({"speak": speech})
+        display_only = json.dumps({"speak": " ", "display": speech})
+        for reply, repair, expected, expected_display in (
+            (original, text_round(paired), [speech], [display]),
+            (notice, [ConnectionError("provider unavailable")], [notice], []),
+            (original, text_round(paired.replace("$4.50", "$45.00")), [original], []),
+            (original, text_round(paired.replace(display, "Pickup fee $4.50.")), [original], []),
+            (missing_display, text_round(json.dumps({"speak": speech, "display": None})), [speech], []),
+            (display_only, text_round(json.dumps({"speak": speech, "display": None})), [], []),
+            (malformed, text_round(paired), [speech], [display]),
+            (malformed, text_round("Still prose."), [], []),
+            (malformed, call_round("book", {}, "unexpected"), [], []),
+            (malformed, [ConnectionError("provider unavailable")], [], []),
+            (broken_json, [ConnectionError("provider unavailable")], [], []),
+            (code, [ConnectionError("provider unavailable")], [code], []),
+        ):
+            with self.subTest(reply=reply, expected=expected, repair=repair[0]):
+                tools = RecordingTools(["book"])
+                provider = ScriptedProvider(call_round("book", {}), text_round(reply), repair)
+                im = self.session(llm_adapter(provider, tools=[tools]), result_format=SPEAK_DISPLAY)
+                events = await self.request(im, "Book my tea.", "D1", timeout=2)
+                self.assertEqual(texts(events), expected)
+                displays = [item["output"] for item in items_of(events, "mcp_call") if item["name"] == "show"]
+                self.assertEqual(displays, expected_display)
+                self.assertEqual([name for _, name, _ in tools.calls], ["book"])
+                self.assertEqual(provider.opened, 3)
+                request = provider.payloads[-1]
+                self.assertEqual(request["tools"], [])
+                self.assertEqual(request["tool_choice"], "none")
+                self.assertEqual(request["text"]["format"]["type"], "json_schema")
+                (message,) = request["input"]
+                self.assertEqual(json.loads(message["content"][0]["text"]), {"answer": reply})
+        prefaced = f"{original}\n\n{paired}"
+        for reply, result_format, settings, expected, expected_display in (
+            (paired, SPEAK_DISPLAY, None, speech, [display]),
+            (prefaced + "\n\n", SPEAK_DISPLAY, None, speech, [display]),
+            (original, None, None, original, []),
+            (prefaced, SPEAK_DISPLAY, {"text": {"format": {"type": "text"}}}, prefaced, []),
+        ):
+            with self.subTest(settings=settings):
+                provider = ScriptedProvider(text_round(reply))
+                im = self.session(llm_adapter(provider), result_format=result_format)
+                events = await self.request(im, "Show my tea.", "D1", settings=settings, timeout=2)
+                self.assertEqual(events[-1]["type"], "response.completed")
+                self.assertEqual(texts(events), [expected])
+                self.assertEqual(
+                    [item["output"] for item in items_of(events, "mcp_call") if item["name"] == "show"],
+                    expected_display,
+                )
+                self.assertEqual(provider.opened, 1)
+
+    async def test_controls_interrupt_format_retry_without_publishing_stale_output(self):
+        for control in ("pause", "stop", "steer"):
+            with self.subTest(control=control):
+                before = len(self.traced("backend.result_repair.finished"))
+                tools = RecordingTools(["book"])
+                original = '{"speak":"Your pickup is confirmed.","display":null}'
+                revised = "Pickup is available tomorrow."
+                provider = ScriptedProvider(
+                    call_round("book", {}),
+                    text_round(f"```json\n{original}\n```"),
+                    gated(asyncio.Event(), text_round(original)),
+                    text_round(json.dumps({"speak": revised, "display": None})),
+                )
+                im = self.session(llm_adapter(provider, tools=[tools]), result_format=SPEAK_DISPLAY)
+                (stream,) = await self.admit_each(im, "Book my tea.")
+                await self.until(lambda provider=provider: provider.opened == 3, "the formatting call to open")
+                (work,) = im.works.values()
+                (task,) = work.tasks
+                if control == "pause":
+                    task.request_pause()
+                    self.assertEqual(await task.wait_paused(), "stopped")
+                    task.request_resume()
+                elif control == "stop":
+                    await work.stop(StopReason())
+                else:
+                    self.assertEqual(texts(await self.request(im, "What about tomorrow?", "D2", timeout=2)), [revised])
+                self.assertEqual(texts(await read_all(stream, timeout=2)), [])
+                self.assertEqual((provider.opened, len(tools.calls)), (4 if control == "steer" else 3, 1))
+                (settled,) = self.traced("backend.result_repair.finished")[before:]
+                self.assertEqual(settled["error_type"], "CancelledError")
 
     async def test_rounds_and_snapshots_read_the_composed_instructions(self):
         notes = (TEXTS.caller_note.strip(), TEXTS.voice_note.strip())
@@ -227,7 +344,8 @@ class ResponseTests(IMCase):
 
     async def test_a_request_carries_the_newest_ended_works_records(self):
         count = CORE_SETTINGS.delegation.records_max_works + 2
-        scripts = [[OwnCall("book_table"), answer("Booked.")], *([answer()] for _ in range(count - 1))]
+        scripts = [[OwnCall("book_table"), answer("Booked.")]]
+        scripts.extend([OwnCall(f"lookup_{n}", call_id=f"lookup_{n}"), answer()] for n in range(1, count))
         im, adapter = self.scripted_session(*scripts, conductor=StartEach())
         for n in range(count):
             await self.request(im, f"Question {n}.", f"D{n}")
@@ -241,10 +359,10 @@ class ResponseTests(IMCase):
         self.assertEqual(context["role"], "developer")
         self.assertTrue(context["id"].startswith("backend_context_"))
         self.assertEqual(context["content"][-1]["text"], TEXTS.closing_line)
-        record = {"work": "W1", "state": "answered", "requests": ["Question 0."], "steps": ["book_table: done"]}
+        record = {"state": "answered", "steps": ["book_table: done"]}
         self.assertEqual(records_of(adapter.runs[1].histories[0][-1]), [record])
-        works = [record["work"] for record in records_of(adapter.runs[-1].histories[0][-1])]
-        self.assertEqual(works, [f"W{n}" for n in range(2, count)])
+        steps = [record["steps"] for record in records_of(adapter.runs[-1].histories[0][-1])]
+        self.assertEqual(steps, [[f"lookup_{n}: done"] for n in range(1, count - 1)])
 
     async def test_each_work_reads_its_own_segment_of_the_history(self):
         gate = asyncio.Event()
@@ -260,7 +378,7 @@ class ResponseTests(IMCase):
         self.assertEqual([item["name"] for item in own if item.get("type") == "function_call"], ["lookup"])
         self.assertEqual(own[0], {**ask("Hours?")[0], "id": "D2"})
         self.assertEqual(own[1]["role"], "developer")
-        self.assertEqual(records_of(own[1])[0]["work"], "W2")
+        self.assertEqual(records_of(own[1]), [{"state": "running"}])
         self.assertNotIn("get_menu", str(own))
         shared = [(item["type"], item["call_id"]) for item in later if "call_id" in item]
         self.assertEqual(shared, [])
@@ -281,7 +399,8 @@ class ResponseTests(IMCase):
         self.assertIn("book_table: done", str(records_of(last[-1])))
         im = self.session(ScriptedAdapter([answer()]), context_tokens=50)
         events = await self.request(im, "x" * 2000, "D1")
-        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual((texts(events), events[-1]["type"]), ([TEXTS.routing_rejected_output], "response.completed"))
+        self.assertFalse(im.ledger.works)
 
     def test_the_budget_counts_the_id_of_no_input_message(self):
         said = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Teas."}]}
@@ -336,12 +455,27 @@ class EndingTests(IMCase):
         ended = (await read_all(self.session(ScriptedAdapter([Dies()])).admit(ask("Teas?")).stream))[-1]
         (item,) = ended["response"]["output"]
         self.assertEqual((item["type"], item["status"]), ("mcp_call", "incomplete"))
-        gate, split = asyncio.Event(), planned(Start(("D1",), (TaskSpec("teas"), TaskSpec("hours"))))
-        im = self.session(ScriptedAdapter([answer("Teas.")], [wait(gate), Fail()], conductor=split, max_running=2))
+        tea_ready, hours_ready = asyncio.Event(), asyncio.Event()
+        split = planned(Start(("D1",), (TaskSpec("teas"), TaskSpec("hours"))))
+        adapter = ScriptedAdapter(
+            [wait(tea_ready), answer("Teas.")], [wait(hours_ready), Fail()], conductor=split, max_running=2
+        )
+        im = self.session(adapter)
         (stream,) = await self.admit_each(im, "Teas and hours.")
-        gate.set()
+        await self.until(lambda: len(adapter.runs) == 2, "both silent tasks running")
+        tea_ready.set()
+        await self.until(lambda: im.ledger.tasks["W1.1"].ended, "the first task finishing")
+        hours_ready.set()
         events = await read_all(stream)
         self.assertEqual((texts(events), events[-1]["type"]), (["Teas."], "response.failed"))
+        states = []
+        for event in events:
+            if event["type"] == WORK_STATUS_EVENT:
+                tasks = decode_provenance(event).tasks
+                self.assertEqual(len({task.branch_ref for task in tasks}), 1)
+                states.append(tuple((task.brief, task.state) for task in tasks))
+        self.assertIn((("teas", "running"), ("hours", "running")), states)
+        self.assertIn((("teas", "answered"), ("hours", "running")), states)
 
     async def test_at_close_queued_and_running_work_end_cancelled(self):
         def blocked(given, place):

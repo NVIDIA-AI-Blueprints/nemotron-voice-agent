@@ -9,6 +9,10 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+    ContextBudgetExceeded,
+)
+
 if TYPE_CHECKING:
     from .bridge import WorkerDoor
     from .protocol import HarnessSession
@@ -22,7 +26,7 @@ class InputRecovery:
         """Capture the invocation the reader selected before awaiting any settlement."""
         self.run, self.turn, self.door, self.session = run, turn, door, session
         self.foreground = run.foreground
-        self.runtime = run.runtime
+        self.runtime = run.native.runtime
 
     @classmethod
     def when_ready(cls, run: WorkerRun) -> InputRecovery | None:
@@ -41,6 +45,14 @@ class InputRecovery:
             or door.calls_pending_for(turn)
             or not session.prompt_state(turn.main).dispatched
         ):
+            return None
+        try:
+            run.task.check_history_fit(
+                [item for batch in run.foreground.next_prompts for item in batch.items],
+                pending_calls=run.foreground.calls,
+                unconfirmed_calls=tuple(turn.call_ids),
+            )
+        except ContextBudgetExceeded:
             return None
         run.task.trace("harness.input_recovery_requested", prompt=turn.main, invocation_id=turn.invocation_id)
         return cls(run, turn, door, session)
@@ -92,7 +104,7 @@ class InputRecovery:
                     await asyncio.gather(*(asyncio.shield(call) for call in tuple(door.pending_calls)))
                 run.drain_recovery_events()
                 while run.foreground.running:
-                    run.apply_event(await run.mailbox.get())
+                    run.apply_event(await run.native.next_event())
                 run.drain_recovery_events()
                 terminal = session.prompt_state(turn.main).terminal
                 if terminal is None or not terminal.terminal_confirmed or not session.quiescent:
@@ -105,7 +117,7 @@ class InputRecovery:
         except (TimeoutError, RuntimeError) as error:
             detail = str(error) or "native cancellation, terminal or tool settlement exceeded the stop bound"
             failure = f"owned-input recovery failed: {type(error).__name__}: {detail}"
-        if run.stopped or run.foreground.done or run.session is not session or run.runtime is not self.runtime:
+        if run.stopped or run.foreground.done or run.session is not session or run.native.runtime is not self.runtime:
             return
         if failure is not None:
             run.return_next_prompts()
@@ -133,15 +145,18 @@ class InputRecovery:
         ):
             return
         reuse = turn.reusable_completion(completion) and run.resume_admissions(pause)
-        run.task.refresh_history(unconfirmed_calls=tuple(turn.call_ids) if reuse else ())
-        run.task.trace(
-            "harness.input_recovery_ready",
-            prompt=turn.main,
-            invocation_id=turn.invocation_id,
-            same_session=reuse,
-        )
-        if reuse:
-            await run.prompt_next_now()
-            return
-        why = "a settled old invocation could not safely continue its native session"
-        await run.reopen(why, instructions=run.instructions)
+        try:
+            run.task.refresh_history(unconfirmed_calls=tuple(turn.call_ids) if reuse else ())
+            run.task.trace(
+                "harness.input_recovery_ready",
+                prompt=turn.main,
+                invocation_id=turn.invocation_id,
+                same_session=reuse,
+            )
+            if reuse:
+                await run.prompt_next_now()
+            else:
+                why = "a settled old invocation could not safely continue its native session"
+                await run.reopen(why, instructions=run.native.instructions)
+        except ContextBudgetExceeded:
+            run.defer_follow_up()

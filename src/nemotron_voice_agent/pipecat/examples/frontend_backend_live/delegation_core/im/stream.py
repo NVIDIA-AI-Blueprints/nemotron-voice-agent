@@ -21,7 +21,11 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     Provenance,
     encode_provenance,
 )
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY
+from nemotron_voice_agent.pipecat.shared.delegation_contract import (
+    WORK_PROVENANCE_KEY,
+    WORK_STATUS_EVENT,
+    WORK_STATUS_REVISION,
+)
 from nemotron_voice_agent.pipecat.shared.ids import uid
 
 TERMINALS = {"response.completed": "completed", "response.failed": "failed", "response.incomplete": "incomplete"}
@@ -130,12 +134,25 @@ class ResponseWriter:
             if source_item:
                 provenance = replace(provenance, source_item=True, routing_question=routing_question)
             fields[WORK_PROVENANCE_KEY] = encode_provenance(provenance)
+            if provenance.tasks is not None:
+                fields[WORK_STATUS_REVISION] = provenance.owner_revision
         self.stream.put({"type": kind, "sequence_number": self.sequence, **fields})
 
     def open_queued(self) -> None:
         """Write ``response.created`` with status ``queued``, then ``response.queued``."""
         self._emit("response.created", response=self.snapshot("queued"))
         self._emit("response.queued", response=self.snapshot("queued"))
+
+    def work_status(self, provenance: Provenance) -> None:
+        """Send a private work snapshot without consuming a public response sequence number."""
+        self.stream.put(
+            {
+                "type": WORK_STATUS_EVENT,
+                "response_id": self.id,
+                WORK_PROVENANCE_KEY: encode_provenance(provenance),
+                WORK_STATUS_REVISION: provenance.owner_revision,
+            }
+        )
 
     def open_running(self) -> None:
         """Write ``response.created``, then ``response.in_progress``, for a request that runs at once (one-shot)."""

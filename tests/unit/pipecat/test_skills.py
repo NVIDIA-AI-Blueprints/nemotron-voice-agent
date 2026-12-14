@@ -41,6 +41,10 @@ def _parse_frontmatter(skill_dir: Path) -> dict:
     return yaml.safe_load(text[3:end])
 
 
+def _skill_version(skill_dir: Path) -> str:
+    return str((_parse_frontmatter(skill_dir).get("metadata") or {}).get("version", ""))
+
+
 def _repo_version() -> str:
     with open(REPO_ROOT / "pyproject.toml", "rb") as f:
         return tomllib.load(f)["project"]["version"]
@@ -52,11 +56,10 @@ def pytest_generate_tests(metafunc):
 
 
 def test_skill_version_major_matches_repo(skill_dir):
-    fm = _parse_frontmatter(skill_dir)
-    skill_ver = str(fm.get("version", ""))
+    skill_ver = _skill_version(skill_dir)
     repo_ver = _repo_version()
 
-    assert skill_ver, f"{skill_dir.name}: no version field in SKILL.md frontmatter"
+    assert skill_ver, f"{skill_dir.name}: no metadata.version field in SKILL.md frontmatter"
 
     skill_parts = _version_parts(skill_ver)
     assert skill_parts is not None, f"{skill_dir.name}: version '{skill_ver}' must start with X.Y.Z (major.minor.patch)"
@@ -73,8 +76,7 @@ def test_skill_version_major_matches_repo(skill_dir):
 
 
 def test_skill_minor_not_ahead_of_repo(skill_dir):
-    fm = _parse_frontmatter(skill_dir)
-    skill_ver = str(fm.get("version", "0.0.0"))
+    skill_ver = _skill_version(skill_dir) or "0.0.0"
     repo_ver = _repo_version()
 
     skill_parts = _version_parts(skill_ver)

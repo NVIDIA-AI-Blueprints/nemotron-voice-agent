@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -166,6 +167,30 @@ class Backend:
                     return
         finally:
             await events.aclose()
+
+    async def format_result(self, payload: dict) -> dict | None:
+        """Read one tools-disabled response within the provider's first-event budget."""
+        request = {**payload, "tools": [], "tool_choice": "none", "_restricted_tools": True}
+        item_types = {"message", "reasoning"}
+        async with (
+            asyncio.timeout(self.limits.first_event_timeout_seconds),
+            aclosing(self.stream(request, retries=0)) as stream,
+        ):
+            async for event in stream:
+                kind = event.get("type")
+                if kind in {"response.output_item.added", "response.output_item.done"}:
+                    item = event.get("item") or {}
+                    if item.get("type") not in item_types:
+                        return None
+                if kind == "response.completed":
+                    response = event.get("response") or {}
+                    output = response.get("output")
+                    if isinstance(output, list) and all(
+                        isinstance(item, dict) and item.get("type") in item_types for item in output
+                    ):
+                        return response
+                    return None
+        return None
 
     async def _open(self, payload: dict) -> tuple[AsyncIterator[dict | None], dict]:
         """Open the round once: return the provider's events and their first one, within the first-event limit."""

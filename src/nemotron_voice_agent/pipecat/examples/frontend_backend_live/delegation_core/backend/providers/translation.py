@@ -10,7 +10,11 @@ from dataclasses import dataclass, field
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
     TEXT_PART_TYPES,
+    WorkerAnswer,
+    WorkerDraft,
+    input_item,
     is_output_content,
+    model_items,
 )
 from nemotron_voice_agent.pipecat.shared.ids import uid
 
@@ -66,7 +70,9 @@ def responses_items_to_messages(instructions: str | None, items: list[dict]) -> 
     if instructions:
         messages.append({"role": "system", "content": instructions})
     previous_was_assistant_text = False
-    for item in items:
+    for item in model_items(items):
+        if isinstance(item, (WorkerAnswer, WorkerDraft)):
+            item = input_item(item)
         kind = item.get("type", "message" if "role" in item else None)
         if kind == "message":
             role = ROLE_MAP.get(item.get("role"), "user")

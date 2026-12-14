@@ -14,9 +14,10 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     Attribution,
     Binding,
     BranchSources,
-    Obligation,
     OwnerSettlement,
+    OwnerState,
     Provenance,
+    TaskFact,
     encode_provenance,
 )
 from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY
@@ -33,22 +34,15 @@ from tests.unit.pipecat.frontend_backend_live.test_delegations import (
 )
 
 
-def edge(branch, *, owner="D3", state="active", target=None):
-    return Obligation(
-        f"{owner}-{branch}", branch, state, False, False, "answered" if state == "settled" else None, None, target
-    )
-
-
-def snapshot(
-    owner="D3", response="resp3", *, revision=1, bindings=None, obligations=None, attribution=None, settlements=()
-):
+def snapshot(owner="D3", response="resp3", *, revision=1, bindings=None, state=None, attribution=None, settlements=()):
+    bindings = (Binding("A", owner, 0), Binding("B", owner, 0)) if bindings is None else tuple(bindings)
     return Provenance(
         "conversation",
         response,
         owner,
         revision,
-        tuple(bindings if bindings is not None else [Binding("A", owner, 0), Binding("B", owner, 0)]),
-        tuple(obligations if obligations is not None else [edge("A", owner=owner), edge("B", owner=owner)]),
+        bindings,
+        state if state is not None else OwnerState(tuple(row.branch_ref for row in bindings), pending=bool(bindings)),
         attribution,
         tuple(settlements),
     )
@@ -72,9 +66,9 @@ def observe_header(registry, proof, transport=None):
 class OwnershipTests(unittest.TestCase):
     def test_a_first_settlement_with_pending_work_is_rejected_atomically(self):
         registry = WorkOwnership()
-        invalid = snapshot(settlements=[OwnerSettlement("old", 3, "answered", (edge("A"),))])
+        invalid = snapshot(settlements=[OwnerSettlement("old", 3, "answered", OwnerState(("A",), pending=True))])
         before = deepcopy(registry.__dict__)
-        with self.assertRaisesRegex(ValueError, "pending obligations"):
+        with self.assertRaisesRegex(ValueError, "pending"):
             observe_header(registry, invalid, "D3")
         self.assertEqual(registry.__dict__, before)
 
@@ -82,14 +76,13 @@ class OwnershipTests(unittest.TestCase):
         for settlement_first in (True, False):
             with self.subTest(settlement_first=settlement_first):
                 registry = WorkOwnership()
-                rows = (edge("A", state="transferred", target="D4"),)
-                plain = snapshot(revision=4, obligations=rows)
+                transferred = OwnerState(("A",), transferred=True, successors=("D4",))
+                plain = snapshot(revision=4, state=transferred)
                 settled = snapshot(
                     "D4",
                     "resp4",
                     bindings=[Binding("A", "D4", 1)],
-                    obligations=[edge("A", owner="D4")],
-                    settlements=[OwnerSettlement("D3", 3, "handed_over", rows)],
+                    settlements=[OwnerSettlement("D3", 3, "handed_over", transferred)],
                 )
                 events = [("D3", plain), ("D4", settled)]
                 for did, value in reversed(events) if settlement_first else events:
@@ -97,8 +90,8 @@ class OwnershipTests(unittest.TestCase):
                 self.assertEqual(registry.owners["D3"].disposition, "handed_over")
                 self.assertEqual(registry.owners["D3"].revision, 4)
                 invalid = (
-                    replace(settled, owner_settlements=(OwnerSettlement("D3", 5, "failed", rows),)),
-                    snapshot(revision=5, obligations=[edge("A")]),
+                    replace(settled, owner_settlements=(OwnerSettlement("D3", 5, "failed", transferred),)),
+                    snapshot(revision=5, state=OwnerState(("A",), pending=True)),
                 )
                 for update in invalid:
                     before = deepcopy(registry.__dict__)
@@ -108,7 +101,7 @@ class OwnershipTests(unittest.TestCase):
 
     def test_private_core_owner_is_not_a_public_transport_alias(self):
         registry = WorkOwnership()
-        value = snapshot("core_new", "fresh", bindings=[Binding("A", "core_new", 0)], obligations=[edge("A")])
+        value = snapshot("core_new", "fresh", bindings=[Binding("A", "core_new", 0)])
         observe_header(registry, value, "old_transport")
         self.assertEqual(registry.current_transport("A"), "old_transport")
         self.assertNotEqual(value.owner_ref, "old_transport")
@@ -119,10 +112,41 @@ class OwnershipTests(unittest.TestCase):
         value = snapshot()
         observe_header(registry, value, "D3")
         before = deepcopy(registry.__dict__)
-        invalid = snapshot("D4", "resp4", bindings=[Binding("A", "D4", 0)], obligations=[edge("A", owner="D4")])
+        invalid = snapshot("D4", "resp4", bindings=[Binding("A", "D4", 0)])
         with self.assertRaisesRegex(ValueError, "Contradictory work binding"):
             observe_header(registry, invalid, "D4")
         self.assertEqual(registry.__dict__, before)
+
+    def test_task_facts_follow_the_newest_snapshot_for_the_current_binding(self):
+        registry = WorkOwnership()
+        queued = TaskFact("task", "A", "Check availability", "queued")
+        running = replace(queued, state="running")
+        older = replace(snapshot(revision=2), tasks=(queued,))
+        newest = replace(older, owner_revision=3, tasks=(running,))
+        observe_header(registry, newest)
+        observe_header(registry, older)
+        self.assertEqual(registry.tasks_for("A"), (running,))
+        with self.assertRaisesRegex(ValueError, "Contradictory work owner snapshot"):
+            observe_header(registry, replace(newest, tasks=(queued,)))
+
+        # A settlement can announce a revision without its task facts before the owning frame arrives.
+        next_revision = replace(newest, owner_revision=4, tasks=None)
+        observe_header(registry, next_revision)
+        self.assertEqual(registry.tasks_for("A"), ())
+        paused = replace(queued, state="paused")
+        observe_header(registry, replace(next_revision, tasks=(paused,)))
+        self.assertEqual(registry.tasks_for("A"), (paused,))
+
+        moved = snapshot("D4", "resp4", bindings=[Binding("A", "D4", 1)])
+        observe_header(registry, moved)
+        self.assertEqual(registry.tasks_for("A"), ())
+        observe_header(registry, replace(moved, tasks=(running,)))
+        self.assertEqual(registry.tasks_for("A"), (running,))
+
+        returned = snapshot("D5", "resp5", bindings=[Binding("A", "D3", 2)])
+        observe_header(registry, returned)
+        observe_header(registry, newest)
+        self.assertEqual(registry.tasks_for("A"), ())
 
     def test_foreign_scope_wrong_writer_and_item_spoof_do_not_mutate_registry(self):
         registry = WorkOwnership()
@@ -134,6 +158,7 @@ class OwnershipTests(unittest.TestCase):
             replace(original, item_attribution=Attribution("A", "other_owner", 0)),
             replace(original, item_attribution=Attribution("unknown_branch", "D3", 0)),
             replace(original, request_sources=(BranchSources("unknown_branch", ("D1",)),)),
+            replace(original, tasks=(TaskFact("task", "unknown_branch", None, "running"),)),
         ):
             with self.subTest(invalid=invalid):
                 before = deepcopy(registry.__dict__)
@@ -155,7 +180,7 @@ class OwnershipTests(unittest.TestCase):
                         owner,
                         response,
                         bindings=[Binding(branch, owner, 0)],
-                        obligations=[edge(branch, owner=owner, state="settled")],
+                        state=OwnerState((branch,), answered=True, settled=(branch,)),
                     )
                     transport = "one_transport" if shared else owner
                     value = replace(value, request_sources=(BranchSources(branch, (owner,)),))
@@ -169,7 +194,7 @@ class OwnershipTests(unittest.TestCase):
         registry = WorkOwnership()
         for number in range(100):
             response = f"late{number}"
-            value = snapshot("ended", response, bindings=[], obligations=[])
+            value = snapshot("ended", response, bindings=[])
             registry.apply("transport", tagged(completed(response), value), response)
             registry.prune({"transport"}, max_closed=32)
         self.assertEqual(len(registry.owners), 1)
@@ -179,12 +204,11 @@ class OwnershipTests(unittest.TestCase):
 def later_shared_owner():
     """Return the next owner after both branches move from D3 to D5."""
     branches = ("A", "B")
-    moved = tuple(edge(branch, state="transferred", target="D5") for branch in branches)
+    moved = OwnerState(branches, transferred=True, successors=("D5",))
     return snapshot(
         "D5",
         "resp5",
         bindings=[Binding(branch, "D5", 1) for branch in branches],
-        obligations=[edge(branch, owner="D5") for branch in branches],
         settlements=[OwnerSettlement("D3", 3, "handed_over", moved)],
     )
 
@@ -239,7 +263,7 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
         correction = "Move the flight to 8 p.m."
         reservation = note.reserve(correction)
         updated = replace(
-            snapshot("D4", "resp4", bindings=[Binding("A", "D4", 1)], obligations=[edge("A", owner="D4")]),
+            snapshot("D4", "resp4", bindings=[Binding("A", "D4", 1)]),
             request_sources=(BranchSources("A", ("D1", "D3", "D4")),),
         )
         reading.hand("D4", *response_opened(updated))
@@ -249,7 +273,7 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
         reader.restore_work_provenance("D3", tagged(in_progress("resp3"), shared))
 
         carrier = replace(
-            snapshot("D5", "resp5", bindings=[Binding("A", "D5", 2)], obligations=[edge("A", owner="D5")]),
+            snapshot("D5", "resp5", bindings=[Binding("A", "D5", 2)]),
             request_sources=updated.request_sources,
         )
         note.confirm(note.reserve("Playback carrier only."), "D5")
@@ -265,8 +289,8 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
         note = reading.reader.worknote
         request = "Check whether a flight leaves after 8 p.m."
         reservation = note.reserve(request)
-        first = snapshot("D1", "resp1", bindings=[Binding("A", "D1", 0)], obligations=[edge("A", owner="D1")])
-        other = snapshot("D2", "resp2", bindings=[Binding("B", "D2", 0)], obligations=[edge("B", owner="D2")])
+        first = snapshot("D1", "resp1", bindings=[Binding("A", "D1", 0)])
+        other = snapshot("D2", "resp2", bindings=[Binding("B", "D2", 0)])
         reading.hand("D1", *response_opened(first))
         reading.hand("D2", *response_opened(other))
         branch = note.branches["A"]
@@ -301,7 +325,7 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
         reading.hand("D3", tagged(completed("resp3"), original))
         for number in range(40):
             did, response = f"X{number}", f"xresp{number}"
-            value = snapshot(did, response, bindings=[], obligations=[])
+            value = snapshot(did, response, bindings=[])
             reading.hand(
                 did,
                 *response_opened(value),
@@ -329,7 +353,7 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
         reader, note = reading.reader, reading.reader.worknote
         initial = snapshot()
         reading.hand("D3", *response_opened(initial))
-        moved = snapshot("D4", "resp4", bindings=[Binding("A", "D4", 1)], obligations=[edge("A", owner="D4")])
+        moved = snapshot("D4", "resp4", bindings=[Binding("A", "D4", 1)])
         reading.hand("D4", *response_opened(moved))
         reading.hand(
             "D3",
@@ -390,27 +414,22 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reading.notices(), [])
 
     def test_single_branch_completion_distinguishes_transferred_work_from_a_missing_answer(self):
-        settled = edge("A", owner="D1", state="settled")
-        transferred = edge("A", owner="D1", state="transferred", target="D2")
         cases = {
-            "empty": (),
-            "still active": (replace(settled, state="active"),),
-            "delivery pending": (replace(settled, state="pending", terminal_outcome=None, delivery_pending=True),),
-            "publication pending": (replace(settled, state="active", publication_pending=True),),
-            "failed": (replace(settled, terminal_outcome="failed"),),
-            "cancelled": (replace(settled, terminal_outcome="cancelled"),),
-            "transfer delivery pending": (replace(transferred, delivery_pending=True),),
-            "transfer publication pending": (replace(transferred, publication_pending=True),),
-            "transferred": (transferred,),
+            "empty": OwnerState(),
+            "still active": OwnerState(("A",), pending=True),
+            "failed": OwnerState(("A",), settled=("A",), failed=("A",)),
+            "cancelled": OwnerState(("A",), settled=("A",)),
+            "transfer pending": OwnerState(("A",), pending=True, successors=("D2",)),
+            "transferred": OwnerState(("A",), transferred=True, successors=("D2",)),
         }
-        opening = snapshot("D1", "r1", bindings=[Binding("A", "D1", 0)], obligations=[edge("A", owner="D1")])
-        for case, obligations in cases.items():
+        opening = snapshot("D1", "r1", bindings=[Binding("A", "D1", 0)])
+        for case, state in cases.items():
             for replay in (False, True):
                 with self.subTest(case=case, replay=replay):
                     reading = Reading("D1")
                     self.addCleanup(reading.reader.close)
                     bindings = (Binding("A", "D2", 1),) if case.startswith("transfer") else opening.bindings
-                    value = replace(opening, owner_revision=2, bindings=bindings, obligations=obligations)
+                    value = replace(opening, owner_revision=2, bindings=bindings, state=state)
                     terminal = tagged(completed("r1"), value)
                     reading.hand("D1", *response_opened(opening))
                     if replay:
@@ -424,21 +443,18 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(reading.calls("handed_over"), [])
 
     def test_a_failed_control_does_not_report_a_failure_on_transferred_work(self):
-        first = snapshot("D1", "r1", bindings=[Binding("A", "D1", 0)], obligations=[edge("A", owner="D1")])
+        first = snapshot("D1", "r1", bindings=[Binding("A", "D1", 0)])
         transfer = replace(
             first,
             owner_revision=2,
             bindings=(Binding("A", "D2", 1),),
-            obligations=(edge("A", owner="D1", state="transferred", target="D2"),),
+            state=OwnerState(("A",), transferred=True, successors=("D2",)),
         )
         second = snapshot("D2", "r2", bindings=[Binding("A", "D2", 1), Binding("B", "D2", 0)])
         finished = replace(
             second,
             owner_revision=2,
-            obligations=(
-                replace(edge("A", owner="D2", state="settled"), terminal_outcome="failed"),
-                edge("B", owner="D2", state="settled"),
-            ),
+            state=OwnerState(("A", "B"), settled=("A", "B"), failed=("A",)),
         )
         for reported in (False, True):
             with self.subTest(reported=reported):
@@ -456,7 +472,7 @@ class ReaderOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     def test_an_old_or_duplicate_created_event_cannot_reopen_a_finished_source(self):
         reading = Reading("D3")
-        settled = snapshot(obligations=[edge("A", state="settled"), edge("B", state="settled")])
+        settled = snapshot(state=OwnerState(("A", "B"), answered=True, settled=("A", "B")))
         reading.hand(
             "D3",
             *response_opened(settled),

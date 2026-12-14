@@ -110,6 +110,10 @@ class HarnessAdapter:
             return self._restricted_adapter().start(task)
         return self._start_native(task)
 
+    async def format_result(self, model: str | None, payload: dict) -> dict | None:
+        """Format the completed result on the configured fixed backend endpoint."""
+        return await self._restricted_adapter().format_result(None, payload)
+
     def _start_native(self, task: TaskContext) -> WorkerRun:
         """Create a native worker and pool idle sessions; neither opens until its events are read."""
         model, served = task.request().get("model"), self.source.endpoint().model

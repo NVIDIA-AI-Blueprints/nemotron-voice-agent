@@ -15,6 +15,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
     Attribution,
     Binding,
+    OwnerState,
     Provenance,
     decode_provenance,
 )
@@ -30,9 +31,11 @@ class WriterProvenanceTests(unittest.IsolatedAsyncioTestCase):
     async def check_old_holder(self, incomplete):
         ledger = WorkLedger("conversation")
         bindings = (Binding("A", "D4", 1), Binding("B", "D3", 0))
-        book = ResponseBook(
-            ledger, lambda source, response, item: Provenance("conversation", response, source, 1, bindings, (), item)
-        )
+
+        def provenance(source, response, item):
+            return Provenance("conversation", response, source, 1, bindings, OwnerState(), item)
+
+        book = ResponseBook(ledger, provenance)
         old_stream, new_stream = ResponseStream(), ResponseStream()
         for source in ("D3", "D4"):
             ledger.new_delegation(source, input_items=[])

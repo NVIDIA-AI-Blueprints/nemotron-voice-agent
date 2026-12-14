@@ -18,6 +18,7 @@ EDITABLE_FRONTEND = {
     "Cascade.commentary",
     "Cascade.answer",
     "Cascade.routing_question",
+    "Cascade.source_outcome",
     "Cascade.progress",
 }
 FRONTEND_LABELS = {
@@ -28,18 +29,22 @@ FRONTEND_LABELS = {
     "Cascade.writer_frame_after": "End of Writer app instructions",
     "Cascade.routing": "Routing policy",
     "Cascade.tool_routing": "Routing policy",
+    "Cascade.decision_cue": "Current turn decision",
     "Cascade.commentary": "Shared reply guidance",
     "Cascade.answer": "Answer guidance",
+    "Cascade.answer_cue": "Playback guidance, when relevant",
     "Cascade.progress": "Progress guidance",
     "Cascade.routing_question": "Routing question guidance",
+    "Cascade.source_outcome": "Request outcome guidance",
     "Cascade.json_rules": "JSON reply rules",
+    "Cascade.routing_json_rules": "JSON routing output rules",
     "Cascade.tool_rules": "Tool call rules",
 }
 
 
 def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], channel: str) -> list[dict[str, Any]]:
     """Read the shared instruction builders in the same order used by the Talker and Writer."""
-    layout = Layout(prompts, prompts.json_rules)
+    layout = Layout(prompts, prompts.json_rules, preset_routing="when configured")
     layout.routing_texts = RoutingTexts.named(prompts, *routing_entries)
     instructions = [PromptPart("service", ""), PromptPart("active", ""), PromptPart(f"Channel.{channel}", "")]
 
@@ -51,6 +56,8 @@ def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], cha
                 result.append({"label": "Service instructions, when configured"})
             elif key == "active":
                 result.append({"active": True, "label": "Session preset", "editable": True})
+            elif key == "preset routing":
+                result.append({"label": "Preset routing rules, when configured"})
             elif key == f"Channel.{channel}":
                 result.append({"key": key, "label": "Shared channel context", "editable": True})
             else:
@@ -59,10 +66,13 @@ def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], cha
 
     history = {"label": "Conversation history"}
     answered = [
-        *parts(layout.answer_parts(instructions)),
+        *parts(layout.answer_parts(instructions, with_context=True)),
+        {"key": "Cascade.writer_batch_rules", "label": "Per-result JSON reply rules, for multiple ready results"},
+        {"key": "Cascade.writer_notes.amounts", "label": "Amount wording for ready results"},
         history,
-        {"label": "Earlier speech and newer caller requests, when relevant"},
-        {"label": "Latest caller turn and current backend result, when available"},
+        {"label": "Background work and relevant context, when present"},
+        {"label": "Ready results, when available"},
+        {"label": "Unplayed part of an earlier answer, when available"},
         {"key": "Lines.intro", "label": "Startup greeting instruction, when greeting"},
     ]
     groups = [
@@ -72,7 +82,9 @@ def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], cha
             "parts": [
                 *parts([*layout.routing_parts(instructions), layout.routing_texts.rules]),
                 history,
-                {"label": "Current work, latest caller turn and any interruption note"},
+                {"label": "Background tasks, ready results, and any interruption note"},
+                {"key": "Cascade.decision_cue", "label": FRONTEND_LABELS["Cascade.decision_cue"]},
+                {"label": "Latest caller input, when present"},
             ],
         },
         {"id": "writer-answer", "label": "Frontend · Writer answer", "parts": answered},
@@ -82,7 +94,7 @@ def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], cha
             "parts": [
                 *parts(layout.progress_parts(instructions)),
                 history,
-                {"label": "Prior speech context and the current work update"},
+                {"label": "Prior speech context and interim work status"},
             ],
         },
     ]
@@ -95,6 +107,19 @@ def frontend_layout(prompts: PromptSet, *, routing_entries: tuple[str, ...], cha
                 "parts": [
                     *parts(layout.answer_parts(instructions, routing_question=True)),
                     {"label": "Earlier speech for this question and the current routing question"},
+                ],
+            },
+        )
+    if prompts.source_outcome:
+        groups.insert(
+            2,
+            {
+                "id": "writer-outcome",
+                "label": "Frontend · Writer outcome",
+                "parts": [
+                    *parts(layout.answer_parts(instructions, source_outcome=True)),
+                    history,
+                    {"label": "Earlier playback and the current outcome"},
                 ],
             },
         )

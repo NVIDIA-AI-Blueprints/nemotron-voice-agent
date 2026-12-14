@@ -68,7 +68,10 @@ class PromptFileTests(unittest.TestCase):
         self.assertEqual(LOADED.cascade.missing(tools), [])
         entry = {"content": "Text."}
         for name, (given, message) in {
-            "a missing entry": ({k: v for k, v in json_only.items() if k != "routing"}, "routing\n  Field required"),
+            "missing routing rules": (
+                {k: v for k, v in json_only.items() if k != "routing_json_rules"},
+                "routing_json_rules\n  Field required",
+            ),
             "a missing nested entry": (
                 {k: v for k, v in json_only.items() if k != "work_texts.item"},
                 "work_texts.item\n  Field required",
@@ -77,6 +80,10 @@ class PromptFileTests(unittest.TestCase):
             "an invalid notice placeholder": (
                 {**json_only, "notice_update": {"content": "Status: {unknown}"}},
                 r"notice_update\n  Value error, notice_update must format with \{request\} and \{text\}",
+            ),
+            "batch rules without their keys": (
+                {**json_only, "writer_batch_rules": entry},
+                r"writer_batch_rules\n  Value error, writer_batch_rules must format with \{keys\}",
             ),
             "an unknown nested entry": (
                 {**json_only, "work_texts.extra": entry, "tools.extra": entry},

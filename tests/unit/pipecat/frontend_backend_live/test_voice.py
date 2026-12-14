@@ -72,12 +72,6 @@ def agent_evidence(line: str) -> dict:
     return json.loads(line.partition(": ")[2])
 
 
-def assert_presentation(test, request: dict, text: str) -> None:
-    note = request["messages"][-2]["content"]
-    test.assertIn('"recorded_sentence_prefix": ' + json.dumps(text), note)
-    test.assertIn('"complete_conveyance":', note)
-
-
 def settings(**changes):
     """Return the tests' voice settings with ``delegation`` changes and other settings replaced."""
     delegation = CONFIG.delegation.model_copy(update=changes.pop("delegation", {}))
@@ -167,9 +161,14 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIsInstance(request.get("tools"), list)  # no tools: Pipecat's own "no tools" is no list
             self.assertNotIsInstance(request.get("tool_choice"), str)
             framed = TEXTS.frame_before + "You are Remy." + TEXTS.frame_after + "\n" + TEXTS.routing
-            self.assertEqual(system(request), framed + "\n" + TEXTS.json_rules)
-            runtime = call.voice.layout.runtime_data(TEXTS.no_work_in_progress, "Hi there")
-            self.assertEqual(request["messages"][1:], [{"role": "user", "content": "Hi there\n\n" + runtime}])
+            self.assertEqual(system(request), framed + "\n" + TEXTS.routing_json_rules)
+            runtime = (
+                f"{TEXTS.runtime_label}\n{TEXTS.no_work_in_progress}\n\n"
+                f"Routing policy for the following caller turn:\n{TEXTS.decision_cue}"
+            )
+            self.assertEqual(
+                request["messages"][1:], [{"role": "user", "content": text} for text in (runtime, "Hi there")]
+            )
             self.assertEqual(call.tts.spoken, ["Hello there.", "How can I help?"])
             await call.quiet(0.3)
             self.assertEqual(len(call.chat.requests), 1)
@@ -180,8 +179,28 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         async with CallHarness(decision("speak", "Great."), seed=[*SEED, {"role": "user", "content": result}]) as call:
             await call.say("yes")
             await call.hear("Great.")
-            self.assertTrue(last(call.request(0)).startswith(f"{result}\n{TEXTS.caller_label}yes\n\n"))
+            history = call.request(0)["messages"][1:]
+            runtime = call.voice.layout.runtime_data(TEXTS.no_work_in_progress)
+            self.assertEqual(history, [{"role": "user", "content": text} for text in (result, runtime, "yes")])
             self.assertEqual(call.voice.conversation()[0], {"role": "user", "content": result, "kind": "result"})
+
+    async def test_routing_history_uses_played_speech_instead_of_an_older_worker_answer(self):
+        played, raw = "Orders are ready for pickup.", "The worker included an unvoiced pickup code."
+        async with CallHarness(decision("delegate"), decision("speak", played), decision("wait")) as call:
+            await call.delegate("Check my order.")
+            call.port.answer("del_1", raw)
+            await call.hear(played)
+            await call.say("Where should I pick it up?")
+            await call.until(lambda: len(call.chat.requests) == 3, "the follow-up routing request")
+            history = call.request(2)["messages"]
+            self.assertEqual(
+                history[1],
+                {
+                    "role": "user",
+                    "content": f"Earlier dialogue, for context only:\nuser: Check my order.\nassistant: {played}",
+                },
+            )
+            self.assertNotIn(raw, str(history))
 
     async def test_a_wait_says_nothing_and_the_next_turn_joins_it(self):
         async with CallHarness(decision("wait"), decision("speak", "Sure.")) as call:
@@ -193,9 +212,11 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.port.failed_turns, 0)
             await call.say("okay go ahead")
             await call.hear("Sure.")
-            runtime = last(call.request(1))
-            self.assertTrue(runtime.startswith("Hold on\nokay go ahead\n\n"))
-            self.assertIn(TEXTS.newest_turn.format(turn="okay go ahead"), runtime)
+            self.assertEqual(
+                call.request(1)["messages"][-3],
+                {"role": "user", "content": "Earlier dialogue, for context only:\nuser: Hold on"},
+            )
+            self.assertEqual(last(call.request(1)), "okay go ahead")
             self.assertEqual(call.port.inputs, [])
 
     async def test_a_note_no_run_took_up_leaves_at_the_next_run(self):
@@ -221,8 +242,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             await call.quiet()
             self.assertEqual(call.tts.spoken, ["Coffee it is."])
             self.assertFalse(call.port.pending_turns)
-            turns = TEXTS.newest_turn.format(turn="Tell me about your teas. Actually, a coffee.")
-            self.assertIn(turns, last(call.request(1)))
+            self.assertEqual(last(call.request(1)), "Tell me about your teas.\nActually, a coffee.")
 
     async def test_a_failed_routing_call_delegates_or_holds_the_turn(self):
         for failure in (_timeout(), [chunk("Not a routing decision.", finish="stop")]):
@@ -265,11 +285,12 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                     await call.voice.instruction("Speak French.")
                     await call.hear("Of course.")
                     self.assertIn("You are Remy.\n\nSpeak French.", system(call.request(0)))
-                    self.assertNotIn(PROMPTS.cascade.newest_turn.partition("{turn}")[0], last(call.request(0)))
+                    history = call.request(0)["messages"][1:-1]
+                    self.assertFalse(any(message.get("role") == "user" for message in history))
                     self.assertIn("App instruction: Speak French.", carried(call)[0])
                     await call.say("Hello")
                     await call.until(lambda: len(call.chat.requests) == 2, "the caller's routing call")
-                    self.assertIn(PROMPTS.cascade.newest_turn.format(turn="Hello"), last(call.request(1)))
+                    self.assertEqual(last(call.request(1)), "Hello")
                     self.assertIn("You are Remy.\n\nSpeak French.", system(call.request(1)))
 
 
@@ -394,8 +415,44 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     await call.until(lambda words=words: call.tts.spoken == [words], "the Writer's exact wording")
                     await call.until(lambda: not call.voice.worknote.answer_ready(), "the actual Writer result settled")
 
+    async def test_result_wording_uses_ready_answers_without_handoff_notes(self):
+        first, second = "I'll check the trains.", "I'll check the fares."
+        trains = "The first train leaves at nine."
+        fares = "Tickets cost ten dollars."
+        async with CallHarness(
+            decision("delegate", first),
+            decision("delegate", second),
+            decision("speak", trains),
+            decision("speak", fares),
+        ) as call:
+            at_idle(call)
+            await call.delegate("Check train times.")
+            await call.hear(first)
+            await call.delegate("Check fares, too.", count=2)
+            await call.hear(first, second)
+            call.port.answer("del_1", trains)
+            await call.hear(first, second, trains)
+            writer = call.request(2)
+            contents = [message["content"] for message in writer["messages"]]
+            self.assertFalse(any(first in text or second in text for text in contents))
+            self.assertFalse(any("The handoff acknowledgment played." in text for text in contents))
+            self.assertNotIn("line_id", contents[-1])
+            self.assertIn(trains, last(writer))
+            self.assertTrue(any("Check fares, too." in text for text in contents))
+            self.assertIn(f"assistant: {first}", call.request(1)["messages"][1]["content"])
+            self.assertIn({"role": "assistant", "content": second}, call.context.get_messages())
+            call.port.answer("del_2", fares)
+            await call.hear(first, second, trains, fares)
+            self.assertIn(
+                {"role": "assistant", "content": TEXTS.writer_notes.heard_label + trains},
+                call.request(3)["messages"],
+            )
+            await call.quiet()
+            self.assertEqual((len(call.chat.requests), len(call.port.inputs)), (4, 2))
+
     async def test_valid_writer_silence_journals_its_items_and_preserves_a_fixed_notice(self):
-        async with CallHarness(decision("delegate"), decision("speak", "")) as call:
+        omitted = [chunk('{"action":"speak","update_1":"","update_2":""}'), chunk(finish="stop")]
+        async with CallHarness(decision("delegate"), omitted) as call:
             await call.say("You may omit these already-known results.")
             await call.until(lambda: call.port.inputs, "the source")
             call.port.answer("del_1", "Old address reference.", "Independent already-known balance.")
@@ -453,15 +510,14 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(len(call.chat.requests), 3)
 
-    async def test_an_obsolete_address_cannot_replace_the_writers_repeated_correction_lead_in(self):
+    async def test_the_writer_can_omit_an_obsolete_address_after_a_correction(self):
         old, lead_in = "Your order will deliver to 134 Elm Street.", "Let's fix that address now."
         corrected = "The address is now 1234 Elm Street."
         script = (
             decision("delegate"),
             decision("speak", old),  # Prepared while the caller speaks; invalidated before speech by the correction.
             decision("delegate", lead_in),
-            decision("speak", lead_in),
-            decision("speak", lead_in),  # Re-worded after the accepted source/lead-in changes the early stamp.
+            decision("speak", ""),
             decision("speak", corrected),
             decision("delegate"),
         )
@@ -474,13 +530,27 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
             call.output.playing.clear()
             await caller_speaks(call, "Sorry, it should be 1234, not 134. Please fix that.", old_result_arrives)
-            await call.until(lambda: len(call.chat.requests) == 5, "revised wording while its lead-in is pending")
-            writer = call.request(4)
-            self.assertIn("1234, not 134", writer["messages"][-2]["content"])
+            await call.until(lambda: len(call.chat.requests) == 4, "revised wording while its lead-in is pending")
+            writer = call.request(3)
+            self.assertEqual(
+                writer["messages"][1:3],
+                [
+                    {
+                        "role": "user",
+                        "content": "Earlier dialogue, for context only:\nuser: Confirm my delivery address.",
+                    },
+                    {"role": "user", "content": "Sorry, it should be 1234, not 134. Please fix that."},
+                ],
+            )
+            self.assertEqual(sum("1234, not 134" in msg["content"] for msg in writer["messages"]), 1)
             self.assertNotIn({"role": "assistant", "content": lead_in}, writer["messages"])
             self.assertIn(old, last(writer))
             call.output.playing.set()
-            await call.hear(lead_in, lead_in)
+            await call.hear(lead_in)
+            await call.until(
+                lambda: any(entry.presentation == "not_conveyed" for entry in call.voice.heard_log.entries),
+                "the stale result settled as not conveyed",
+            )
             self.assertFalse(any("134 Elm Street" in text for text in call.tts.spoken))
             call.port.answer("del_2", corrected)
             await call.until(lambda: call.said()[-1:] == [corrected], "corrected backend result")
@@ -491,26 +561,32 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             result_lines = [line for line in call.voice.spoken.presentations if line.items]
             self.assertEqual(
                 [(line.text, line.delegation_ids, [item.said.item_id for item in line.items]) for line in result_lines],
-                [(lead_in, ("del_1",), ["msg_del_1_0"]), (corrected, ("del_2",), ["msg_del_2_0"])],
+                [(corrected, ("del_2",), ["msg_del_2_0"])],
             )
             await call.delegate("What address was confirmed?", count=3)
             receipts = [
                 agent_evidence(line) for line in call.port.text().splitlines() if line.startswith(WORDS.agent + ": ")
             ]
             self.assertEqual(
-                [row["recorded_sentence_prefix"] for row in receipts if row["kind"] == "result"], [lead_in, corrected]
+                [row["recorded_sentence_prefix"] for row in receipts if row["kind"] == "result"], [corrected]
             )
             self.assertTrue(all(row["complete_conveyance"] for row in receipts))
 
     async def test_news_before_a_relays_line_is_worded_with_it(self):
-        for case, (asked, news, line) in {
-            "a result": ("Tea and cake?", "Cake: yes.", "Tea and cake."),
-            "commentary": ("Tea?", "Table 4 is ready.", "Tea, and table 4."),
+        for case, (asked, news, second) in {
+            "a result": ("Tea and cake?", "Cake: yes.", "We have cake, too."),
+            "commentary": ("Tea?", "Table 4 is ready.", "Table four is ready."),
         }.items():
             with self.subTest(case):
                 held = asyncio.Event()
+                first = "We have tea."
+                line = f"{first} {second}"
+                joint = [
+                    chunk(json.dumps({"action": "speak", "update_1": first, "update_2": second})),
+                    chunk(finish="stop"),
+                ]
                 relay = [chunk('{"action":"speak",'), held, chunk('"speech":"Tea."}'), chunk(finish="stop")]
-                async with CallHarness(decision("delegate", ""), relay, decision("speak", line)) as call:
+                async with CallHarness(decision("delegate", ""), relay, joint) as call:
                     at_idle(call)
                     await call.say(asked)
                     await call.until(lambda: call.port.inputs, "the delegation")
@@ -523,7 +599,14 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                         call.voice.commentary(news)
                     held.set()
                     await call.until(lambda line=line: call.said() == [line], "one line for both")
-                    self.assertIn("Tea: yes.\n\n" + news, last(call.request(2)))
+                    request = call.request(2)
+                    self.assertIn(
+                        TEXTS.writer_batch_rules.format(keys='"action", "update_1", "update_2"'), system(request)
+                    )
+                    update = last(request)
+                    first_update, second_update = update.split("update_1:", 1)[1].split("update_2:", 1)
+                    self.assertIn("Tea: yes.", first_update)
+                    self.assertIn(news, second_update)
                     await call.quiet()
                     self.assertEqual(len(call.chat.requests), 3)
 
@@ -541,9 +624,9 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             held.set()
             await call.hear("One moment.", "Yes, tea.")
             for request in call.chat.requests[1:]:
-                self.assertIn(TEXTS.update_label + "Tea: yes.", last(request))
-                assert_presentation(self, request, "One moment.")
-            self.assertIsNone(call.voice.spoken.told_text("del_2"))
+                self.assertIn(TEXTS.update_label + '{"speech": "Tea: yes."}', last(request))
+                self.assertNotIn("One moment.", str(request["messages"]))
+            self.assertEqual(call.voice.spoken.context_lines(("del_2",), ()), ())
             await call.quiet()
             result = {"role": "developer", "content": TEXTS.result_label + "Tea: yes."}
             self.assertEqual(call.context.get_messages()[-2:], [result, {"role": "assistant", "content": "Yes, tea."}])
@@ -554,7 +637,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             call.voice.typed("Is table 4 free?")
             call.voice.commentary("Table 4 is ready.")
             await call.hear("Your table is ready.")
-            self.assertTrue(last(call.request(0)).endswith(TEXTS.update_label + "Table 4 is ready."))
+            self.assertIn(TEXTS.update_label + "Table 4 is ready.", last(call.request(0)))
             contents = [m["content"] for m in call.context.get_messages()]
             self.assertIn(TEXTS.context_label + "The caller is a regular.", contents)
             self.assertIn(TEXTS.context_label + "Is table 4 free?", contents)
@@ -564,25 +647,29 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         async with CallHarness(decision("delegate", "Let me check."), decision("speak", "We have Earl Grey.")) as call:
             call.output.playing.clear()
             await call.say("What teas?")
-            await call.until(lambda: call.tts.spoken == ["Let me check."], "the lead-in playing")
+            await call.until(
+                lambda: any(
+                    line.kind is LineKind.LEAD_IN and line.audio_started for line in call.voice.spoken.in_flight_lines()
+                ),
+                "the lead-in audio to start",
+            )
             call.port.answer("del_1", "Teas: Earl Grey")
             await call.until(lambda: len(call.chat.requests) == 2, "the relay worded while the lead-in plays")
             relay = call.request(1)
             self.assertFalse(relay["stream"])
             self.assertEqual(enum(relay), ["speak"])
-            self.assertNotIn({"role": "assistant", "content": "Let me check."}, relay["messages"])
-            newest = TEXTS.newest_turn.format(turn="What teas?")
-            self.assertEqual(last(relay), f"{TEXTS.answer_cue}\n\n{newest}\n\n{TEXTS.update_label}Teas: Earl Grey")
-            assert_presentation(self, relay, "")
-            self.assertNotIn("Let me check.", relay["messages"][-2]["content"])
-            self.assertIn('"complete_conveyance": false', relay["messages"][-2]["content"])
+            self.assertNotIn("Let me check.", str(relay["messages"]))
+            self.assertEqual(relay["messages"][1]["content"].splitlines()[0], "What teas?")
+            self.assertIn(TEXTS.update_label + '{"speech": "Teas: Earl Grey"}', last(relay))
+            self.assertNotIn("Playback has no recorded words yet.", str(relay["messages"]))
+            self.assertEqual(sum(message["content"].count("What teas?") for message in relay["messages"]), 1)
             self.assertEqual(call.said(), [])
             call.output.playing.set()
             await call.hear("Let me check.", "We have Earl Grey.")
             await call.quiet()
             self.assertEqual(len(call.chat.requests), 2)
 
-    async def test_an_early_wording_is_redone_after_a_reply_moves_it(self):
+    async def test_an_early_wording_is_redone_with_the_played_reply(self):
         held = asyncio.Event()
         original = decision("speak", "Earl Grey is in stock.")
         original.insert(1, held)
@@ -605,13 +692,14 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
 
             call.output.playing.clear()
             await caller_speaks(call, "Any news?", interrupted)
-            await call.until(lambda: len(call.chat.requests) == 4, "the result worded again before reply playback ends")
+            await call.until(lambda: call.tts.spoken == ["Let me see."], "the direct reply playing")
+            self.assertEqual(len(call.chat.requests), 3)
             held.set()
-            writer = call.request(3)
-            self.assertNotIn({"role": "assistant", "content": "Let me see."}, writer["messages"])
-            self.assertIn("Any news?", "\n".join(message["content"] for message in writer["messages"][1:-1]))
             call.output.playing.set()
             await call.hear("Let me see.", "And Earl Grey.")
+            writer = call.request(3)
+            self.assertIn({"role": "assistant", "content": "Let me see."}, writer["messages"])
+            self.assertIn("Any news?", "\n".join(message["content"] for message in writer["messages"][1:-1]))
             self.assertEqual(len(call.chat.requests), 4)
 
     async def test_a_result_nobody_heard_is_said_again_once(self):
@@ -636,8 +724,9 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             call.output.playing.set()
             await call.hear("Tea.")
             self.assertEqual(len(call.chat.requests), 5)
-            self.assertIn(TEXTS.update_label + "Earl Grey.", last(call.request(2)))
-            self.assertIn("sorry?", last(call.request(3)))
+            self.assertIn(TEXTS.update_label + '{"speech": "Earl Grey."}', last(call.request(2)))
+            self.assertIn("user: What teas?", call.request(3)["messages"][1]["content"])
+            self.assertEqual(last(call.request(3)), "sorry?")
             self.assertIn(
                 "sorry?",
                 "\n".join(message["content"] for message in call.request(4)["messages"][:-1]),
@@ -677,9 +766,8 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             await call.hear("Let me check.", "We have Earl Grey.")
             await call.quiet()
             self.assertEqual(len(call.chat.requests), 2)
-            self.assertIn(TEXTS.update_label + "Teas: Earl Grey", last(call.request(1)))
-            assert_presentation(self, call.request(1), "")
-            self.assertIn('"kind": "lead_in"', call.request(1)["messages"][-2]["content"])
+            self.assertIn(TEXTS.update_label + '{"speech": "Teas: Earl Grey"}', last(call.request(1)))
+            self.assertNotIn("An earlier update is queued.", str(call.request(1)["messages"]))
 
     async def test_empty_thinking_or_commentary_drops_a_lead_in(self):
         for append in ("thinking", "commentary"):
@@ -737,6 +825,24 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(evidence["recorded_sentence_prefix"], "How can I help you today?")
             self.assertEqual(evidence["playback_state"], "partial")
 
+    async def test_a_result_retains_confirmed_speech_after_a_failed_transport_write(self):
+        first, second = "Your total is five dollars.", "Anything else?"
+        output = TransportOutput(chunk_ms=50, reject_first=True)
+        script = (decision("delegate"), decision("speak", f"{first} {second}"), decision("delegate"))
+        async with CallHarness(*script, tts=ToneTTS(word_ms=10), output=output) as call:
+            await call.delegate("What do I owe?")
+            call.port.answer("del_1", f"{first} {second}")
+            await call.hear(second)
+            await call.until(lambda: call.voice.spoken.presentations, "settled playback")
+            self.assertIs(call.voice.spoken.presentations[-1].outcome, Outcome.PLAYBACK_FAILED)
+            await call.delegate("Can you confirm?", count=2)
+            evidence, receipt = call.port.inputs[1][0][CALLER_CONTEXT]["playback"]
+            self.assertEqual(evidence["recorded_sentence_prefix"], second)
+            self.assertEqual(evidence["playback_state"], "partial")
+            self.assertFalse(evidence["complete_conveyance"])
+            self.assertEqual(receipt["playback_state"], "not_conveyed")
+            self.assertEqual([item["item_id"] for item in receipt["results"]], ["msg_del_1_0"])
+
     async def test_a_result_tells_the_backend_only_what_played(self):
         tts, output = ToneTTS(silent={"Your total is five dollars."}), TransportOutput(chunk_ms=50)
         async with CallHarness(decision("delegate", ""), _timeout(), tts=tts, output=output) as call:
@@ -747,7 +853,9 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
 
             def record(line):
                 heard(line)
-                initial_evidence.append(agent_evidence(carried(call)[-1]))
+                initial_evidence.extend(
+                    agent_evidence(entry) for entry in carried(call) if entry.startswith(f"{TEXTS.transcript.agent}: ")
+                )
 
             call.voice.heard = record
             await call.say("What do I owe?")
@@ -755,7 +863,9 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             call.port.answer("del_1", "Your total is five dollars.", "Anything else?")
             await call.hear("Anything else?")
             await call.quiet()
-            [evidence] = [agent_evidence(line) for line in carried(call)]
+            [evidence] = [
+                agent_evidence(line) for line in carried(call) if line.startswith(f"{TEXTS.transcript.agent}: ")
+            ]
             self.assertEqual(evidence["recorded_sentence_prefix"], "Anything else?")
             self.assertIn("Your total is five dollars.", evidence["generated_text"])
             self.assertEqual(evidence["playback_state"], "partial")
@@ -801,8 +911,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(call.said(), [recorded] if recorded else [])
                     self.assertEqual(len(call.errors), 1)
-                    outcome = Outcome.SYNTHESIS_FAILED if mode == "stitched" else Outcome.HEARD
-                    self.assertEqual(call.voice.spoken.presentations[-1].outcome, outcome)
+                    self.assertEqual(call.voice.spoken.presentations[-1].outcome, Outcome.SYNTHESIS_FAILED)
                     await call.delegate("Can you confirm?", count=2)
                     playback = call.port.inputs[1][0][CALLER_CONTEXT]["playback"]
                     evidence, *unspoken = playback
@@ -811,13 +920,11 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(evidence["complete_conveyance"])
                     self.assertEqual(evidence["recorded_sentence_prefix"], recorded)
                     self.assertEqual([item["item_id"] for item in evidence["results"]], ["msg_del_1_0"])
+                    [receipt] = unspoken
+                    self.assertEqual(receipt["playback_state"], "not_conveyed")
+                    self.assertEqual([item["item_id"] for item in receipt["results"]], ["msg_del_1_0"])
                     if mode == "stitched":
-                        [receipt] = unspoken
-                        self.assertEqual(receipt["playback_state"], "not_conveyed")
-                        self.assertEqual([item["item_id"] for item in receipt["results"]], ["msg_del_1_0"])
                         self.assertEqual(tts._synth_task_handler.call_count, 1)
-                    else:
-                        self.assertFalse(unspoken)
 
     async def test_silent_lines_not_in_a_row_keep_the_call(self):
         # Pipecat's text-to-speech writes itself off at three audio contexts in a row with no audio.
@@ -862,10 +969,12 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             call.output.playing.set()
             await call.hear("First part." + TEXTS.cut_mark, asked)
             runtime = last(call.request(1))
-            self.assertIn(TEXTS.empty_turn_note + "\n" + TEXTS.decision_cue, runtime)
+            self.assertIn(TEXTS.empty_turn_note, runtime)
+            self.assertTrue(runtime.endswith(f"Routing policy for the following caller turn:\n{TEXTS.decision_cue}"))
+            self.assertNotIn(TEXTS.decision_cue, system(call.request(1)))
             self.assertEqual(str(call.request(1)["messages"]).count(TEXTS.empty_turn_note), 1)
             self.assertNotIn(TEXTS.empty_turn_note, str(call.context.get_messages()))
-            self.assertNotIn(TEXTS.newest_turn.split("{")[0], runtime)
+            self.assertNotIn("Tell me", runtime)
             self.assertIn({"role": "assistant", "content": "First part." + TEXTS.cut_mark}, call.request(1)["messages"])
             await call.quiet()
             self.assertEqual(call.tts.spoken, ["First part.", "Second part.", asked])
@@ -986,7 +1095,7 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             call.output.pause_at = lambda frame: isinstance(frame, TTSTextFrame)
             await call.say("How much will it cost?")
             lines = call.voice.spoken.lines
-            await call.until(lambda: any(line.outcome is Outcome.PLAYING for line in lines.values()), "its audio")
+            await call.until(lambda: any(line.audio_started for line in lines.values()), "its audio")
             call.output.pause_at = lambda frame: False
             await call.say("Yes.")
             call.output.playing.set()
@@ -1003,26 +1112,86 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(evidence["playback_state"], "interrupted")
             self.assertEqual(actual[:2] + actual[3:], transcript)
 
-    async def test_a_cut_result_is_not_said_again_and_is_read_as_cut(self):
-        script = [decision("delegate", "")]
-        script += [
-            decision("speak", line) for line in ("We have Earl Grey. And green tea.", "Earl Grey and green tea.")
-        ]
-        async with CallHarness(*script) as call:
-            await call.say("What teas do you have?")
-            await call.until(lambda: call.port.inputs, "the delegation")
+    async def test_cut_results_use_recorded_playback_to_decide_what_remains(self):
+        first = "The train leaves at nine."
+        rest = "It leaves from platform seven."
+        presence = "Yes, I'm here."
+        answer_text = f"{first} {rest}"
+        notice = "A separate operation could not be confirmed."
+        for position, played, retry, remaining in (
+            ("none", first, rest, rest),
+            ("after", first, rest, f"{rest} {notice}"),
+            ("before", notice, answer_text, answer_text),
+        ):
+            with self.subTest(position=position):
+                async with CallHarness(
+                    decision("delegate", ""),
+                    decision("speak", answer_text),
+                    decision("speak", presence),
+                    decision("speak", retry),
+                ) as call:
+                    at_idle(call)
+                    await call.delegate("Check my train departure and platform.")
 
-            async def answer():
-                call.port.answer("del_1", "Teas: Earl Grey, green")
+                    async def answer(position=position):
+                        if position == "before":
+                            call.voice.notice(None, notice)
+                        call.port.answer("del_1", answer_text)
+                        if position == "after":
+                            call.voice.notice(None, notice)
 
-            await first_sentence_played(call, answer, "We have Earl Grey.")
-            await call.say("Sorry, which ones?")
+                    await first_sentence_played(call, answer, played)
+                    await call.say("Are you still there?")
+                    call.output.playing.set()
+                    cut = played + TEXTS.cut_mark
+                    await call.hear(cut, presence, remaining)
+                    messages = call.request(3)["messages"]
+                    self.assertNotIn(played, messages[-1]["content"])
+                    recorded = f"assistant: {TEXTS.writer_notes.heard_label.rstrip()}\n  {cut}"
+                    self.assertIn(recorded, messages[1]["content"])
+                    self.assertIn(
+                        TEXTS.writer_notes.unfinished.format(
+                            text=f'Earlier caller request: "Check my train departure and platform."\n{retry}'
+                        ),
+                        messages[-1]["content"],
+                    )
+                    self.assertNotIn(TEXTS.update_label, messages[-1]["content"])
+                    await call.quiet()
+                    self.assertEqual((len(call.chat.requests), len(call.port.inputs)), (4, 1))
+
+        answer = "We have Earl Grey and green tea."
+        script = (
+            decision("delegate", ""),
+            decision("speak", answer),
+            decision("delegate", ""),
+            decision("speak", answer),
+        )
+        async with CallHarness(*script, tts=ToneTTS(word_ms=250)) as call:
+            at_idle(call)
+            await call.delegate("What teas do you have?")
+            call.output.playing.clear()
+            call.output.pause_at = lambda frame: isinstance(frame, TTSTextFrame)
+            call.port.answer("del_1", "Teas: Earl Grey, green")
+            await call.until(
+                lambda: any(line.audio_started for line in call.voice.spoken.lines.values()), "audio started"
+            )
+            call.output.pause_at = lambda frame: False
+            await call.noise()
             call.output.playing.set()
-            cut = "We have Earl Grey." + TEXTS.cut_mark
-            await call.hear(cut, "Earl Grey and green tea.")
-            self.assertIn({"role": "assistant", "content": cut}, call.request(2)["messages"])
+            await call.hear(answer)
             await call.quiet()
-            self.assertEqual(len(call.chat.requests), 3)
+            self.assertEqual((len(call.chat.requests), len(call.port.inputs)), (4, 1))
+            self.assertIn(TEXTS.empty_turn_note, last(call.request(2)))
+            resumed = last(call.request(3))
+            self.assertNotIn("Earlier speech stopped before any words were recorded.", str(call.request(3)["messages"]))
+            self.assertIn(
+                TEXTS.writer_notes.unfinished.format(
+                    text='Earlier caller request: "What teas do you have?"\nTeas: Earl Grey, green'
+                ),
+                resumed,
+            )
+            self.assertNotIn(TEXTS.update_label, resumed)
+            self.assertFalse(call.voice.worknote.answer_ready())
 
 
 class WorkTests(unittest.IsolatedAsyncioTestCase):
@@ -1063,7 +1232,8 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.said(), [handoff])
             progress = call.request(1)
             self.assertIn(TEXTS.progress, system(progress))
-            self.assertIn(TEXTS.update_label + TEXTS.work_in_progress.split("{")[0], last(progress))
+            self.assertIn(TEXTS.progress_label, last(progress))
+            self.assertIn("Checking the date.", last(progress))
             self.assertNotIn(TEXTS.answer_cue, last(progress))
             await asyncio.sleep(0.6)
             self.assertEqual(len(call.chat.requests), 2)
@@ -1108,13 +1278,20 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
                     await call.until(lambda said=said: call.said() == [said], "the greeting")
                     greeting = call.request(0)
                     self.assertIsNone(greeting.get("response_format"))
-                    self.assertIn('{"action":"speak","speech":""}', system(greeting))
+                    self.assertIn('Use "speak" for the action.', system(greeting))
+                    self.assertIn("When silence applies, use an empty speech string.", system(greeting))
                     self.assertIn(LINES.intro, last(greeting))
                     await call.say("What tea do you have?")
                     await call.until(lambda: len(call.chat.requests) == 2, "routing after the greeting")
                     history = call.request(1)["messages"]
                     self.assertFalse(any(LINES.intro in message["content"] for message in history))
-                    self.assertIn({"role": "assistant", "content": said}, history)
+                    self.assertEqual(
+                        history[1],
+                        {
+                            "role": "user",
+                            "content": f"Earlier dialogue, for context only:\nassistant: {said}",
+                        },
+                    )
 
 
 class MemoryTests(unittest.IsolatedAsyncioTestCase):
@@ -1123,7 +1300,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         return settings(memory=MemoryConfig(context_tokens=context_tokens, compact_at=compact_at))
 
     def fit_first_turn(self, call: CallHarness, turn: str, compact_at: float) -> int:
-        request = call.voice.layout.routing(SEED[0]["content"], call.voice.worknote.line(), turn)
+        request = call.voice.layout.routing(SEED[0]["content"], call.voice.worknote.line())
         messages = request.messages([{"role": "user", "content": turn}])
         limit = sum(map(message_tokens, messages))
         call.voice.config = self.budget(limit, compact_at)
@@ -1185,7 +1362,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         call = CallHarness(config=self.budget(40, 0.5))
         call.context.set_messages(list(messages))
         call.voice.decided[id(messages[0])] = messages[0]
-        viewed = [m["content"] for m in call.voice.conversation(labeled=True)]
+        viewed = [m["content"] for m in call.voice.conversation(routing=True)]
         self.assertEqual((viewed, call.context.get_messages()), ([m["content"] for m in messages], messages))
         call.voice.bound()
         self.assertEqual(call.context.get_messages(), messages[2:])
@@ -1292,8 +1469,8 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
             await call.until(lambda: call.tts.spoken == ["Let me check."], "the lead-in")
             self.assertGreaterEqual(asyncio.get_running_loop().time() - accepted, 0.4)
 
-    async def test_words_beside_a_delegate_call_replace_its_lead_in(self):
-        words = "Sure, let me look into that."
+    async def test_words_beside_a_delegate_call_are_not_spoken(self):
+        words = "Your order is already placed."
         for case, reply in {
             "before the call": [chunk(words), *tool_call("delegate", LEAD_IN)],
             "after the call": [*tool_call("delegate", LEAD_IN, finish=None), chunk(words), chunk(finish="tool_calls")],
@@ -1304,14 +1481,10 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
                     await call.say("What teas?")
                     await call.until(lambda: call.port.inputs, "the delegation")
                     await call.until(lambda: results(call), "the call's result")
+                    await call.hear("Let me check.")
                     await call.quiet()
-                    self.assertEqual((call.said(), call.tts.spoken), ([words], [words]))
-                    evidence = agent_evidence(
-                        next(line for line in call.port.text().splitlines() if line.startswith(WORDS.agent + ": "))
-                    )
-                    self.assertNotIn("generated_text", evidence)
-                    self.assertIn(evidence["recorded_sentence_prefix"], ("", words))
-                    self.assertIn(evidence["playback_state"], ("queued", "playing", "complete"))
+                    self.assertEqual((call.said(), call.tts.spoken), (["Let me check."], ["Let me check."]))
+                    self.assertNotIn(words, call.port.text())
                     self.assertEqual([fields["action"] for fields in decided(events)], ["delegate"])
                     self.assertEqual(results(call), [{"status": "delegated"}])
 
@@ -1355,13 +1528,10 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_reply_cut_before_its_end_hands_nothing_over(self):
         words = "Sure, let me look into that."
-        for case, turn in {
-            "its words had streamed": "And scones?",  # they answered the first turn
-            "its call had streamed": "What teas do you have? And scones?",
-        }.items():
+        for case in ("uncommitted text", "partial tool call"):
             with self.subTest(case):
                 held = asyncio.Event()
-                if case == "its words had streamed":
+                if case == "uncommitted text":
                     first = [chunk(words + " "), held, *tool_call("delegate", LEAD_IN)]
                 else:
                     first = [*tool_call("delegate", LEAD_IN, finish=None), held, chunk(finish="tool_calls")]
@@ -1369,13 +1539,12 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
                 async with CallHarness(first, second, style="tools") as call:
                     await call.say("What teas do you have?")
                     await call.until(lambda: len(call.chat.requests) == 1, "the first routing call")
-                    if case == "its words had streamed":
-                        await call.until(lambda: call.assistant.aggregation_string() == words, "the words played")
                     await call.say("And scones?")
                     await call.until(lambda: call.port.inputs, "the second routing call's hand-off")
                     await call.until(lambda: results(call), "the call's result")
                     await call.quiet()
-                    self.assertIn(TEXTS.newest_turn.format(turn=turn), last(call.request(1)))
+                    self.assertEqual(last(call.request(1)), "What teas do you have?\nAnd scones?")
+                    self.assertNotIn(words, call.tts.spoken)
                     self.assertEqual((len(call.port.inputs), results(call)), (1, [{"status": "delegated"}]))
                     self.assertIn("What teas do you have?", call.port.text())
 
@@ -1405,7 +1574,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(("talker.cut_off", {}), events)
             self.assertEqual([fields["action"] for fields in decided(events)], ["delegate", "delegate"])
             request = call.request(2)
-            self.assertIn(TEXTS.newest_turn.format(turn="And scones?"), last(request))
+            self.assertEqual(last(request), "And scones?")
             [made, result] = calls_in(request["messages"])
             self.assertEqual((made["tool_calls"][0]["id"], result["tool_call_id"]), ("call_0", "call_0"))
             self.assertEqual(results(call), [{"status": "delegated"}] * 2)

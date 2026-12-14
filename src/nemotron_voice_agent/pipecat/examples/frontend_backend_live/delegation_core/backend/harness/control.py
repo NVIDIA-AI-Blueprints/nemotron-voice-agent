@@ -18,7 +18,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 )
 from nemotron_voice_agent.pipecat.shared.ids import uid
 
-from .protocol import CallSettled, PromptDispatched, SessionEvent, ToolCardEnd, Wake
+from .protocol import CallSettled, PromptDispatched, SessionEvent, ToolCardEnd
 from .sessions import keys
 
 if TYPE_CHECKING:
@@ -53,7 +53,7 @@ class BorrowedControl:
 
     def __init__(self, parent: WorkerRun, task: ControlContext):
         """Bind the foreground to the logical worker that owns its native conversation."""
-        if parent.task is not task.original_context or parent._borrowed is not None:
+        if not parent.can_borrow(task.original_context):
             raise ValueError("A control foreground requires its exact original native logical worker")
         self.parent, self.task = parent, task
         self.saved: Foreground | None = None
@@ -78,19 +78,17 @@ class BorrowedControl:
         run = self.parent
         self._entering = True
         try:
-            await run._open_for_control()
+            await run.open_for_control()
             if self.stop_requested or run.stopped or run.released:
                 return
-            self.business_outcome = await run._suspend_foreground()
+            self.business_outcome = await run.suspend_foreground()
             if self.business_outcome != "stopped":
                 raise RuntimeError("The original native foreground did not confirm suspension")
             if not run.foreground.suspend_reusable:
                 raise RuntimeError("The suspended native foreground cannot reuse its session for control")
             if self.stop_requested or run.stopped or run.released:
                 return
-            for batch in reversed(run.foreground.next_prompts):
-                run.task.settle(batch, "not_applied")
-            run.foreground.next_prompts = []
+            run.return_next_prompts()
             run.task.refresh_history(unconfirmed_calls=tuple(held.call_id for held in run.foreground.forwarded))
             retained = frozenset(held.call_id for held in run.foreground.forwarded)
             self.binding = run.door.borrow_foreground(self.task, run.foreground.suspend_pause, retained)
@@ -108,7 +106,7 @@ class BorrowedControl:
         run = self.parent
         batches: list[Steering] = []
         try:
-            run._collect(batches)
+            run.collect_steering(batches)
             extra = [item for batch in batches for item in batch.items]
             mode = mode_item(self.task)
             required = [*extra, mode]
@@ -123,8 +121,8 @@ class BorrowedControl:
             text = "\n\n".join(part for part in (self.task.texts.control_worker_note, text) if part)
             scheduled = tuple(batches)
             batches.clear()
-            run._prompt(text, scheduled)
-            self.prefixes[run.foreground.turn.main] = prefix
+            prompt = run.schedule_prompt(text, scheduled)
+            self.prefixes[prompt] = prefix
         finally:
             for batch in reversed(batches):
                 self.task.settle(batch, "not_applied")
@@ -167,7 +165,7 @@ class BorrowedControl:
         if self.finished or self.stop_requested:
             return
         self.steer_requested = True
-        self.parent.mailbox.put_nowait(Wake())
+        self.parent.wake_reader()
 
     async def resume(self) -> None:
         """Reject application outputs on the control lease."""
@@ -199,7 +197,7 @@ class BorrowedControl:
 
     async def _stop(self) -> StopOutcome:
         run = self.parent
-        await run._suspend_foreground()
+        await run.suspend_foreground()
         self.check_ready()
         return "stopped" if self.finished else "unconfirmed"
 
@@ -229,7 +227,7 @@ class BorrowedControl:
             return
         if self._reading:
             return
-        if not run._reading_finished.is_set() or not self._positive_terminal():
+        if not run.reader_idle or not self._positive_terminal():
             return
         if self.current_turn is not None and run.door.calls_pending_for(self.current_turn):
             return
@@ -240,9 +238,7 @@ class BorrowedControl:
                 return
             if run.foreground.running or run.foreground.runtime_calls:
                 return
-            for batch in reversed(run.foreground.next_prompts):
-                self.task.settle(batch, "not_applied")
-            run.foreground.next_prompts = []
+            run.return_next_prompts()
             run.door.return_foreground(self.binding)
             run.restore(self.saved)
             self._mark_ready()
@@ -291,18 +287,14 @@ class BorrowedControl:
             saved.running.discard(event.call_id)
             return True
         if isinstance(event, ToolCardEnd) and event.call_id in saved.cards_open:
-            saved.cards_open.discard(event.call_id)
-            call = saved.runtime_calls.pop(event.call_id, None)
-            if call is not None:
-                owner = self.parent._observed_owners.pop(event.call_id, saved.task)
-                owner.tool_outcome(event.call_id, event.output, "failed" if event.failed else "done")
+            self.parent.settle_tool_card(event, saved)
             return True
         return False
 
     async def finish_steer(self) -> AsyncIterator[dict]:
         """Settle the previous control invocation before its next prompt."""
         self.steer_requested = False
-        outcome = await self.parent._suspend_foreground(reading=True)
+        outcome = await self.parent.suspend_foreground(reading=True)
         if outcome != "stopped":
             raise RuntimeError("The native control foreground did not confirm interruption")
         if not self.parent.foreground.suspend_reusable:

@@ -5,20 +5,23 @@
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import PromptSet
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution, TaskFact
 
 if TYPE_CHECKING:
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
 
 REQUEST_CHARS = 140
+TASK_STATUS_TEXT = {"answered": "finished", "waiting_client": "waiting for application input"}
+PROGRESS_STATES = frozenset(("queued", "running", "waiting_client"))
 
 
 class WorkState(StrEnum):
@@ -59,6 +62,7 @@ class OpenWork:
     reserved: bool = False
     retired: bool = False
     placeholders: dict[str, int] = field(default_factory=dict)
+    task_names: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,14 @@ class ProgressKey:
     branch_ref: str
 
 
+@dataclass
+class TaskProgress:
+    """Latest verified wording for one task on its branch's current binding."""
+
+    text: str
+    news: bool
+
+
 @dataclass(kw_only=True)
 class BranchWork(OpenWork):
     """One Work's progress state, whose inherited ID is always its actual current transport delegation."""
@@ -76,12 +88,22 @@ class BranchWork(OpenWork):
     branch_ref: str
     owner_revision: int = 0
     request_known: bool = False
-    predecessor_refs: frozenset[str] = field(default_factory=frozenset)
+    inherited_progress: set[str] = field(default_factory=set, repr=False)
+    task_progress: dict[str, TaskProgress] = field(default_factory=dict)
 
     @property
     def progress_key(self) -> ProgressKey:
         """The scoped selector for this branch's current progress."""
         return ProgressKey(self.id, self.branch_ref)
+
+
+@dataclass
+class PendingResult:
+    """A published result awaiting frontend presentation."""
+
+    parent: OpenWork
+    branch: BranchWork | None
+    task_ref: str | None
 
 
 @dataclass(frozen=True)
@@ -93,6 +115,8 @@ class ProgressSource:
     delegation_id: str = field(kw_only=True)
     branch_ref: str | None = field(default=None, kw_only=True)
     owner_revision: int = field(default=0, kw_only=True)
+    task_refs: tuple[str, ...] = field(default=(), kw_only=True)
+    includes_branch: bool = field(default=True, kw_only=True)
 
     @property
     def id(self) -> str:
@@ -120,9 +144,9 @@ class WorkNote:
         self.branches: dict[str, BranchWork] = {}
         self._confirmed_requests: dict[str, tuple[int, str]] = {}
         self._scoped: set[str] = set()
-        self._obligations: dict[str, BranchWork] = {}
-        self._ready_items: dict[tuple[str, str], tuple[OpenWork, BranchWork | None]] = {}
+        self._ready_items: dict[tuple[str, str], PendingResult] = {}
         self._settled_items: set[tuple[str, str]] = set()
+        self._ownership: WorkOwnership | None = None
         self._made = 0
         self.on_answer: Callable[[], None] = lambda: None
         self.on_settled: Callable[[], None] = lambda: None
@@ -130,11 +154,13 @@ class WorkNote:
 
     def sync_ownership(self, ownership: WorkOwnership) -> None:
         """Apply host branch bindings without moving already published ready items between delegations."""
+        self._ownership = ownership
         for branch_ref, binding in ownership.bindings.items():
             entry = self.branches.get(branch_ref)
             if entry is not None and entry.owner_revision != binding.revision:
                 entry.owner_revision = binding.revision
                 entry.progress, entry.news, entry.calls, entry.calls_response = None, False, {}, None
+                entry.task_progress.clear()
                 entry.retired = False
                 entry.revision += 1
             delegation_id = ownership.current_transport(branch_ref)
@@ -149,6 +175,7 @@ class WorkNote:
                 values.update(
                     calls=dict(parent.calls),
                     placeholders=dict(parent.placeholders),
+                    task_names={},
                     ready=0,
                     ended=False,
                     retired=False,
@@ -167,35 +194,30 @@ class WorkNote:
                 entry.started_at = min(starts) if starts else None
                 entry.id, entry.owner_revision = delegation_id, binding.revision
                 entry.progress, entry.news, entry.calls, entry.calls_response = None, False, {}, None
+                entry.task_progress.clear()
                 entry.retired = False
                 entry.revision += 1
-        retained = set()
-        for owner in ownership.owners.values():
-            for obligation in owner.obligations:
-                retained.add(obligation.obligation_ref)
-                entry = self.branches.get(obligation.branch_ref)
-                if entry is None:
-                    continue
-                previous = self._obligations.get(obligation.obligation_ref)
-                if previous is not None and previous is not entry:
-                    if entry.branch_ref in previous.predecessor_refs:
-                        continue
-                    if obligation.state == "transferred":
-                        self._inherit_progress(
-                            previous, entry, inherit_request=previous.branch_ref not in ownership.request_sources
-                        )
-                        continue
-                    self._inherit_progress(
-                        entry, previous, inherit_request=entry.branch_ref not in ownership.request_sources
-                    )
-                self._obligations[obligation.obligation_ref] = entry
-        self._obligations = {key: value for key, value in self._obligations.items() if key in retained}
+            for task in ownership.tasks_for(branch_ref):
+                parent.task_names[task.task_ref] = self._brief(task.brief)
+                if task.state in ("answered", "cancelled", "failed", "stop_unconfirmed"):
+                    entry.task_progress.pop(task.task_ref, None)
         self._sync_request_sources(ownership)
+        for binding in ownership.continuations():
+            entry = self.branches.get(binding.branch_ref)
+            if entry is None:
+                continue
+            for predecessor in binding.predecessors:
+                if predecessor in entry.inherited_progress:
+                    continue
+                previous = self.branches.get(predecessor)
+                if previous is not None:
+                    self._inherit_progress(
+                        entry, previous, inherit_request=binding.branch_ref not in ownership.request_sources
+                    )
+                    entry.inherited_progress.add(predecessor)
         for branch_ref, entry in tuple(self.branches.items()):
             if branch_ref not in ownership.bindings and entry.ready == 0:
                 self.branches.pop(branch_ref)
-        for entry in self.branches.values():
-            entry.predecessor_refs = entry.predecessor_refs.intersection(self.branches)
         transports = {ownership.transport(owner) for owner in ownership.owners} | set(self.entries)
         private_transports = set(self._scoped)
         retained_items = {
@@ -231,7 +253,7 @@ class WorkNote:
 
     @staticmethod
     def _inherit_progress(entry: BranchWork, previous: BranchWork, *, inherit_request: bool) -> None:
-        """Carry one exact obligation's conservative budget and reachable predecessor references."""
+        """Carry progress timing and allowance across a host-confirmed continuation."""
         entry.progress_offers = max(entry.progress_offers, previous.progress_offers)
         entry.created_at = min(entry.created_at, previous.created_at)
         starts = [start for start in (entry.started_at, previous.started_at) if start is not None]
@@ -241,7 +263,6 @@ class WorkNote:
             entry.revision += 1
         if inherit_request and previous.request_known:
             entry.request, entry.parts, entry.request_known = previous.request, previous.parts, True
-        entry.predecessor_refs |= previous.predecessor_refs | frozenset((previous.branch_ref,))
 
     def _branch(self, delegation_id: str, attribution: Attribution | None = None) -> BranchWork | None:
         if attribution is not None:
@@ -266,14 +287,10 @@ class WorkNote:
         return entry.progress_key if isinstance(entry, BranchWork) else entry.id
 
     def attachment_progress(self) -> list[dict]:
-        """Keep spent allowances for open work and retained branches that can still transfer them."""
+        """Keep the allowance of each retained branch, including its observed zero."""
         entries = {id(entry): (entry, True) for entry in self.open()}
-        obligations: dict[str, list[str]] = {}
-        for reference, entry in self._obligations.items():
-            obligations.setdefault(entry.branch_ref, []).append(reference)
         for entry in self.branches.values():
-            if entry.progress_offers:
-                entries.setdefault(id(entry), (entry, False))
+            entries.setdefault(id(entry), (entry, False))
         rows = []
         for entry, opened in entries.values():
             row = {
@@ -283,14 +300,14 @@ class WorkNote:
             }
             if isinstance(entry, BranchWork):
                 row.update(branch_ref=entry.branch_ref, binding_revision=entry.owner_revision)
-                if entry.progress_offers and entry.branch_ref in obligations:
-                    row["obligation_refs"] = obligations[entry.branch_ref]
             if opened:
                 row.update(progress=entry.progress, news=entry.news)
+                if isinstance(entry, BranchWork) and entry.task_progress:
+                    row["task_progress"] = {ref: note.text for ref, note in entry.task_progress.items() if note.news}
             rows.append(row)
         return rows
 
-    def restore_attachment_progress(self, rows: list[dict]) -> None:
+    def restore_attachment_progress(self, rows: list[dict], ownership: WorkOwnership) -> None:
         """Restore counts through exact replayed ownership while leaving wording with its original binding."""
         received: dict[str, int] = {}
         for row in rows:
@@ -303,10 +320,6 @@ class WorkNote:
             else:
                 entry = self.branches.get(branch)
                 received[branch] = max(received.get(branch, 0), spent)
-                for reference in row.get("obligation_refs", ()):
-                    target = self._obligations.get(reference)
-                    if target is not None:
-                        received[target.branch_ref] = max(received.get(target.branch_ref, 0), spent)
                 if entry is not None and row.get("binding_revision", entry.owner_revision) != entry.owner_revision:
                     continue
             if (
@@ -316,9 +329,16 @@ class WorkNote:
                 and entry.progress == row["progress"]
             ):
                 entry.news = entry.news or row["news"]
+            if isinstance(entry, BranchWork) and entry.id == delegation_id:
+                for ref, progress in row.get("task_progress", {}).items():
+                    note = entry.task_progress.get(ref)
+                    if note is not None and note.text == progress:
+                        note.news = True
+        for binding in ownership.continuations():
+            if binding.predecessors:
+                received.setdefault(binding.branch_ref, max(received.get(ref, 0) for ref in binding.predecessors))
         for branch, entry in self.branches.items():
-            spent = max(received.get(ref, 0) for ref in entry.predecessor_refs | {branch})
-            entry.progress_offers = max(entry.progress_offers, spent)
+            entry.progress_offers = max(entry.progress_offers, received.get(branch, 0))
 
     def restore_request_wording(self, confirmed: dict[str, str], ownership: WorkOwnership) -> None:
         """Restore exact accepted wording after replay establishes its Core scope."""
@@ -333,6 +353,7 @@ class WorkNote:
         entry = self.branches.get(branch_ref)
         if entry is not None:
             entry.ended, entry.news = True, False
+            entry.task_progress.clear()
             entry.revision += 1
 
     def __contains__(self, delegation_id: str) -> bool:
@@ -412,12 +433,13 @@ class WorkNote:
         entry.placeholders = {delegation_id: self._made}
         entry.created_at, entry.started_at, entry.state = self.clock(), None, WorkState.WAITING
         entry.progress, entry.news, entry.calls, entry.calls_response = None, False, {}, None
+        entry.task_names.clear()
         entry.ended, entry.retired, entry.waits_for_app, entry.progress_offers = False, False, False, 0
         entry.revision += 1
         indexed = 0
-        for key, (_, branch) in tuple(self._ready_items.items()):
+        for key, result in self._ready_items.items():
             if key[0] == delegation_id:
-                self._ready_items[key] = (entry, branch)
+                result.parent = entry
                 indexed += 1
         entry.ready = max(entry.ready, indexed)
 
@@ -483,16 +505,28 @@ class WorkNote:
 
     def progress(self, delegation_id: str, line: str, *, attribution: Attribution | None = None) -> None:
         """Note the delegation's newest progress line."""
-        entry = self._fact_entry(delegation_id, attribution)
-        if entry is not None and line.strip():
-            entry.progress, entry.news = line.strip(), True
-            entry.revision += 1
+        self._set_progress(delegation_id, line, attribution, news=True)
 
     def restore_progress(self, delegation_id: str, line: str, *, attribution: Attribution | None = None) -> None:
         """Restore retained factual context without new evidence, a budget charge, or replacing fresher news."""
+        self._set_progress(delegation_id, line, attribution, news=False)
+
+    def _set_progress(self, delegation_id: str, line: str, attribution: Attribution | None, *, news: bool) -> None:
         entry = self._fact_entry(delegation_id, attribution)
-        if entry is not None and line.strip() and not entry.news:
-            entry.progress = line.strip()
+        if entry is None or entry.ended or entry.retired or not (text := line.strip()):
+            return
+        task_ref = attribution.task_ref if attribution is not None else None
+        if task_ref is not None and isinstance(entry, BranchWork):
+            tasks = self._tasks(entry)
+            if tasks and not any(task.task_ref == task_ref and task.state in PROGRESS_STATES for task in tasks):
+                return
+            existing = entry.task_progress.get(task_ref)
+            if news or existing is None or not existing.news:
+                entry.task_progress[task_ref] = TaskProgress(text, news)
+        elif news or not entry.news:
+            entry.progress, entry.news = text, news
+        if news:
+            entry.revision += 1
 
     def waits_for_app(self, delegation_id: str, waiting: bool, *, branch_refs: tuple[str, ...] = ()) -> None:
         """Note whether the delegation waits for the application's outputs; once they came, its calls are done."""
@@ -534,11 +568,16 @@ class WorkNote:
                 entry.news = False
                 entry.revision += 1
             if item_id is not None:
-                self._ready_items[delegation_id, item_id] = (entry, branch)
+                self._ready_items[delegation_id, item_id] = PendingResult(
+                    entry, branch, attribution.task_ref if attribution is not None else None
+                )
         if branch is not None:
             branch.ready += 1
             if attribution is None or branch.owner_revision == attribution.binding_revision:
-                branch.news = False
+                if attribution is not None and attribution.task_ref is not None:
+                    branch.task_progress.pop(attribution.task_ref, None)
+                else:
+                    branch.news = False
                 branch.revision += 1
         self.on_answer()
 
@@ -558,7 +597,7 @@ class WorkNote:
                     return
                 entry, branch = self._entry(delegation_id), self._branch(delegation_id)
             else:
-                entry, branch = counted
+                entry, branch = counted.parent, counted.branch
                 settled = True
             self._settled_items.add((delegation_id, item_id))
         else:
@@ -604,6 +643,8 @@ class WorkNote:
         for entry in retired:
             if entry is not None and not entry.retired:
                 entry.retired, entry.news = True, False
+                if isinstance(entry, BranchWork):
+                    entry.task_progress.clear()
                 entry.revision += 1
 
     def hand_over(self, delegation_id: str, taker: str) -> str | None:
@@ -622,11 +663,13 @@ class WorkNote:
         starts = [start for start in (carrier.started_at, entry.started_at) if start is not None]
         carrier.started_at = min(starts) if starts else None
         carrier.progress_offers += entry.progress_offers
-        scoped_ready = sum(1 for parent, branch in self._ready_items.values() if parent is entry and branch is not None)
+        scoped_ready = sum(
+            1 for result in self._ready_items.values() if result.parent is entry and result.branch is not None
+        )
         carrier.ready += max(0, entry.ready - scoped_ready)
-        for key, (parent, branch) in tuple(self._ready_items.items()):
-            if parent is entry and branch is None:
-                self._ready_items[key] = (carrier, None)
+        for result in self._ready_items.values():
+            if result.parent is entry and result.branch is None:
+                result.parent = carrier
         carrier.carries += (entry.id, *entry.carries)
         carrier.placeholders.update(entry.placeholders)
         carrier.revision += 1
@@ -652,8 +695,8 @@ class WorkNote:
             branches = [entry for entry in self.branches.values() if entry.id == parent.id]
             if branches:
                 if any(
-                    delegation_id == parent.id and all(branch is not current for current in branches)
-                    for (delegation_id, _), (_, branch) in self._ready_items.items()
+                    delegation_id == parent.id and all(result.branch is not current for current in branches)
+                    for (delegation_id, _), result in self._ready_items.items()
                 ):
                     opened.append(parent)
                 opened.extend(
@@ -672,6 +715,118 @@ class WorkNote:
     def pending_publications(self) -> frozenset[tuple[str, str]]:
         """Return only the original transport/item identities of results that still await settlement."""
         return frozenset(self._ready_items)
+
+    def pending_request_refs(self) -> set[str]:
+        """Identify confirmed requests assigned to a branch with no result ready to speak."""
+        waiting, mixed = set(), set()
+        for entry in self.branches.values():
+            sources = self._request_refs(entry)
+            tasks = self._tasks(entry)
+            if (
+                entry.request_known
+                and not (entry.ready or entry.ended or entry.retired)
+                and tasks
+                and all(task.state not in {"answered", "failed", "cancelled", "stop_unconfirmed"} for task in tasks)
+            ):
+                waiting.update(sources)
+            else:
+                mixed.update(sources)
+        return waiting - mixed
+
+    def _request_refs(self, entry: OpenWork) -> tuple[str, ...]:
+        sources = None
+        if isinstance(entry, BranchWork) and self._ownership is not None:
+            sources = self._ownership.request_sources.get(entry.branch_ref)
+        return tuple(
+            sorted(
+                self._confirmed_requests.keys() & (sources if sources is not None else {entry.id}),
+                key=self._confirmed_requests.__getitem__,
+            )
+        )
+
+    def sources_with_other_tasks(self, results: tuple[Attribution | None, ...]) -> set[str]:
+        """Identify caller requests that also cover a task outside the Writer's batch."""
+        ownership = self._ownership
+        if ownership is None or any(not self.result_task_label(result) for result in results):
+            return set()
+        selected = {(result.branch_ref, result.task_ref) for result in results if result is not None}
+        shared = {
+            source
+            for branch, sources in ownership.request_sources.items()
+            if any((branch, task.task_ref) not in selected for task in ownership.tasks_for(branch))
+            for source in sources
+        }
+        direct = set()
+        for branch, _ in selected:
+            sources = ownership.request_sources.get(branch, ())
+            if len(sources) == 1 and not ownership.bindings[branch].predecessors:
+                direct.update(sources)
+        return direct & shared & self._confirmed_requests.keys()
+
+    def pending_for_reply(
+        self,
+        selected: frozenset[tuple[str, str]],
+        *,
+        recorded_requests: Mapping[str, str] | None = None,
+        projected_requests: Mapping[str, str] | None = None,
+    ) -> str:
+        """Describe work outside this reply using current execution and publication facts."""
+        published = set()
+        deferred = {}
+        for identity, result in self._ready_items.items():
+            scope = (id(result.branch or result.parent), identity[0], result.task_ref)
+            published.add(scope)
+            if identity not in selected:
+                deferred[scope] = result
+        rows = []
+        for entry in self.open():
+            request_ref = sha256(entry.request.encode()).hexdigest() if entry.reserved else entry.id
+            projected = " / ".join(
+                projected_requests[source]
+                for source in self._request_refs(entry) or (request_ref,)
+                if projected_requests and source in projected_requests
+            )
+            tasks = self._tasks(entry)
+            if tasks:
+                labels = self._task_labels(entry.id)
+                for task in tasks:
+                    scope = (id(entry), entry.id, task.task_ref)
+                    if scope in deferred:
+                        state = "result for a later reply"
+                        deferred.pop(scope)
+                    elif scope in published or task.state in {"answered", "failed", "cancelled"}:
+                        continue
+                    else:
+                        state = self._task_state(task)
+                    label = labels.get(task.task_ref) or self._work_label(task.brief, len(rows) + 1)
+                    if projected:
+                        label = f"{projected} — {label}"
+                    rows.append(f"- {label} — {state}")
+            scope = (id(entry), entry.id, None)
+            recorded = projected or (recorded_requests.get(request_ref) if recorded_requests is not None else None)
+            if scope in deferred:
+                state = "result for a later reply"
+                deferred.pop(scope)
+            elif (
+                tasks
+                or scope in published
+                or entry.ready
+                or entry.ended
+                or entry.retired
+                or (entry.reserved and not recorded)
+            ):
+                continue
+            else:
+                state = "waiting for application input" if entry.waits_for_app else "awaiting its own result"
+            label = recorded or shorten(entry.request) or self.prompts.typed_request_label
+            rows.append(f"- {label} — {state}")
+        for result in deferred.values():
+            parent = result.parent
+            request = shorten(parent.request) or self.prompts.typed_request_label
+            task = self._task_labels(parent.id).get(result.task_ref)
+            label = f"{request} — {task}" if task else request
+            rows.append(f"- {label} — result for a later reply")
+        return "\n".join(dict.fromkeys(rows))
 
     def newer_requests(self, delegation_ids: tuple[str, ...], work_refs: tuple[str, ...] = ()) -> tuple[dict, ...]:
         """Supply exact known relationships; later chronology never asserts semantic supersession."""
@@ -698,14 +853,19 @@ class WorkNote:
     def quiet_candidates(self, max_lines: int) -> tuple[OpenWork, ...]:
         """Return every quiet job with fresh backend evidence and room under its own cap."""
         return tuple(
-            entry for entry in self.open() if self._quiet(entry) and entry.news and entry.progress_offers < max_lines
+            entry
+            for entry in self.open()
+            if self._quiet(entry)
+            and entry.progress_offers < max_lines
+            and (self._branch_news(entry) or any(note.news for note in self._active_task_progress(entry).values()))
         )
 
     def prepare_progress(
         self, delegation_ids: tuple[str | ProgressKey, ...], max_offers: int
     ) -> tuple[tuple[ProgressSource, ...], str]:
         """Freeze evidence for a batch, without presenting caller requests as progress facts."""
-        sources, items = [], []
+        sources, groups = [], []
+        texts = self.prompts.work_texts
         for delegation_id in dict.fromkeys(delegation_ids):
             entry = (
                 self.branches.get(delegation_id.branch_ref)
@@ -714,7 +874,12 @@ class WorkNote:
             )
             if isinstance(delegation_id, ProgressKey) and entry is not None and entry.id != delegation_id.delegation_id:
                 continue
-            if entry is None or not self._quiet(entry) or not entry.news or entry.progress_offers >= max_offers:
+            if entry is None or not self._quiet(entry) or entry.progress_offers >= max_offers:
+                continue
+            facts = {task.task_ref: task for task in self._tasks(entry)}
+            scoped = {ref: note for ref, note in self._active_task_progress(entry, facts).items() if note.news}
+            include_branch = self._branch_news(entry)
+            if not include_branch and not scoped:
                 continue
             source = ProgressSource(
                 entry,
@@ -722,20 +887,29 @@ class WorkNote:
                 delegation_id=entry.id,
                 branch_ref=entry.branch_ref if isinstance(entry, BranchWork) else None,
                 owner_revision=entry.owner_revision if isinstance(entry, BranchWork) else 0,
+                task_refs=tuple(scoped),
+                includes_branch=include_branch,
             )
             sources.append(source)
-            state = self.prompts.work_texts.waiting
-            if entry.state == WorkState.RUNNING:
-                state = self.prompts.work_texts.running.format(
-                    seconds=round(self.clock() - (entry.started_at or self.clock()))
-                ) + self._calls_text(entry)
-            update = self.prompts.work_texts.update.format(progress=entry.progress) if entry.progress else ""
-            row = self.prompts.work_texts.progress_item.format(number=len(items) + 1, state=state, update=update)
-            scope = (
-                {"work_refs": [source.branch_ref]} if source.branch_ref is not None else {"delegation_ids": [source.id]}
-            )
-            items.append(f"{row} {json.dumps(scope, ensure_ascii=False)}")
-        return tuple(sources), self.prompts.work_in_progress.format(items="\n".join(items))
+            rendered = []
+            if include_branch:
+                rendered.append((self._state(entry), entry.progress))
+            labels = self._task_labels(entry.id)
+            for ref, note in scoped.items():
+                state = self._task_state(facts[ref]) if ref in facts else self._state(entry)
+                label = labels.get(ref)
+                rendered.append((f"{label}: {state}" if label else state, note.text))
+            rows = []
+            for number, (state, progress) in enumerate(rendered, 1):
+                update = texts.update.format(progress=progress) if progress else ""
+                rows.append(texts.progress_item.format(number=number, state=state, update=update))
+            groups.append("\n".join(rows))
+        items = (
+            "\n\n".join(f"{texts.work_item.format(number=number)}\n{group}" for number, group in enumerate(groups, 1))
+            if len(groups) > 1
+            else "".join(groups)
+        )
+        return tuple(sources), items
 
     @staticmethod
     def progress_offered(sources: tuple[ProgressSource, ...]) -> None:
@@ -745,65 +919,214 @@ class WorkNote:
 
     def progress_current(self, sources: tuple[ProgressSource, ...]) -> bool:
         """Whether all offered jobs still have exactly the evidence and ownership the writer read."""
-        return all(
-            (
-                self.branches.get(source.branch_ref) is source.entry
-                and source.entry.id == source.id
-                and source.entry.owner_revision == source.owner_revision
-                if source.branch_ref is not None
-                else self.entries.get(source.id) is source.entry
+        for source in sources:
+            entry = source.entry
+            current = (
+                self.branches.get(source.branch_ref) if source.branch_ref is not None else self.entries.get(source.id)
             )
-            and source.entry.revision == source.revision
-            and source.entry.news
-            and self._quiet(source.entry)
-            for source in sources
-        )
+            if current is not entry or entry.id != source.id or entry.revision != source.revision:
+                return False
+            if isinstance(entry, BranchWork) and entry.owner_revision != source.owner_revision:
+                return False
+            if not self._quiet(entry) or source.includes_branch and not self._branch_news(entry):
+                return False
+            active = self._active_task_progress(entry)
+            if any(ref not in active or not active[ref].news for ref in source.task_refs):
+                return False
+        return True
 
     def progress_worded(self, sources: tuple[ProgressSource, ...]) -> None:
         """Consume only the revisions actually worded, preserving any newer backend note."""
         for source in sources:
             if self.progress_current((source,)):
-                source.entry.news = False
+                if source.includes_branch:
+                    source.entry.news = False
+                if isinstance(source.entry, BranchWork):
+                    for ref in source.task_refs:
+                        source.entry.task_progress[ref].news = False
 
     @staticmethod
     def _quiet(entry: OpenWork) -> bool:
         return not (entry.reserved or entry.ready or entry.ended or entry.retired or entry.waits_for_app)
 
+    def _tasks(self, entry: OpenWork) -> tuple[TaskFact, ...]:
+        return self._ownership.tasks_for(entry.branch_ref) if isinstance(entry, BranchWork) and self._ownership else ()
+
+    def _active_task_progress(
+        self, entry: OpenWork, facts: dict[str, TaskFact] | None = None
+    ) -> dict[str, TaskProgress]:
+        if not isinstance(entry, BranchWork) or entry.ended or entry.retired:
+            return {}
+        if facts is None:
+            facts = {task.task_ref: task for task in self._tasks(entry)}
+        return {
+            ref: note
+            for ref, note in entry.task_progress.items()
+            if not facts or ref in facts and facts[ref].state in PROGRESS_STATES
+        }
+
+    def _branch_news(self, entry: OpenWork) -> bool:
+        tasks = self._tasks(entry)
+        return entry.news and (not tasks or any(task.state in PROGRESS_STATES for task in tasks))
+
+    def _state(self, entry: OpenWork) -> str:
+        texts = self.prompts.work_texts
+        if entry.state != WorkState.RUNNING:
+            return texts.waiting
+        seconds = round(self.clock() - (entry.started_at or self.clock()))
+        return texts.running.format(seconds=seconds) + self._calls_text(entry)
+
+    @staticmethod
+    def _task_state(task: TaskFact) -> str:
+        return TASK_STATUS_TEXT.get(task.state, humanize(task.state))
+
     def line(self) -> str:
-        """Return what the talker reads about open work: the note, the "none" line when tracking, or nothing."""
-        open_entries = self.open()
-        if open_entries:
-            items = "\n".join(self._item(number, entry) for number, entry in enumerate(open_entries, 1))
+        """Group current task states and results awaiting presentation under the related request."""
+        groups: dict[str, list[OpenWork]] = {}
+        for entry in self.open():
+            groups.setdefault(entry.id, []).append(entry)
+        if groups:
+            items = "\n\n".join(self._request_group(self.entries[key], entries) for key, entries in groups.items())
             return self.prompts.work_in_progress.format(items=items)
         return self.prompts.no_work_in_progress if self.tracks else ""
 
-    def _item(self, number: int, entry: OpenWork) -> str:
-        """Return one entry of the note in the prompt set's words: its state, request and newest progress line."""
+    def _request_group(self, parent: OpenWork, entries: list[OpenWork]) -> str:
         texts = self.prompts.work_texts
-        states = []
-        if not (entry.ended or entry.retired):
-            execution = texts.waiting
-            if entry.state == WorkState.RUNNING:
-                execution = texts.running.format(seconds=round(self.clock() - (entry.started_at or self.clock())))
-                execution += self._calls_text(entry)
-            states.append(execution)
-        if self._published_ready(entry):
-            states.append(self.prompts.answer_ready_label)
-        # Each joined request is shortened on its own, so a long older one never hides the newer words.
-        request = " / ".join(shorten(words) for _, words in entry.parts) or shorten(entry.request)
-        if isinstance(entry, BranchWork) and not entry.request_known:
-            request = ""
-        progress = texts.update.format(progress=entry.progress) if entry.progress and not entry.ready else ""
-        return texts.item.format(number=number, state=". ".join(states), request=request, update=progress)
+        request = " / ".join(shorten(words) for _, words in parent.parts) or shorten(parent.request)
+        statuses, ready, branch_updates = [], [], []
+        labels = self._task_labels(parent.id)
+        number = 0
+        for entry in entries:
+            branch = entry if isinstance(entry, BranchWork) else None
+            tasks = self._tasks(entry)
+            scoped = self._active_task_progress(entry, {task.task_ref: task for task in tasks})
+            pending = self._published_ready(entry)
+            task_refs = [
+                result.task_ref
+                for (delegation_id, _), result in self._ready_items.items()
+                if branch is not None and result.branch is branch and delegation_id == entry.id
+            ]
+            named_results = 0
+            for task in tasks:
+                number += 1
+                label = labels.get(task.task_ref) or self._work_label(task.brief, number)
+                state = self._task_state(task)
+                note = scoped.get(task.task_ref)
+                extra = note.text if note is not None else None
+                if len(tasks) == 1 and task.state in PROGRESS_STATES and not extra and self._quiet(entry):
+                    extra = entry.progress
+                progress = texts.update.format(progress=extra) if extra else ""
+                statuses.append(self._work_row(label, state, number, progress))
+                if task.task_ref in task_refs:
+                    named_results += task_refs.count(task.task_ref)
+                    ready.append(self._work_row(label, self.prompts.answer_ready_label, number))
+            if not tasks or pending > named_results:
+                number += 1
+                source = (
+                    branch.request
+                    if branch is not None and branch.request_known and branch.request != parent.request
+                    else ""
+                )
+                label = self._work_label(source, number)
+                if not tasks and not (entry.ended or entry.retired):
+                    progress = texts.update.format(progress=entry.progress) if entry.progress and not pending else ""
+                    progress += "".join(texts.update.format(progress=note.text) for note in scoped.values())
+                    statuses.append(self._work_row(label, self._state(entry), number, progress))
+                if pending > named_results:
+                    ready.append(self._work_row(label, self.prompts.answer_ready_label, number))
+            if len(tasks) > 1 and entry.progress and any(task.state in PROGRESS_STATES for task in tasks):
+                branch_updates.append(entry.progress)
+        sections = [texts.request_group.format(request=request or self.prompts.typed_request_label)]
+        for label, rows in (
+            (texts.task_status, statuses),
+            ("Request progress", branch_updates),
+            (texts.ready_results, ready),
+        ):
+            if rows:
+                sections.extend((label, *rows))
+        return "\n".join(sections)
+
+    def _work_label(self, brief: str | None, number: int) -> str:
+        return self._brief(brief) or self.prompts.work_texts.work_item.format(number=number)
+
+    @staticmethod
+    def _brief(brief: str | None) -> str:
+        return shorten(" ".join((brief or "").split()))
+
+    def _task_labels(self, delegation_id: str) -> dict[str, str]:
+        """Use one label for a task's status, progress and ready result within a request."""
+        parent = self.entries.get(delegation_id)
+        if parent is None:
+            return {}
+        counts = Counter(parent.task_names.values())
+        return {
+            ref: f"Task {number} · {brief}" if counts[brief] > 1 else brief
+            for number, (ref, brief) in enumerate(parent.task_names.items(), 1)
+            if brief
+        }
+
+    def _work_row(self, label: str, state: str, number: int, update: str = "") -> str:
+        return self.prompts.work_texts.item.format(number=number, state=state, request=label, update=update)
+
+    def result_task_label(self, attribution: Attribution | None) -> str | None:
+        """Return a known task's label for a current Writer result."""
+        if attribution is None or attribution.task_ref is None:
+            return None
+        branch = self.branches.get(attribution.branch_ref)
+        if (
+            branch is None
+            or branch.owner_revision != attribution.binding_revision
+            or not any(task.task_ref == attribution.task_ref for task in self._tasks(branch))
+        ):
+            return None
+        return self._task_labels(branch.id).get(attribution.task_ref)
+
+    def result_request(self, delegation_id: str, attribution: Attribution | None) -> str:
+        """Return caller words with a confirmed connection to the current result."""
+        if attribution is not None:
+            branch = self._branch(delegation_id, attribution)
+            if branch is None or not branch.request_known or branch.owner_revision != attribution.binding_revision:
+                return ""
+            return branch.request
+        if part := self._confirmed_requests.get(delegation_id):
+            return part[1]
+        return ""
+
+    def completed_result_source(self, attribution: Attribution) -> str | None:
+        """Identify the source of one fully assigned and answered branch."""
+        ownership = self._ownership
+        if ownership is None:
+            return None
+        branch = attribution.branch_ref
+        binding = ownership.bindings.get(branch)
+        if binding is None or binding.revision != attribution.binding_revision:
+            return None
+        tasks = ownership.tasks_for(branch)
+        if len(tasks) != 1 or tasks[0].state != "answered" or tasks[0].task_ref != attribution.task_ref:
+            return None
+        sources = ownership.request_sources.get(branch, ())
+        if len(sources) != 1:
+            return None
+        source = next(iter(sources))
+        if source not in self._confirmed_requests or any(
+            ref != branch and source in shared for ref, shared in ownership.request_sources.items()
+        ):
+            return None
+        return source
 
     def _published_ready(self, entry: OpenWork) -> int:
-        """Exclude another transport's original publications from a current branch's displayed ready count."""
+        """Count pending results in their original request group, with one row for each scope."""
         if not isinstance(entry, BranchWork):
-            return entry.ready
+            grouped_by_branch = sum(
+                1
+                for result in self._ready_items.values()
+                if result.parent is entry and result.branch is not None and result.branch.id == entry.id
+            )
+            return max(0, entry.ready - grouped_by_branch)
         foreign = sum(
             1
-            for (delegation_id, _), (_, branch) in self._ready_items.items()
-            if branch is entry and delegation_id != entry.id
+            for (delegation_id, _), result in self._ready_items.items()
+            if result.branch is entry and delegation_id != entry.id
         )
         return max(0, entry.ready - foreign)
 

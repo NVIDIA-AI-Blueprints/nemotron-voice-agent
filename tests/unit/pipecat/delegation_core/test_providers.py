@@ -31,7 +31,12 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     CAFE_TOOLS,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import is_user_message
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+    CallerDialogue,
+    WorkerData,
+    WorkerDraft,
+    WorkRecords,
+)
 from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import FakeChat, FakeStream, Sleep, _timeout, chunk, tool_fragment
 from tests.unit.pipecat.delegation_core.helpers import (
@@ -108,15 +113,19 @@ class TranslationTests(unittest.TestCase):
             {"type": "function_call_output", "call_id": "call_1", "output": '{"items":[]}'},
             {"type": "function_call_output", "call_id": "call_2", "output": array},
             {"type": "reasoning", "summary": []},
+            WorkerDraft({**said, "content": [{"type": "output_text", "text": "I already read the menu."}]}),
             said,
             {"type": "function_call", "call_id": "c", "name": "get_menu", "arguments": "{}"},
         ]
-        system, merged, calls, first, second, last = responses_items_to_messages("Be brief.", items)
+        system, merged, calls, first, second, draft, last = responses_items_to_messages("Be brief.", items)
         self.assertEqual((system["content"], merged), ("Be brief.", {"role": "user", "content": "a\nb"}))
         self.assertEqual([call["id"] for call in calls["tool_calls"]], ["call_1", "call_2"])
         self.assertEqual(calls["tool_calls"][1]["function"]["arguments"], "{}")
         self.assertEqual(first, {"role": "tool", "tool_call_id": "call_1", "content": '{"items":[]}'})
         self.assertEqual(second, {"role": "tool", "tool_call_id": "call_2", "content": "Teas.\nHot."})
+        self.assertEqual(
+            draft, {"role": "user", "content": "Earlier worker draft (not spoken):\nI already read the menu.\n"}
+        )
         self.assertEqual((last["content"], last["tool_calls"][0]["id"]), ("Checking.", "c"))
         for output in ({"stock": 3}, None, 42, True, [{"id": "o1"}], []):
             with self.subTest(output=output):
@@ -124,6 +133,42 @@ class TranslationTests(unittest.TestCase):
                 self.assertEqual(tool, {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(output)})
         with self.assertRaisesRegex(ValueError, "^The result for call call_1 has no output$"):
             responses_items_to_messages(None, [{"type": "function_call_output", "call_id": "call_1"}])
+
+    def test_worker_handoff_keeps_caller_input_and_playback_in_order(self):
+        caller = CallerDialogue(
+            text_of("Serialized frontend transcript"),
+            {
+                "caller_turns": [(1, "Read my options."), (4, "Actually,"), (5, "just the second one.")],
+                "notes": [],
+                "playback": [
+                    {"sequence": 2, "kind": "result", "recorded_sentence_prefix": "The first option"},
+                    {"sequence": 3, "kind": "result", "recorded_sentence_prefix": ""},
+                    {
+                        "sequence": 6,
+                        "kind": "result",
+                        "recorded_sentence_prefix": "The second option is available.",
+                        "complete_conveyance": True,
+                    },
+                ],
+            },
+        )
+        state = WorkRecords({**text_of("Task state: reading options"), "role": "developer"})
+        instructions, message = responses_items_to_messages("Use the current request.", [caller, state])
+        self.assertEqual(instructions, {"role": "system", "content": "Use the current request."})
+        self.assertEqual(
+            message,
+            {
+                "role": "user",
+                "content": (
+                    "Recorded conversation in this handoff\nCaller: Read my options.\n"
+                    "Assistant (recorded partial playback): The first option\n"
+                    "Playback evidence: A worker answer was ready, with no recorded speech to the caller.\n\n"
+                    "Caller input in this handoff\nCaller: Actually,\nCaller: just the second one.\n\n"
+                    "Recorded playback after this caller input\nAssistant: The second option is available.\n\n"
+                    "Task state: reading options"
+                ),
+            },
+        )
 
     def test_hosted_tools_are_dropped_and_functions_converted(self):
         function = {
@@ -290,6 +335,17 @@ class RequestTests(unittest.TestCase):
             with self.subTest(output=output):
                 item = {"type": "function_call_output", "call_id": "c1", "output": output}
                 self.assertEqual(provider.request(payload(input=[item]))["input"], [{**item, "output": sent}])
+
+        attachments = [{"type": "input_image", "image_url": "https://x/t.png"}, parts[1]]
+        original = {**text_of("Serialized transcript"), "content": [parts[0], *attachments]}
+        for turns in ([], [(1, "What kind of tea?")]):
+            with self.subTest(turns=turns):
+                caller = CallerDialogue(original, {"caller_turns": turns, "playback": [], "notes": ["Read the label."]})
+                context, user = provider.request(payload(input=[caller]))["input"]
+                transcript = text_of("Caller input in this handoff\nCaller: What kind of tea?\n")["content"]
+                self.assertEqual(context["role"], "developer")
+                self.assertEqual(user, {**original, "content": [*(transcript if turns else []), *attachments]})
+                self.assertEqual(caller["content"], [parts[0], *attachments])
 
     def test_the_responses_provider_maps_the_round_settings(self):
         defaults = endpoint(

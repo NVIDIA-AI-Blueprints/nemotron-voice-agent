@@ -34,7 +34,13 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_li
     SentenceSynthesisFailed,
     SilentSentences,
 )
-from nemotron_voice_agent.pipecat.runtime.utils import is_nvcf, load_ipa_dictionary, normalize_lang_code, nvidia_api_key
+from nemotron_voice_agent.pipecat.runtime.utils import (
+    is_nvcf,
+    load_ipa_dictionary,
+    normalize_lang_code,
+    nvidia_api_key,
+    parse_env_float,
+)
 from nemotron_voice_agent.pipecat.shared.nemotron_speech_text_filter import nemotron_speech_markdown_text_transform
 
 
@@ -94,6 +100,7 @@ class PlaybackTTSService(NvidiaTTSService):
             marker = StitchedSynthesisResult(context_id, False)
             if self.audio_context_available(context_id):
                 await self.append_to_audio_context(context_id, marker)
+                await super().remove_audio_context(context_id)
             else:
                 await self.push_frame(marker)
         await super().push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
@@ -127,6 +134,7 @@ def build_tts(body: dict, default_tts: dict, *, expand_currency_amounts: bool = 
         "use_ssl": is_nvcf(server),
         "text_transforms": [("*", nemotron_speech_markdown_text_transform)],
         "custom_dictionary": load_ipa_dictionary(),
+        "stop_frame_timeout_s": parse_env_float("TTS_STOP_FRAME_TIMEOUT_S", 30.0, min_value=5.0),
     }
     if function_id or model:
         kwargs["model_function_map"] = {"function_id": function_id, "model_name": model}
@@ -163,7 +171,7 @@ class PerSentence:
     synthesis_mode: ClassVar[str] = "per_sentence"
 
     def text_hold(self) -> list[FrameProcessor]:
-        """Return a processor that marks failed sentences and sentences with no audio."""
+        """Return a processor that drops text for failed sentences and sentences with no audio."""
         return [SilentSentences()]
 
 

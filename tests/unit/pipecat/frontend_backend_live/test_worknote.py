@@ -5,9 +5,13 @@
 """Evidence provenance and snapshot races of the frontend's combined progress note."""
 
 import unittest
+from dataclasses import replace
 
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution, Binding, TaskFact
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import WorkNote
+from tests.unit.pipecat.frontend_backend_live.test_work_ownership import observe_header, snapshot
 
 
 class WorkNoteTests(unittest.TestCase):
@@ -69,12 +73,106 @@ class WorkNoteTests(unittest.TestCase):
         self.assertEqual([entry.id for entry in self.note.quiet_candidates(3)], ["eligible"])
         self.assertFalse(self.note.entries["ready"].news)
 
-        ready = self.note.prompts.answer_ready_label
-        running = self.note.prompts.work_texts.running.format(seconds=0)
-        self.assertIn(f'{running}. {ready}: "request ready"', self.note.line())
+        ready_group = self.note.line().split("Caller request: request ready\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("Task status\n- Work item 1: request open for 0 s", ready_group)
+        self.assertIn("Ready to tell\n- Work item 1: awaiting playback", ready_group)
         self.note.ended("ready")
-        self.assertIn(f'{ready}: "request ready"', self.note.line())
-        self.assertNotIn(f'{running}. {ready}: "request ready"', self.note.line())
+        ready_group = self.note.line().split("Caller request: request ready\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(ready_group, "Ready to tell\n- Work item 1: awaiting playback")
+
+    def test_tasks_on_one_branch_have_separate_execution_and_presentation_state(self):
+        self.add("D1", "Check coffee and pastry options.")
+        ownership = WorkOwnership()
+        proof = snapshot("D1", "response", bindings=[Binding("W1", "D1", 0)])
+        observe_header(
+            ownership,
+            replace(
+                proof,
+                tasks=(
+                    TaskFact("T1", "W1", "Coffee options", "answered"),
+                    TaskFact("T2", "W1", "Pastry options", "running"),
+                ),
+            ),
+        )
+        self.note.sync_ownership(ownership)
+        attribution = Attribution("W1", "D1", 0, task_ref="T1")
+        self.note.answered("D1", attribution=attribution, item_id="coffee_result")
+        summary = self.note.line()
+        self.assertEqual(summary.count("Check coffee and pastry options."), 1)
+        self.assertIn("Task status\n- Coffee options: finished\n- Pastry options: running", summary)
+        self.assertIn("Ready to tell\n- Coffee options: awaiting playback", summary)
+        self.assertEqual(self.note.result_task_label(attribution), "Coffee options")
+        selected = frozenset({("D1", "coffee_result")})
+        self.assertEqual(self.note.pending_for_reply(selected), "- Pastry options — running")
+        self.assertEqual(
+            self.note.pending_for_reply(frozenset()),
+            "- Coffee options — result for a later reply\n- Pastry options — running",
+        )
+        self.note.said("D1", attribution=attribution, item_id="coffee_result")
+        self.assertNotIn("Ready to tell", self.note.line())
+        self.assertIn("- Pastry options: running", self.note.line())
+        self.assertEqual(self.note.pending_request_refs(), set())
+
+        self.add("D2", "Where is my package?")
+        separately_pending = snapshot("D2", "response-2", bindings=[Binding("W2", "D2", 0)])
+        observe_header(
+            ownership,
+            replace(separately_pending, tasks=(TaskFact("T3", "W2", "Track package", "running"),)),
+        )
+        self.note.sync_ownership(ownership)
+        self.assertEqual(self.note.pending_request_refs(), {"D2"})
+        self.assertIn(
+            'Latest caller request "Where is my package?" — Track package — running',
+            self.note.pending_for_reply(
+                selected, projected_requests={"D2": 'Latest caller request "Where is my package?"'}
+            ),
+        )
+
+    def test_sibling_task_progress_and_duplicate_labels_share_exact_attribution(self):
+        self.add("D1", "Check coffee and pastry availability.")
+        ownership = WorkOwnership()
+        coffee = TaskFact("T1", "W1", "Check availability", "running")
+        pastry = TaskFact("T2", "W1", "Check availability", "running")
+        proof = replace(snapshot("D1", "response", bindings=[Binding("W1", "D1", 0)]), tasks=(coffee, pastry))
+        observe_header(ownership, proof)
+        self.note.sync_ownership(ownership)
+        first = Attribution("W1", "D1", 0, task_ref="T1")
+        second = Attribution("W1", "D1", 0, task_ref="T2")
+        self.note.progress("D1", "Coffee stock verified.", attribution=first)
+        self.note.progress("D1", "Pastry counter found.", attribution=second)
+        sources, update = self.note.prepare_progress(("D1",), 3)
+        self.assertEqual(len(sources), 1)
+        self.assertIn('Task 1 · Check availability: running; latest update: "Coffee stock verified."', update)
+        self.assertIn('Task 2 · Check availability: running; latest update: "Pastry counter found."', update)
+        pending = self.note.attachment_progress()
+        self.note.progress_offered(sources)
+        self.assertEqual(sources[0].entry.progress_offers, 1)
+        self.note.progress_worded(sources)
+        self.assertFalse(self.note.quiet_candidates(3))
+        self.note.restore_attachment_progress(pending, ownership)
+
+        proof = replace(proof, owner_revision=2, tasks=(replace(coffee, state="answered"), pastry))
+        observe_header(ownership, proof)
+        self.note.sync_ownership(ownership)
+        self.note.answered("D1", attribution=first, item_id="coffee_result")
+        summary = self.note.line()
+        self.assertIn("Task 1 · Check availability: awaiting playback", summary)
+        self.assertIn("Task 2 · Check availability: running", summary)
+        self.assertIn("Pastry counter found.", summary)
+        self.assertNotIn("Coffee stock verified.", summary)
+        self.assertEqual(self.note.result_task_label(first), "Task 1 · Check availability")
+        self.assertEqual(self.note.result_task_label(second), "Task 2 · Check availability")
+        self.note.said("D1", attribution=first, item_id="coffee_result")
+        sources, update = self.note.prepare_progress(("D1",), 3)
+        self.assertIn("Pastry counter found.", update)
+        self.assertNotIn("Coffee stock verified.", update)
+
+        observe_header(
+            ownership, replace(proof, owner_revision=3, tasks=(proof.tasks[0], replace(pastry, state="paused")))
+        )
+        self.note.sync_ownership(ownership)
+        self.assertFalse(self.note.progress_current(sources))
+        self.assertNotIn("Pastry counter found.", self.note.line())
 
     def test_answer_or_handover_invalidates_the_offered_batch(self):
         for event in ("answer", "handover", "end"):
@@ -124,15 +222,12 @@ class WorkNoteTests(unittest.TestCase):
 class BranchWorkNoteTests(unittest.TestCase):
     def setUp(self):
         from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import OwnerView
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Binding, Obligation
+        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Binding, OwnerState
         from tests.unit.pipecat.frontend_backend_live.test_work_branch_voice import shared_ownership
 
-        self.Binding, self.Obligation, self.OwnerView = Binding, Obligation, OwnerView
+        self.Binding, self.OwnerState, self.OwnerView = Binding, OwnerState, OwnerView
         self.note = WorkNote(load_prompts().cascade, tracks=True, clock=lambda: 12.0, observe=lambda *a, **kw: None)
         self.ownership = shared_ownership(self.note)
-
-    def obligation(self, ref, branch):
-        return self.Obligation(ref, branch, "active", False, False, None, None, None)
 
     def attr(self, branch, revision=1, owner="O3"):
         from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution
@@ -183,7 +278,14 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.assertEqual(self.note.quiet_candidates(3), ())
 
     def test_old_publication_stays_with_its_owner_across_a_move_and_settles_once(self):
-        old, current = self.attr("A"), self.attr("A", 2, "O4")
+        old = Attribution("A", "O3", 1, task_ref="original")
+        current = self.attr("A", 2, "O4")
+        self.ownership.owners["O3"] = replace(
+            self.ownership.owners["O3"],
+            tasks=(TaskFact("original", "A", "Original lookup", "answered"),),
+            task_bindings=frozenset((("A", 1),)),
+        )
+        self.note.sync_ownership(self.ownership)
         a, b = self.note.branches["A"], self.note.branches["B"]
         self.note.progress("D3", "fact B", attribution=self.attr("B"))
         for _ in range(2):
@@ -196,15 +298,19 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.assertTrue(b.news)
         self.assertNotIn(a, self.note.quiet_candidates(3))
         label = self.note.prompts.answer_ready_label
-        self.assertNotIn(label, self.note._item(1, a))
-        self.assertNotIn(label, self.note._item(1, b))
-        self.assertIn("request A and B together", self.note._item(1, self.note.entries["D3"]))
+        old_group, successor_group = self.note.line().split("\n\n")
+        self.assertIn("request A and B together", old_group)
+        self.assertIn(label, old_group)
+        self.assertNotIn(label, successor_group)
         self.assertIn(self.note.entries["D3"], self.note.open())
         self.assertIn(b, self.note.open())
         self.assertEqual(self.note.line().count(label), 1)
+        deferred = "request A and B together — Original lookup — result for a later reply"
+        self.assertIn(deferred, self.note.pending_for_reply(frozenset()))
+        self.assertNotIn(deferred, self.note.pending_for_reply(frozenset((("D3", "answer-A"),))))
 
         self.note.answered("D4", attribution=current, item_id="new-A")
-        self.assertIn(label, self.note._item(1, a))
+        self.assertIn(label, self.note.line().split("\n\n")[1])
         self.assertEqual(self.note.line().count(label), 2)
         self.assertEqual(self.note.pending_publications(), {("D3", "answer-A"), ("D4", "new-A")})
         for _ in range(2):
@@ -214,6 +320,22 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.assertEqual(self.note.pending_publications(), {("D4", "new-A")})
         self.note.said("D4", attribution=current, item_id="new-A")
         self.assertEqual((a.ready, self.note.pending_publications(), observed), (0, set(), [1, 0]))
+
+    def test_pending_branch_uses_confirmed_caller_source_after_it_moves(self):
+        self.move_a()
+        self.ownership.request_sources["A"] = frozenset(("D1",))
+        self.ownership.owners["O4"] = self.OwnerView(
+            2,
+            self.OwnerState(("A",), pending=True),
+            tasks=(TaskFact("task-a", "A", "Check on reservation", "running"),),
+            task_bindings=frozenset((("A", 2),)),
+        )
+        self.note.sync_ownership(self.ownership)
+        self.assertEqual(self.note.pending_request_refs(), {"D1"})
+        self.assertIn(
+            'Pending caller request "request A" — Check on reservation — running',
+            self.note.pending_for_reply(frozenset(), projected_requests={"D1": 'Pending caller request "request A"'}),
+        )
 
     def test_app_wait_is_only_the_named_branch(self):
         for branch in ("A", "B"):
@@ -249,7 +371,7 @@ class BranchWorkNoteTests(unittest.TestCase):
             note.typed(did)
             ownership.transports[owner] = did
             ownership.bindings[branch] = self.Binding(branch, owner, 0)
-            ownership.owners[owner] = self.OwnerView(0, (self.obligation("input" + str(number), branch),))
+            ownership.owners[owner] = self.OwnerView(0, self.OwnerState((branch,), pending=True))
             note.sync_ownership(ownership)
             note.ended(did)
             retained = [*retained[-(MAX_KEPT_ENDED - 1) :], did]
@@ -284,7 +406,7 @@ class BranchWorkNoteTests(unittest.TestCase):
         ownership = WorkOwnership()
         ownership.transports["O1"] = "D1"
         ownership.bindings["A"] = self.Binding("A", "O1", 0)
-        ownership.owners["O1"] = self.OwnerView(0, (self.obligation("one", "A"),))
+        ownership.owners["O1"] = self.OwnerView(0, self.OwnerState(("A",), pending=True))
         for note in (legacy, attributed):
             note.confirm(note.reserve("first request"), "D1")
             note.running("D1")
@@ -292,10 +414,11 @@ class BranchWorkNoteTests(unittest.TestCase):
         legacy.progress("D1", "verified fact")
         attributed.progress("D1", "verified fact", attribution=self.attr("A", 0, "O1"))
         self.assertEqual(attributed.line(), legacy.line())
-        for note, ref in ((attributed, '{"work_refs": ["A"]}'), (legacy, '{"delegation_ids": ["D1"]}')):
+        for note in (attributed, legacy):
             sources, update = note.prepare_progress(("D1",), 3)
             self.assertIn("verified fact", update)
-            self.assertIn(ref, update)
+            self.assertNotIn("work_refs", update)
+            self.assertNotIn("delegation_ids", update)
             note.progress_offered(sources)
         for note in (legacy, attributed):
             note.confirm(note.reserve("second request"), "D2")
@@ -303,7 +426,7 @@ class BranchWorkNoteTests(unittest.TestCase):
         legacy.hand_over("D1", "D2")
         ownership.transports["O2"] = "D2"
         ownership.bindings["A"] = self.Binding("A", "O2", 1)
-        ownership.owners["O2"] = self.OwnerView(1, (self.obligation("two", "A"),))
+        ownership.owners["O2"] = self.OwnerView(1, self.OwnerState(("A",), pending=True))
         attributed.sync_ownership(ownership)
         attributed.hand_over("D1", "D2")
         self.assertEqual(attributed.line(), legacy.line())

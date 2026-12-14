@@ -59,6 +59,7 @@ class TaskLifecycle:
             raise ValueError("An ended or stopping task cannot be paused")
         changed = not self.want_paused
         self.want_paused = self.suspension_active = True
+        task.interrupt_result_repair()
         task.refuse_unpublished_app("paused", task.texts.paused_output)
         if task.record.state not in ("pausing", "paused"):
             task.move("pausing")
@@ -172,6 +173,7 @@ class TaskLifecycle:
         if task.ended or self.stop_reason is not None:
             return False
         self.stop_reason = reason
+        task.interrupt_result_repair()
         task.refuse_unpublished_app("stopped", task.texts.stopped_output)
         self.want_paused = False
         task.wake.set()

@@ -253,12 +253,22 @@ class CallTests(IMCase):
 
     async def test_an_ask_writes_its_question_and_the_task_runs_on(self):
         gate = asyncio.Event()
-        im, adapter = self.scripted_session([asking(), wait(gate), answer("A latte, then.")])
+        details = "Espresso $3, latte $4.50, cappuccino $4.25, cold brew $4.75."
+        question = WorkTool("caller_message", {"kind": "question", "message": QUESTION, "display": details})
+        order = "1 medium latte, $5.00"
+        completion = json.dumps({"speak": "A latte, then.", "display": order})
+        adapter = ScriptedAdapter([question, wait(gate), answer(completion)])
+        im = self.session(adapter, result_format=SPEAK_DISPLAY)
         stream = im.admit(ask("A muffin and a coffee."), delegation_id="D1").stream
         await self.until(lambda: self.traced("im.question.written"), "the question")
         await self.turns()
+        (tool,) = [tool for tool in adapter.runs[0].task.tools().tools() if tool["name"] == "caller_message"]
+        self.assertIn("display", tool["parameters"]["properties"])
         written = [event for _, event in self.wire.events]
         self.assertEqual((said(written), function_calls(written)), ([("final_answer", QUESTION)], []))
+        self.assertEqual(
+            [(item["name"], item["output"]) for item in items_of(written, "mcp_call")], [("show", details)]
+        )
         (response,) = im.ledger.delegations["D1"].responses
         self.assertEqual(im.ledger.responses[response].state, "in_progress")
         record = im.ledger.tasks["W1.1"]
@@ -282,6 +292,10 @@ class CallTests(IMCase):
             (said(events), events[-1]["type"]),
             ([("final_answer", QUESTION), ("final_answer", "A latte, then.")], "response.completed"),
         )
+        self.assertEqual(
+            [(item["name"], item["output"]) for item in items_of(events, "mcp_call")],
+            [("show", details), ("show", order)],
+        )
         receipt = json.loads(outputs(adapter.runs[0].histories[-1])["call_W1.1_caller_message_1"])
         self.assertEqual(receipt, {"kind": "question", "question_id": "W1.1.Q1", "publication": "written"})
         self.assertEqual(record.result.state, "pushed")
@@ -290,6 +304,8 @@ class CallTests(IMCase):
         adapter = ScriptedAdapter([WorkTool("cancel_work", {}, (asks("call_ask"),)), answer("Stopped as asked.")])
         events = await self.request(self.session(adapter), "Stop.", "D1")
         run = adapter.runs[0]
+        (tool,) = [tool for tool in run.task.tools().tools() if tool["name"] == "caller_message"]
+        self.assertNotIn("display", tool["parameters"]["properties"])
         self.assertEqual(run.routes, ["backend", "refused"])
         self.assertEqual(outputs(run.histories[-1])["call_ask"], TEXTS.stopped_output)
         self.assertEqual((texts(events), run.task.record.question), ([TEXTS.cancelled_line], None))
@@ -431,14 +447,27 @@ class CallTests(IMCase):
         listed = {**plain, "tool_choice": {"type": "allowed_tools", "tools": []}}
         stopped, clash = TEXTS.stopped_output, TEXTS.clash_output
         rows = (("book", ["Stop."], plain, stopped), ("show", ["Stop."], listed, stopped))
-        for tool, newer, settings, reason in (*rows, ("show", [], plain, clash), ("show", [], listed, clash)):
+        lifecycle = {"tools": [{**show_tool, "name": "set_work_state"}]}
+        cases = (
+            *rows,
+            ("show", [], plain, clash),
+            ("show", [], listed, clash),
+            ("set_work_state", [], lifecycle, clash),
+        )
+        for tool, newer, settings, reason in cases:
             with self.subTest(reason, tool=tool, listed=settings is listed):
                 self.traces.clear()
                 gate, conductor = (
                     asyncio.Event(),
                     planned(Start(("D1",)), Cancel((), (WorkTarget("W1", None),), clarifications=())),
                 )
-                adapter = ScriptedAdapter([wait(gate), answer()], conductor=conductor, stop_delay=0.05)
+                conductor.model_placement = settings is lifecycle
+                adapter = ScriptedAdapter(
+                    [wait(gate), answer()],
+                    conductor=conductor,
+                    stop_delay=0.05,
+                    max_running=3 if settings is lifecycle else 1,
+                )
                 im = self.session(adapter, result_format=SPEAK_DISPLAY)
                 await self.admit_each(im, "Book it.", *newer, settings=settings)
                 task = adapter.runs[0].task
@@ -487,15 +516,28 @@ class CallTests(IMCase):
         adapter = ScriptedAdapter([wait(gate), answer()])
         (stream,) = await self.admit_each(self.session(adapter), "Book it.")
         task, call = adapter.runs[0].task, call_item("book", {"table": 4}, "call_book")
+
+        def execution_fact():
+            (state,) = task.backend_state()
+            (fact,) = json.loads(state["content"][0]["text"])["private_backend_state"]["execution_facts"]
+            return fact
+
         self.assertEqual(task.route(call), "backend")
         task.tool_started(call, "cafe")
         task.tool_outcome("call_book", "book did not answer within 60 s", "unclear")
         self.assertEqual(task.take_boundary_input().outputs, ())
-        self.assertEqual(task._execution_facts()[0]["outcome"], "unclear")
+        self.assertEqual(execution_fact()["outcome"], "unclear")
+        task.conversation.join([call])
+        (placeholder,) = task.take_boundary_input().outputs
+        self.assertEqual(placeholder["output"], TEXTS.owed_output)
         # An uncertain effect is never retried. A later actual result reconciles its evidence.
         task.tool_outcome("call_book", "Booked.", "done")
+        (confirmed,) = task.take_boundary_input().outputs
+        self.assertEqual(confirmed["output"], "Booked.")
         self.assertEqual(task.take_boundary_input().outputs, ())
-        self.assertEqual(task._execution_facts()[0]["output"], "Booked.")
+        self.assertEqual(execution_fact()["output"], "Booked.")
+        for history in (task.conversation.history(), task.conversation.retained()):
+            self.assertEqual([item for item in history if item["type"] == "function_call_output"], [confirmed])
         action = task.session.ledger.actions["call_book"]
         self.assertEqual(
             (action.state, action.output, action.late_outcome, action.late_output),
@@ -506,6 +548,27 @@ class CallTests(IMCase):
         (item,) = items_of(events, "mcp_call")
         self.assertEqual((item["status"], item["output"]), ("incomplete", TEXTS.owed_output))
         self.assertIn("response.mcp_call.failed", [event["type"] for event in events])
+
+    async def test_a_window_that_drops_the_current_tasks_call_keeps_its_receipt(self):
+        gate = asyncio.Event()
+        adapter = ScriptedAdapter([wait(gate), answer()])
+        im = self.session(adapter, context_tokens=400)
+        (stream,) = await self.admit_each(im, "Book it.")
+        task, call = adapter.runs[0].task, call_item("book", {"table": 4}, "call_book")
+        task.route(call)
+        task.tool_started(call, "cafe")
+        task.conversation.join([call])
+        task.tool_outcome("call_book", "Booked table four. " * 42, "done")
+        task.take_boundary_input()
+        self.assertIn("call_book", outputs(task.conversation.history()))
+        task.conversation.join(ask("Check this new detail. " * 42))
+        self.assertNotIn("call_book", outputs(task.conversation.history()))
+        (state,) = task.backend_state()
+        (fact,) = json.loads(state["content"][0]["text"])["private_backend_state"]["execution_facts"]
+        self.assertEqual((fact["call_id"], fact["outcome"], fact["has_result"]), ("call_book", "done", True))
+        self.assertEqual((fact["output"], fact["output_truncated"]), (None, True))
+        gate.set()
+        await read_all(stream)
 
     async def test_bad_outputs_are_refused_and_change_nothing(self):
         adapter, im, first = await self.waiting(
@@ -679,11 +742,23 @@ class CallTests(IMCase):
         first_step = Marked("(a)")
         for steps, read in (((first_step, Marked("(b)")), "Not found. (a) (b)"), ((), "Not found.")):
             with self.subTest(steps=len(steps)):
-                adapter = ScriptedAdapter([app("get_member", {"user_id": "maya_ross_3817"}, "call_1"), answer()])
+                conductor = planned(
+                    Start(("D1",), (TaskSpec("Find my account."),)),
+                    Start(("D2",), (TaskSpec("Check it again.", continues="W1.1"),)),
+                )
+                adapter = ScriptedAdapter(
+                    [app("get_member", {"user_id": "maya_ross_3817"}, "call_1"), answer()],
+                    [answer()],
+                    conductor=conductor,
+                    max_running=2,
+                )
                 im = self.session(adapter, output_steps=steps)
                 first = await self.request(im, "Find my account.", "D1", settings=lookup)
                 await self.answer_calls(im, first, "Not found.", settings=lookup)
                 self.assertEqual(outputs(adapter.runs[0].histories[-1]), {"call_1": read})
+                await self.request(im, "Check it again.", "D2", settings=lookup)
+                self.assertEqual(outputs(adapter.runs[1].histories[0]), {"call_1": read})
+                self.assertEqual(im.ledger.actions["call_1"].output, "Not found.")
         self.assertEqual(first_step.tools, [lookup["tools"]])  # the continuation's own functions
 
     async def test_an_invalid_output_step_does_not_consume_the_app_result(self):

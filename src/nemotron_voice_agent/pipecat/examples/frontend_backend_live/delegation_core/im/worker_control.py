@@ -34,7 +34,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     Invocation,
     WorkTools,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerDraft, message_text
 from nemotron_voice_agent.pipecat.shared.ids import uid
 
 if TYPE_CHECKING:
@@ -195,7 +195,7 @@ class WorkerControlContext:
         """Snapshot the task's history and bind the exact Core tool capability for this invocation."""
         initial = tuple(deepcopy(list(initial_history)))
         facts = deepcopy({key: dict(value) for key, value in call_facts.items()})
-        owners = frozenset(task.execution_owners)
+        owners = frozenset(task.conversation.execution_owners)
         names = [tool.get("name") for tool in tools.tools()]
         if (
             any(not isinstance(name, str) or not name for name in names)
@@ -257,7 +257,7 @@ class WorkerControlContext:
 
     def append(self, items: Sequence[dict]) -> None:
         """Join only a completed control round, leaving the original provider's history unchanged."""
-        self._state.view.join(list(items))
+        self._state.view.join([WorkerDraft(item) if item.get("type") == "message" else item for item in items])
 
     def _join_outputs(self) -> tuple[dict, ...]:
         calls = {item.get("call_id") for item in self._state.view.items if item.get("type") == "function_call"}
@@ -310,6 +310,20 @@ class WorkerControlContext:
         view = self._history_view()
         return view.history((*self._backend_state(view, extra), *extra))
 
+    def check_history_fit(
+        self, extra: Sequence[dict], *, pending_calls: Sequence[dict] = (), unconfirmed_calls: Sequence[str] = ()
+    ) -> None:
+        """Fit a continuation in this isolated control view."""
+        view = self._history_view()
+        view.join(list(pending_calls))
+        represented = {item.get("call_id") for item in view.items if item.get("type") == "function_call"}
+        view.join([output for identity, output in self._state.outputs.items() if identity in represented])
+        budget = view.extra_budget((*extra, self._control_state(view)))
+        self._task.conversation.check_backend_state_fit(budget)
+
+    def defer_unapplied_input(self) -> None:
+        """Leave returned control input in the canonical worker's queue."""
+
     def _history_view(self) -> TaskHistory:
         identities = (*self._facts, *self._state.calls)
         facts = self._current_facts(identities)
@@ -361,6 +375,11 @@ class WorkerControlContext:
         return self._backend_state(self._history_view(), extra)
 
     def _backend_state(self, view: TaskHistory, extra: Sequence[dict]) -> tuple[dict, ...]:
+        control = self._control_state(view)
+        budget = view.extra_budget((*extra, control))
+        return (*self._task.conversation.backend_state_for_budget(budget), control)
+
+    def _control_state(self, view: TaskHistory) -> dict:
         represented = {item.get("call_id") for item in view.items if item.get("type") == "function_call_output"}
         facts = self._current_facts(tuple(self._state.calls))
         evidence = {
@@ -372,14 +391,12 @@ class WorkerControlContext:
                 "execution_facts": [facts[key] for key in self._state.calls if key not in represented and key in facts],
             }
         }
-        control = {
+        return {
             "type": "message",
             "role": "developer",
             "id": f"{self.execution_ref}.state",
             "content": [{"type": "input_text", "text": json.dumps(evidence)}],
         }
-        budget = view.extra_budget((*extra, control))
-        return (*self._task.backend_state_for_budget(budget), control)
 
     def can_dispatch(self) -> bool:
         """Only the canonical supervisor can grant this still-attached control invocation permission."""
@@ -566,7 +583,7 @@ class WorkerControl:
         task = self.task
         details = {key: evidence[key] for key in ("items", "calls", "outputs")}
         receipt = {key: value for key, value in evidence.items() if key not in details}
-        task.remember_uncertain_input(
+        task.conversation.remember_uncertain_input(
             {"control_evidence": receipt, **outcome}, {"execution_ref": evidence["execution_ref"], **details}
         )
 
@@ -630,18 +647,19 @@ class WorkerControl:
             task.session.settings.display_label,
             resolve=task.presentation.resolve_questions,
             set_state=task.lifecycle.set_work_state,
+            display_enabled=bool(task.displays),
         )
         facts = {}
         for action in task.session.ledger.actions.values():
-            if action.task not in task.execution_owners:
+            if action.task not in task.conversation.execution_owners:
                 continue
             facts[action.id] = action.execution_fact(outcome_key="state")
         context = WorkerControlContext(
             task,
             initial_history=[
                 *(
-                    task.view.history()
-                    if task.view is not None
+                    task.conversation.provider_history()
+                    if task.conversation.started
                     else [
                         *deepcopy(task.session.retained_thread(task.continues) or []),
                         *deepcopy(scoped_items(task.initial_requested, task.initial_scopes)),
