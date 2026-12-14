@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **LiveKit upgraded to 1.9.2.** Updated `livekit-agents` and plugins (including PyPI `livekit-plugins-nvidia`, removing the git override) to `1.9.2`, `livekit-server` to `v1.14.0`, `livekit/sip` to `v1.28.0`, and LiveKit client packages (`livekit-client` `2.26.3`, `@livekit/components-react` `2.9.26`).
 - **Pipecat upgraded to 1.18.0.** Updated server (`pipecat-ai==1.18.0`, RTVI `2.4.0`) and `@pipecat-ai/*` client packages, migrating speaker diarization, G.711 codecs, word-TTS sequencing, and audio-level events to the 1.18 APIs.
 - **Updated NIM container images.** Updated Chatterbox TTS Multilingual to `1.1.1`, Nemotron ASR Streaming to `1.5.0`, Parakeet 1.1B CTC English ASR to `1.6.4`, Nemotron 3.5 Lightning NIM to `2.1.7`, Nemotron 3.5 Super VL NIM to `2.1.7`, and Nemotron 3 Nano Omni NIM to `2.1.7`. Consolidated Magpie TTS Zeroshot into `docker-compose.magpie-tts.yaml` using the `magpie-tts-multilingual:1.11.0` container image.
 - **Shared session secret.** Replicas behind one load balancer must set the same `SESSION_TICKET_SECRET`.

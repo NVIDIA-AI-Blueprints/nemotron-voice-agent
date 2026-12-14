@@ -73,7 +73,7 @@ services:
     restart: "no"
 
   livekit-server:
-    image: livekit/livekit-server:v1.13.11
+    image: livekit/livekit-server:v1.14.0
     profiles:
       - generic-assistant-livekit
       - generic-assistant-livekit/server
@@ -208,7 +208,7 @@ services:
   # Phone calls. Host networking, because SIP and RTP need real addresses and a port range. The ports it opens
   # (5060 and 10000-10100/udp) are reachable from your network: allow only your SIP provider's ranges (see the guide).
   livekit-sip:
-    image: livekit/sip:v1.23.0
+    image: livekit/sip:v1.28.0
     network_mode: host
     profiles:
       - generic-assistant-livekit/sip

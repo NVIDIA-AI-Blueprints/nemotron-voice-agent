@@ -31,11 +31,9 @@ LABEL description="Nemotron Voice Agent - LiveKit generic assistant"
 
 ENV PYTHONUNBUFFERED=1
 
-# git is required for the temporary livekit-plugins-nvidia git dependency (see the root pyproject.toml)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    git \
     python3.12 \
     python3.12-venv \
     && apt-get clean \
