@@ -155,7 +155,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         asr_kwargs["settings"].word_time_offsets = True
         _, max_speakers = resolve_asr_speaker_support(body, default_asr)
         if max_speakers:
-            asr_kwargs["settings"].diarization_max_speakers = max_speakers
+            asr_kwargs["settings"].max_speakers = max_speakers
         speaker_processor = SpeakerDiarizationProcessor(multi_speaker_support=multi_speaker_support)
         logger.info(
             f"Speaker diarization enabled: max_speakers={max_speakers or '(default)'}, "

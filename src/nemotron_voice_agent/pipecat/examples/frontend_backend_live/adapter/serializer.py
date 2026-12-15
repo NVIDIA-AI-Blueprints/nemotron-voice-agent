@@ -9,8 +9,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 from loguru import logger
+from pipecat.audio.g711 import alaw_to_pcm, pcm_to_alaw, pcm_to_ulaw, ulaw_to_pcm
 from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
-from pipecat.audio.utils import alaw_to_pcm, create_stream_resampler, pcm_to_alaw, pcm_to_ulaw, ulaw_to_pcm
+from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame
 from pipecat.serializers.base_serializer import FrameSerializer
 
@@ -26,6 +27,20 @@ async def resample(audio: bytes, in_rate: int, out_rate: int, resampler: BaseAud
     return await resampler.resample(audio, in_rate, out_rate)
 
 
+def _g711_decode(convert: Callable[[bytes], bytes]) -> Convert:
+    async def _decode(audio: bytes, in_rate: int, out_rate: int, resampler: BaseAudioResampler) -> bytes:
+        return await resampler.resample(convert(audio), in_rate, out_rate)
+
+    return _decode
+
+
+def _g711_encode(convert: Callable[[bytes], bytes]) -> Convert:
+    async def _encode(audio: bytes, in_rate: int, out_rate: int, resampler: BaseAudioResampler) -> bytes:
+        return convert(await resampler.resample(audio, in_rate, out_rate))
+
+    return _encode
+
+
 class Codec(NamedTuple):
     """How one wire format's audio becomes PCM16, and PCM16 becomes it."""
 
@@ -35,8 +50,8 @@ class Codec(NamedTuple):
 
 CODECS: dict[str, Codec] = {
     "audio/pcm": Codec(decode=resample, encode=resample),
-    "audio/pcmu": Codec(decode=ulaw_to_pcm, encode=pcm_to_ulaw),
-    "audio/pcma": Codec(decode=alaw_to_pcm, encode=pcm_to_alaw),
+    "audio/pcmu": Codec(decode=_g711_decode(ulaw_to_pcm), encode=_g711_encode(pcm_to_ulaw)),
+    "audio/pcma": Codec(decode=_g711_decode(alaw_to_pcm), encode=_g711_encode(pcm_to_alaw)),
 }
 
 
@@ -45,14 +60,13 @@ class LiveFrameSerializer(FrameSerializer):
 
     def __init__(self, socket: PrimarySocket, session: SessionPort, audio_in_rate: int):
         """Read ``socket`` for ``session``, whose frontend hears the caller at ``audio_in_rate``."""
-        # The resamplers keep their state across a pause, so no caller audio is dropped.
-        super().__init__(FrameSerializer.InputParams(resampler_clear_after_secs=None))
+        super().__init__(FrameSerializer.InputParams())
         self.socket, self.session = socket, session
         self.rate = socket.format.rate
         self.audio_in_rate = audio_in_rate
         self._codec = CODECS[socket.format.type]
-        self._input_resampler = create_stream_resampler(clear_after_secs=self._params.resampler_clear_after_secs)
-        self._output_resampler = create_stream_resampler(clear_after_secs=self._params.resampler_clear_after_secs)
+        self._input_resampler = create_stream_resampler()
+        self._output_resampler = create_stream_resampler()
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Return the caller's audio at the frontend's rate; ``None`` for any other event, which the socket ran."""

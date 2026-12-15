@@ -309,6 +309,51 @@ class SpeakerDiarizationProcessorTest(unittest.IsolatedAsyncioTestCase):
             [(0, "hello"), (1, "there"), (0, "again")],
         )
 
+    async def test_transcription_speaker_field_is_numbered_without_resplitting(self):
+        from pipecat.frames.frames import TranscriptionSpeaker
+
+        processor = await self._processor(multi_speaker_support=True)
+        result = _result(_word("hello", 7), _word("there", 9), _word("again", 7))
+        frames = [
+            TranscriptionFrame(
+                text="hello",
+                user_id="participant-1",
+                timestamp="",
+                result=result,
+                finalized=False,
+                speaker=TranscriptionSpeaker(label="7", number=1),
+            ),
+            TranscriptionFrame(
+                text="there",
+                user_id="participant-1",
+                timestamp="",
+                result=result,
+                finalized=False,
+                speaker=TranscriptionSpeaker(label="9", number=2),
+            ),
+            TranscriptionFrame(
+                text="again",
+                user_id="participant-1",
+                timestamp="",
+                result=result,
+                finalized=True,
+                speaker=TranscriptionSpeaker(label="7", number=1),
+            ),
+        ]
+
+        for frame in frames:
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        pushed = [call.args[0] for call in processor.push_frame.await_args_list]
+        self.assertEqual(
+            [frame.text for frame in pushed],
+            [" Speaker 1: hello", " Speaker 2: there", " Speaker 1: again"],
+        )
+        self.assertEqual(
+            [(fragment.speaker_id, fragment.text) for fragment in processor.turn_fragments],
+            [(0, "hello"), (1, "there"), (0, "again")],
+        )
+
     async def test_native_speaker_finals_join_a_cut_word(self):
         processor = await self._processor(multi_speaker_support=True)
         first = TranscriptionFrame(

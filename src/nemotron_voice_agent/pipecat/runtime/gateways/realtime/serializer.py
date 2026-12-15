@@ -133,7 +133,7 @@ class RealtimeFrameSerializer(FrameSerializer):
         self._session_view = dict(session_view or {})
         self._client_in_rate = extract_client_pcm_rate(self._session_view)
         self._client_out_rate = extract_client_output_pcm_rate(self._session_view)
-        # SOXR stream resamplers cannot switch rates after the first chunk.
+        # Reset stream resamplers whenever client PCM rates change mid-session.
         if prev_in != self._client_in_rate or prev_out != self._client_out_rate:
             self._resampler.reset()
             logger.info(

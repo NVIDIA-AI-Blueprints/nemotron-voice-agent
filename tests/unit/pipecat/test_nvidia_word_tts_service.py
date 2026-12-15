@@ -248,11 +248,13 @@ class MagpieWordCommitSequencerTests(unittest.IsolatedAsyncioTestCase):
             pass
         leftover = [
             f.text
-            for f in seq.force_complete(ctx, last_word_pts=0)
+            for f in seq.force_complete(ctx, last_word_pts=0, emit_remaining=True)
             if isinstance(f, TTSTextFrame) and f.append_to_context
         ]
         self.assertEqual(leftover, [])
         self.assertEqual(seq._slots, [])
+        # Also accepts emit_remaining=False (no audio received path in Pipecat 1.16+).
+        self.assertEqual(seq.force_complete(ctx, last_word_pts=0, emit_remaining=False), [])
 
     async def test_force_complete_leaves_other_context_active(self) -> None:
         from pipecat.frames.frames import AggregatedTextFrame, TextType

@@ -212,6 +212,7 @@ class PrimarySocket(Protocol):
 
     format: AudioFormat
     client_state: WebSocketState
+    application_state: WebSocketState
 
     async def receive(self) -> dict:
         """Return the client's next frame, as Starlette's ``WebSocket.receive()`` gives it."""

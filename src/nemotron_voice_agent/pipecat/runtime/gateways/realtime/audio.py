@@ -3,7 +3,7 @@
 
 """Realtime audio helpers: base64 PCM + Pipecat stream resampling.
 
-Uses Pipecat's ``create_stream_resampler()`` (SOXR stream). v1 is linear PCM
+Uses Pipecat's ``create_stream_resampler()`` (sinc stream). v1 is linear PCM
 only (``audio/pcm`` / ``pcm16``).
 """
 
@@ -172,7 +172,7 @@ class AudioResampler:
     """Directional wrapper around Pipecat ``create_stream_resampler()``.
 
     Separate stream instances for uplink (client to pipeline) and downlink
-    (pipeline to client) so SOXR stream state does not cross directions.
+    (pipeline to client) so stream resampler state does not cross directions.
     """
 
     def __init__(self) -> None:
@@ -183,9 +183,8 @@ class AudioResampler:
     def reset(self) -> None:
         """Recreate stream resamplers (required when client PCM rates change).
 
-        Pipecat ``SOXRStreamAudioResampler`` cannot switch ``in_rate``/``out_rate``
-        after the first chunk; mid-session ``session.update`` rate changes must
-        replace the streams or subsequent audio is dropped.
+        Mid-session ``session.update`` rate changes replace the streams so stale
+        resampler state does not cross sample-rate transitions.
         """
         self._uplink = create_stream_resampler()
         self._downlink = create_stream_resampler()

@@ -439,6 +439,7 @@ class FakeSocket:
     """The gateway's primary socket as the adapter's transport reads it: :meth:`send` is what the client sends."""
 
     client_state = WebSocketState.CONNECTED
+    application_state = WebSocketState.CONNECTED
 
     def __init__(self, audio_format: AudioFormat | None = None):
         self.format = audio_format or AudioFormat()

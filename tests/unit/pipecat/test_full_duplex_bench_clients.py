@@ -23,6 +23,16 @@ from websockets.exceptions import ConnectionClosed
 CLIENT_DIR = Path(__file__).resolve().parents[3] / "benchmarking_tools" / "Full-Duplex-Bench-Eval"
 if importlib.util.find_spec("soundfile") is None:
     sys.modules["soundfile"] = types.SimpleNamespace()
+if importlib.util.find_spec("resampy") is None:
+
+    def _stub_resample(audio: np.ndarray, sr_orig: int, sr_new: int) -> np.ndarray:
+        target_len = int(round(len(audio) * sr_new / sr_orig))
+        if target_len <= 0 or len(audio) == 0:
+            return np.zeros(0, dtype=np.float32)
+        src_pos = np.linspace(0.0, max(len(audio) - 1, 0), num=target_len)
+        return np.interp(src_pos, np.arange(len(audio)), audio).astype(np.float32)
+
+    sys.modules["resampy"] = types.SimpleNamespace(resample=_stub_resample)
 
 
 def load_client_module(name: str, filename: str):
