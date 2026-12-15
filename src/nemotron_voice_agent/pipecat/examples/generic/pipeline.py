@@ -50,6 +50,7 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     load_service_entry_by_id,
     normalize_lang_code,
     nvidia_api_key,
+    parse_env_float,
     parse_env_int,
     parse_json_dict,
     resolve_prompt,
@@ -64,13 +65,18 @@ from nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm import (
 )
 from nemotron_voice_agent.pipecat.shared.nvidia_transcribe_stt import NvidiaTranscribeSTTService
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
+    add_realtime_client_tools,
     apply_pinned_prompt_summary,
+    bind_realtime_client_tool_context,
     build_context_messages,
     build_pipeline_params,
     build_user_aggregator_params,
     create_transport,
     latency_metric_group,
+    realtime_client_tools_enabled,
+    realtime_tool_result_processors,
     register_session_start_handlers,
+    runner_protocol,
     turn_taking_latency_secs,
     with_realtime_observers,
 )
@@ -216,14 +222,30 @@ async def bot(runner_args: RunnerArguments) -> None:
         f"extra_params={extra_params or '(none)'}"
     )
     streaming = is_streaming_llm_url(base_url)
-    if multi_speaker_support:
+    client_tools_enabled = realtime_client_tools_enabled(transport)
+    if streaming and client_tools_enabled:
+        raise ValueError("Realtime client tools need an HTTP LLM endpoint; the streaming-input LLM is not supported")
+    if client_tools_enabled:
+        from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import RealtimeNvidiaLLMService
+
+        llm_service = RealtimeNvidiaLLMService
+    elif multi_speaker_support:
         llm_service = AddressedNvidiaStreamingLLMService if streaming else AddressedNvidiaLLMService
     else:
         llm_service = NvidiaStreamingLLMService if streaming else NvidiaLLMService
+    llm_kwargs: dict = {}
+    if runner_protocol(runner_args) == "realtime" and not streaming:
+        # A Realtime client waits for the response, so a request the endpoint never answers must not hang it:
+        # re-issue it once when it yields nothing in time. RTVI sessions keep Pipecat's defaults.
+        llm_kwargs = {
+            "retry_on_timeout": True,
+            "retry_timeout_secs": parse_env_float("REALTIME_LLM_RETRY_TIMEOUT_SECS", 15.0, min_value=1.0),
+        }
     llm = llm_service(
         api_key=nvidia_api_key(),
         base_url=base_url,
         settings=llm_settings,
+        **llm_kwargs,
     )
 
     tools_schema = None
@@ -231,13 +253,14 @@ async def bot(runner_args: RunnerArguments) -> None:
     tool_choice = body.get("tool_choice", "auto") or "auto"
     tools_available = resolve_tools_available(__file__, prompt_key)
     tools_schema, registered_tools = build_tools_schema(__file__, tools_available)
-    tools_enabled = tools_schema is not None
-    if tools_enabled:
+    if tools_schema is not None:
         for name in registered_tools:
             llm.register_function(name, TOOL_HANDLERS[name])
             logger.info(f"Registered tool handler: {name}")
     else:
         logger.info(f"Tool calling disabled for prompt_key={prompt_key!r} (no tools_available in prompts.yaml)")
+    tools_schema = add_realtime_client_tools(llm, transport, tools_schema, trusted_tool_names=registered_tools)
+    tools_enabled = tools_schema is not None
 
     tts_server = body.get("tts_server", "") or default_tts.get("server", "grpc.nvcf.nvidia.com:443")
     tts_ssl = is_nvcf(tts_server)
@@ -293,6 +316,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         context = LLMContext(messages, tools=tools_schema, tool_choice=tool_choice)
     else:
         context = LLMContext(messages)
+    bind_realtime_client_tool_context(transport, context)
     preserve_prompt_messages = len(messages)
     user_params = build_user_aggregator_params(
         welcome_enabled, vad_only=transcribe_asr, vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5)
@@ -334,6 +358,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             *([speaker_processor] if speaker_processor else []),
             user_aggregator,
             llm,
+            *realtime_tool_result_processors(transport),
             *([silent_reply_filter] if silent_reply_filter else []),
             tts,
             *audio_recorder.outputs,
