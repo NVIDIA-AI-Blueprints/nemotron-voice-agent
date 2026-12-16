@@ -40,7 +40,9 @@ pipecat:
         llm: [nemotron-lightning, nemotron-super, nemotron-bolt-74b, nemotron-bolt-4b, nemotron-lightning-dynamo]
         asr: [nemotron-asr-streaming-english, parakeet-ctc, parakeet-rnnt, nemotron-transcribe]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
-      capabilities: [streaming_input, speaker_labels]
+        audio-decisions: [dialog-dcn-1]
+      optional_services: [audio-decisions]
+      capabilities: [streaming_input, speaker_labels, audio_turns]
       activity_check:
         first_warning_s: 480
         second_warning_s: 30

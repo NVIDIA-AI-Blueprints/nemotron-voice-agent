@@ -626,9 +626,26 @@ class RepositoryCatalogTests(unittest.TestCase):
             with patch.dict(os.environ, {"SERVICE_RECIPE": recipe, "NVIDIA_API_KEY": api_key}):
                 for key in examples_registry.EXAMPLES:
                     with self.subTest(recipe=recipe, example=key):
+                        entry = examples_registry.EXAMPLES[key]
                         defaults = examples_registry.metadata(examples_registry._lookup_by_key(key))["defaults"]
-                        for slot in examples_registry.EXAMPLES[key]["services"]:
+                        for slot in entry["services"]:
+                            if slot in entry["optional_services"] and slot not in defaults:
+                                continue
                             self.assertTrue(defaults[slot][0]["id"].startswith(prefix))
+
+    def test_audio_decisions_is_optional_and_hydrates_single_gpu(self) -> None:
+        example = examples_registry._lookup_by_key("generic-assistant")
+        with patch.dict(os.environ, {"SERVICE_RECIPE": "single-gpu", "NVIDIA_API_KEY": ""}):
+            defaults = examples_registry.metadata(example)["defaults"]
+            self.assertEqual(defaults["audio-decisions"][0]["id"], "self-hosted:dialog-dcn-1")
+            set_service_context(example)
+            config = {"audio_decisions_id": "self-hosted:dialog-dcn-1"}
+            hydrate_config_from_catalog(config)
+            self.assertEqual(config["audio_decisions_backend"], "dialog-dcn")
+            self.assertIn(config["audio_decisions_url"], ("http://dialog-dcn:8610", "http://localhost:8610"))
+        with patch.dict(os.environ, {"SERVICE_RECIPE": "cloud", "NVIDIA_API_KEY": "nvapi-test"}):
+            defaults = examples_registry.metadata(example)["defaults"]
+            self.assertNotIn("audio-decisions", defaults)
 
     def test_cloud_recipe_without_api_key_raises_clear_error(self) -> None:
         example = examples_registry._lookup_by_key("generic-assistant")

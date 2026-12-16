@@ -125,6 +125,16 @@ server:
       model: "parakeet-1.1b-rnnt-multilingual-asr"
       nvcf:
         function_id: "71203149-d3b7-4460-8231-1be2543a1fca"
+  audio-decisions:
+    dialog-dcn-1:
+      name: "Dialog-DCN-1 7B"
+      model_id: "PolyAI/Dialog-DCN-1-7B-W4A16"
+      base_url: "http://dialog-dcn:8610"
+      health_path: "/docs"
+      backend: "dialog-dcn"
+      threshold: 0.8
+      silence_fallback_secs: "2"
+      history_messages: 0
 
 single-gpu:
   llm:
@@ -202,3 +212,13 @@ single-gpu:
       language_code: en-US
       speaker_diarization_supported: false
       vad_stop_secs: 0.8
+  audio-decisions:
+    dialog-dcn-1:
+      name: "Dialog-DCN-1 7B"
+      model_id: "PolyAI/Dialog-DCN-1-7B-W4A16"
+      base_url: "http://dialog-dcn:8610"
+      health_path: "/docs"
+      backend: "dialog-dcn"
+      threshold: 0.8
+      silence_fallback_secs: "2"
+      history_messages: 0

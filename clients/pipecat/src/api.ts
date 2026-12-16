@@ -190,6 +190,7 @@ export interface SimpleService {
   model?: string;
   voiceId?: string;
   functionId?: string;
+  backend?: string;
   languageCode?: string;
   speakerDiarizationSupported?: boolean;
   speakerDiarizationMaxSpeakers?: number;
@@ -197,6 +198,24 @@ export interface SimpleService {
   source?: BuiltInServiceSource;
   status?: ServiceStatus;
   settings?: ServiceSettingsSchema;
+}
+
+export function useDefaultAudioDecisions(pipelineMode = "") {
+  return useQuery({
+    ...serviceCatalogQueryOptions(pipelineMode),
+    select: (catalog): SimpleService[] =>
+      (catalog["audio-decisions"] ?? []).map((e) => ({
+        id: e.id,
+        name: e.name,
+        server: String(e.base_url ?? e.server ?? ""),
+        model: e.model_id ? String(e.model_id) : (e.model ? String(e.model) : undefined),
+        backend: e.backend ? String(e.backend) : undefined,
+        builtIn: true,
+        source: normalizeServiceSource(e.source),
+        status: e.status,
+        settings: serviceSettingsSchema(e),
+      })),
+  });
 }
 
 export function useDefaultASR(pipelineMode = "") {

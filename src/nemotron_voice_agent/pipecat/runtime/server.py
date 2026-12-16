@@ -70,6 +70,7 @@ import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_regist
 import nemotron_voice_agent.pipecat.runtime.session_ticket as session_ticket
 from nemotron_voice_agent.pipecat.runtime.utils import (
     _CONNECT_HEALTH_TIMEOUT_SECS,
+    _SLOT_CONFIG_KEYS,
     SELF_HOSTED_SOURCE,
     _llm_health_url,
     _local_speech_ready_url,
@@ -165,6 +166,17 @@ def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) 
     )
 
 
+def _served_capabilities(capabilities: list[str] | None, slots: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Return an example's capabilities whose required slots are available."""
+    slot_set = set(slots or ())
+    return [
+        capability
+        for capability in capabilities or []
+        if capability not in _SLOT_GATED_CAPABILITIES
+        or any(slot in slot_set for slot in _SLOT_GATED_CAPABILITIES[capability])
+    ]
+
+
 def _deployment_response(active: dict, options: list[dict]) -> dict:
     """Build the metadata payload consumed by the client selector page.
 
@@ -174,7 +186,15 @@ def _deployment_response(active: dict, options: list[dict]) -> dict:
     """
     active_deployment = dict(active)
     active_deployment.setdefault("slots", [])
-    active_deployment.setdefault("capabilities", [])
+    active_deployment["capabilities"] = _served_capabilities(
+        active_deployment.get("capabilities"), active_deployment.get("slots")
+    )
+    options = [
+        {**option, "capabilities": _served_capabilities(option["capabilities"], option.get("slots"))}
+        if "capabilities" in option
+        else option
+        for option in options
+    ]
     transports = set(examples_registry.visible_transports())
     return {
         "active": active_deployment,
@@ -192,6 +212,15 @@ def _deployment_response(active: dict, options: list[dict]) -> dict:
 # shared across examples, so enforce per example features here.
 _CAPABILITY_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
     "speaker_labels": ("asr_speaker_diarization",),
+    "audio_turns": (
+        "audio_turn_detection",
+        "audio_turn_fallback_secs",
+        "audio_turn_threshold",
+    ),
+}
+
+_SLOT_GATED_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "audio_turns": ("audio-decisions",),
 }
 
 
@@ -214,7 +243,7 @@ def _sanitize_session_config(data: dict, fallback_example_key: str = "") -> dict
         prompt_key = examples_registry.prompt_default_key(example["key"])
         if prompt_key:
             config["prompt_key"] = prompt_key
-    capabilities = set(example.get("capabilities") or [])
+    capabilities = set(_served_capabilities(example.get("capabilities"), list(example.get("services", ()))))
     for capability, keys in _CAPABILITY_CONFIG_KEYS.items():
         if capability not in capabilities:
             for key in keys:
@@ -569,11 +598,45 @@ async def _select_unnamed_slots(config: dict, example: dict) -> None:
     """
     from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import unnamed_slot_ids
 
-    unnamed = unnamed_slot_ids(example["services"])
+    unnamed = unnamed_slot_ids(example["services"].keys() - set(example["optional_services"]))
     if unnamed:
         listed = await _with_service_status(build_services_api_response())
         selected = {id_field: entries[0]["id"] for slot, id_field in unnamed.items() if (entries := listed.get(slot))}
         config.update(filter_session_config(selected))
+
+
+async def _select_optional_services(config: dict, example: dict) -> None:
+    """Hydrate only ready optional built-ins, including when a UI selection has gone offline."""
+    slots = example["optional_services"]
+    if not slots:
+        return
+    audio = "audio_turns" in example["capabilities"] and config.get("audio_turn_detection") != "false"
+    catalog = build_services_api_response()
+    candidates = {}
+    for slot in slots:
+        if slot == "audio-decisions" and not audio:
+            candidates[slot] = []
+            continue
+        field = slot.replace("-", "_")
+        entry_id = config.get(f"{field}_id", "")
+        if entry_id.startswith("custom-") or (not entry_id and config.get(f"{field}_url")):
+            continue
+        candidates[slot] = [entry for entry in catalog.get(slot, []) if entry_id in ("", entry["id"], entry["key"])]
+    listed = await _with_service_status(candidates)
+    defaults = {}
+    for slot, entries in listed.items():
+        ready = next((entry for entry in entries if entry.get("status") == "ready"), None)
+        id_field = f"{slot.replace('-', '_')}_id"
+        if not ready:
+            for key in _SLOT_CONFIG_KEYS[slot]:
+                config.pop(key, None)
+        elif id_field not in config:
+            defaults[id_field] = ready["id"]
+    if defaults:
+        for key, value in filter_session_config(defaults).items():
+            config.setdefault(key, value)
+    if audio and "audio-decisions" in slots:
+        config["audio_turn_detection"] = "true" if config.get("audio_decisions_url") else "false"
 
 
 async def _ensure_services_ready_for_connection(config: dict, example: dict) -> None:
@@ -581,6 +644,7 @@ async def _ensure_services_ready_for_connection(config: dict, example: dict) -> 
     await _ensure_llm_ready_for_connection(config, example)
     await _ensure_asr_ready_for_connection(config, example)
     await _ensure_tts_ready_for_connection(config, example)
+    await _select_optional_services(config, example)
 
 
 def _live_served() -> bool:
@@ -775,11 +839,29 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
         except session_ticket.TicketError as exc:
             return JSONResponse(status_code=400, content={"info": str(exc)})
         example = _resolve_example(config)
+        if not session_id:
+            if "audio_turn_detection" in request_data:
+                raw_audio_turn = request_data["audio_turn_detection"]
+                if isinstance(raw_audio_turn, bool):
+                    config["audio_turn_detection"] = "true" if raw_audio_turn else "false"
+                elif isinstance(raw_audio_turn, str) and raw_audio_turn.strip().lower() in ("true", "false"):
+                    config["audio_turn_detection"] = raw_audio_turn.strip().lower()
+            await _select_optional_services(config, example)
         selected = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
         bot_fn = examples_registry.resolve_bot(selected)
+        audio_decision_keys = {
+            "audio_decisions_id",
+            "audio_decisions_url",
+            "audio_decisions_backend",
+            "audio_decisions_settings",
+            "audio_turn_detection",
+            "audio_turn_threshold",
+            "audio_turn_fallback_secs",
+            "audio_turn_history_messages",
+        }
 
         async def on_connection(connection: SmallWebRTCConnection):
-            body = {k: v for k, v in request_data.items() if k != "session_ticket"}
+            body = {k: v for k, v in request_data.items() if k != "session_ticket" and k not in audio_decision_keys}
             body.update(config)
             body["session_id"] = session_id
             _bind_example_context_by_key(example["key"])

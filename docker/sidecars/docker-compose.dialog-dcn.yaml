@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Dialog-DCN-1 7B (W4A16) sidecar for audio-only streaming turn detection and voice emotion decisions.
+services:
+  dialog-dcn:
+    profiles:
+      - generic-assistant/server
+      - generic-assistant/single-gpu
+    build:
+      context: ./dialog-dcn
+      dockerfile: Dockerfile
+    image: nemotron-voice-agent-dialog-dcn:latest
+    shm_size: 4GB
+    env_file:
+      - ../../.env
+    environment:
+      - FLASHINFER_DISABLE_VERSION_CHECK=1
+    ports:
+      - "8610:8610"
+    volumes:
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+      - llm_cache:/root/.cache/vllm
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        total="$$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ')"
+        if ! [[ "$${total}" =~ ^[0-9]+$$ ]]; then
+          total="$$(awk '/MemTotal/ {printf "%d", $$2/1024}' /proc/meminfo)"
+        fi
+        util="$$(awk -v t="$${total}" 'BEGIN { printf "%.4f", 13312/t }')"
+        echo "Dialog-DCN-1 VRAM plan: $${total}MiB total -> --gpu_memory_utilization $${util}"
+
+        exec python3 -m dialog_dcn.server \
+          --model PolyAI/Dialog-DCN-1-7B-W4A16 \
+          --host 0.0.0.0 \
+          --port 8610 \
+          --max_audio_seconds 60 \
+          --max_text_tokens 2048 \
+          --gpu_memory_utilization "$${util}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8610/docs || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 600s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  llm_cache:

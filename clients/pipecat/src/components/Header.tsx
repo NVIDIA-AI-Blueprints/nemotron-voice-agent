@@ -30,7 +30,7 @@ type StartBotClient = {
 
 const WEBRTC_CONNECT_TIMEOUT_MS = 30_000;
 const WEBRTC_TIMEOUT_ERROR_NAME = "WebRTCConnectionTimeoutError";
-const CLIENT_SELECTED_SLOTS = new Set(["llm", "asr", "tts"]);
+const CLIENT_SELECTED_SLOTS = new Set(["llm", "asr", "tts", "audio-decisions"]);
 
 type SessionConfigOptions = {
   selectedExample: DeploymentOption;
@@ -40,12 +40,16 @@ type SessionConfigOptions = {
   streamingInput: Record<string, boolean>;
   selectedASR?: SimpleService;
   selectedTTS?: SimpleService;
+  selectedAudioDecision?: SimpleService;
   selectedVoiceId: string;
   selectedPrompt?: Prompt;
   selectedPromptKey: string;
   promptOverrides: ReadonlyMap<string, string>;
   selectedSessionLanguage?: string;
   speakerDiarizationEnabled?: boolean;
+  audioTurnDetectionEnabled: boolean;
+  audioTurnFallbackSecs?: string;
+  audioTurnThreshold?: string;
 };
 
 type HeaderProps = {
@@ -134,12 +138,16 @@ function buildSessionConfig({
   streamingInput,
   selectedASR,
   selectedTTS,
+  selectedAudioDecision,
   selectedVoiceId,
   selectedPrompt,
   selectedPromptKey,
   promptOverrides,
   selectedSessionLanguage = "",
   speakerDiarizationEnabled = false,
+  audioTurnDetectionEnabled,
+  audioTurnFallbackSecs,
+  audioTurnThreshold,
 }: SessionConfigOptions): SessionConfig {
   const slots = new Set(selectedExample.slots);
   const config: Record<string, string> = { pipeline_mode: selectedExample.key };
@@ -179,6 +187,20 @@ function buildSessionConfig({
     const diarizationEnabled = speakerDiarizationEnabled && selectedASR?.speakerDiarizationSupported === true;
     config.asr_speaker_diarization = String(diarizationEnabled);
   }
+  if (slots.has("audio-decisions") && audioTurnDetectionEnabled && selectedAudioDecision) {
+    config.audio_decisions_id = selectedAudioDecision.id;
+    if (!selectedAudioDecision.builtIn) {
+      config.audio_decisions_url = selectedAudioDecision.server;
+      if (selectedAudioDecision.backend) config.audio_decisions_backend = selectedAudioDecision.backend;
+    }
+    const adSettings = settingsParam(serviceSettings[serviceSettingsKey("audio-decisions", selectedAudioDecision.id)]);
+    if (adSettings) config.audio_decisions_settings = adSettings;
+  }
+  if (selectedExample.capabilities?.includes("audio_turns")) {
+    config.audio_turn_detection = String(audioTurnDetectionEnabled);
+    if (audioTurnFallbackSecs !== undefined) config.audio_turn_fallback_secs = audioTurnFallbackSecs;
+    if (audioTurnThreshold !== undefined) config.audio_turn_threshold = audioTurnThreshold;
+  }
   applyService(config, slots.has("tts"), "tts", selectedTTS, {
     function_id: selectedTTS?.functionId,
   }, settingsParam(serviceSettings[serviceSettingsKey("tts", selectedTTS?.id ?? "")]));
@@ -210,6 +232,7 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
     selectedLLM,
     selectedASR,
     selectedTTS,
+    selectedAudioDecision,
     selectedVoiceId,
     selectedPrompt,
     selectedPromptKey,
@@ -217,11 +240,15 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
     promptEditsStatus,
     selectedSessionLanguage,
     speakerDiarizationEnabled,
+    audioTurnDetectionEnabled,
+    audioTurnFallbackSecs,
+    audioTurnThreshold,
     setCurrentSessionId,
     serviceSettings,
     streamingInput,
   } = useApp();
-  const { data: catalog } = useServiceCatalog(selectedExample?.key ?? "");
+  const { data: catalog, isLoading: catalogLoading } = useServiceCatalog(selectedExample?.key ?? "");
+  const awaitingAudioDefault = catalogLoading && selectedExample?.slots.includes("audio-decisions");
   const [connectionError, setConnectionError] = useState("");
 
   useLayoutEffect(() => {
@@ -258,12 +285,16 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
           streamingInput,
           selectedASR,
           selectedTTS,
+          selectedAudioDecision,
           selectedVoiceId,
           selectedPrompt,
           selectedPromptKey,
           promptOverrides,
           selectedSessionLanguage,
           speakerDiarizationEnabled,
+          audioTurnDetectionEnabled,
+          audioTurnFallbackSecs,
+          audioTurnThreshold,
         });
 
         if (selectedTransport !== "websocket") {
@@ -319,7 +350,7 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
           <button
             className={isConnected ? "btn-secondary" : "btn-primary"}
             onClick={handleClick}
-            disabled={isConnecting || (!isConnected && promptEditsStatus !== "ready")}
+            disabled={isConnecting || (!isConnected && (awaitingAudioDefault || promptEditsStatus !== "ready"))}
           >
             {buttonText}
           </button>

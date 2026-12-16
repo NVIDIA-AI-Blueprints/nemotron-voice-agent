@@ -7,6 +7,7 @@ import { PromptSelector } from "../PromptSelector";
 import { ToolsSection } from "../ToolsSection";
 import { VoiceSettings } from "../VoiceSettings";
 import { SpeakerLabelsSettings } from "../SpeakerLabelsSettings";
+import { TurnDetectionSettings } from "../TurnDetectionSettings";
 
 export function StatusPanel() {
   return (
@@ -17,6 +18,7 @@ export function StatusPanel() {
       <ToolsSection />
       <VoiceSettings />
       <SpeakerLabelsSettings />
+      <TurnDetectionSettings />
     </aside>
   );
 }

@@ -44,6 +44,10 @@ services:
         max-file: "5"
 
   nemotron-35-bolt-e4b-vllm:
+    depends_on:
+      dialog-dcn:
+        condition: service_healthy
+        required: false
     profiles:
       - nemotron-35-bolt-e4b-single-gpu
       - vision-assistant-subagents/single-gpu

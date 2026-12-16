@@ -66,6 +66,16 @@ type AgentTask = {
   workers?: AgentWorker[];
 };
 
+type ToolCallItem = {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  result?: unknown;
+  status: "running" | "done" | "cancelled";
+  createdAt: string;
+  anchorCreatedAt: string;
+};
+
 type AssistantTurn = {
   id: string;
   text: string;
@@ -207,6 +217,82 @@ function AgentTaskCard({ task }: Readonly<{ task: AgentTask }>) {
   );
 }
 
+function formatToolArgsPreview(args: Record<string, unknown>): string {
+  const entries = Object.entries(args);
+  if (entries.length === 0) return "";
+  return entries
+    .map(([key, value]) => {
+      const rendered = typeof value === "string" ? value : JSON.stringify(value);
+      return `${key}=${rendered}`;
+    })
+    .join(", ");
+}
+
+function formatToolPayload(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function ToolCallCard({ call }: Readonly<{ call: ToolCallItem }>) {
+  const statusTone = call.status === "done" ? "done" : call.status === "cancelled" ? "failed" : "running";
+  const argsPreview = formatToolArgsPreview(call.args);
+  const hasArgs = Object.keys(call.args).length > 0;
+  const hasResult = call.result !== undefined && call.result !== null;
+  const hasDetails = hasArgs || hasResult;
+
+  return (
+    <li className={`agent-task-card tool-call-card agent-task-card-${statusTone}`}>
+      <details>
+        <summary aria-label={`Tool ${call.name}, ${call.status}`}>
+          <span className={`agent-task-indicator agent-task-indicator-${statusTone}`} aria-hidden="true" />
+          <span className="tool-call-label">Tool</span>
+          <span className="tool-call-name">{call.name}</span>
+          {argsPreview && <span className="tool-call-args-preview">{argsPreview}</span>}
+          {call.status !== "done" && (
+            <span className="agent-task-status" role="status">{call.status}</span>
+          )}
+          {hasDetails && (
+            <svg
+              className="tool-call-chevron"
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 6l4 4 4-4" />
+            </svg>
+          )}
+        </summary>
+        {hasDetails && (
+          <div className="agent-task-body">
+            {hasArgs && (
+              <div className="agent-task-stream">
+                <strong>Arguments</strong>
+                <pre>{formatToolPayload(call.args)}</pre>
+              </div>
+            )}
+            {hasResult && (
+              <div className="agent-task-stream">
+                <strong>Result</strong>
+                <pre>{formatToolPayload(call.result)}</pre>
+              </div>
+            )}
+          </div>
+        )}
+      </details>
+    </li>
+  );
+}
+
 function AttachmentPreview({ attachment }: Readonly<{ attachment: LocalAttachment }>) {
   return (
     <li className={`attachment-preview attachment-preview-${attachment.status}`}>
@@ -241,6 +327,7 @@ const START_ANCHOR = "__start__";
 
 type ExtraItem =
   | { kind: "task"; id: string; anchor: string; createdAt: string; sortKey: number; task: AgentTask }
+  | { kind: "tool-call"; id: string; anchor: string; createdAt: string; sortKey: number; call: ToolCallItem }
   | { kind: "user-turn"; id: string; anchor: string; createdAt: string; sortKey: number; turn: LabeledUserTurn }
   | { kind: "assistant-turn"; id: string; anchor: string; createdAt: string; sortKey: number; turn: AssistantTurn }
   | { kind: "attachment"; id: string; anchor: string; createdAt: string; sortKey: number; attachment: LocalAttachment };
@@ -259,6 +346,7 @@ export function ConversationPanel() {
   const attachmentsRef = useRef<LocalAttachment[]>([]);
   const [agentTasks, setAgentTasks] = useState<AgentTask[]>([]);
   const agentTasksRef = useRef<AgentTask[]>([]);
+  const [toolCalls, setToolCalls] = useState<ToolCallItem[]>([]);
   const [assistantTurns, setAssistantTurns] = useState<AssistantTurn[]>([]);
   const [labeledUserTurns, setLabeledUserTurns] = useState<LabeledUserTurn[]>([]);
   const [identifying, setIdentifying] = useState<IdentifyingTranscript | null>(null);
@@ -279,6 +367,7 @@ export function ConversationPanel() {
       return [];
     });
     setAgentTasks([]);
+    setToolCalls([]);
     setAssistantTurns([]);
     setLabeledUserTurns([]);
     setIdentifying(null);
@@ -400,6 +489,53 @@ export function ConversationPanel() {
   );
 
   useRTVIClientEvent(
+    RTVIEvent.LLMFunctionCallInProgress,
+    useCallback((data: { tool_call_id?: string; function_name?: string; arguments?: Record<string, unknown> }) => {
+      const id = data.tool_call_id || crypto.randomUUID();
+      const name = data.function_name || "tool";
+      const args = isRecord(data.arguments) ? data.arguments : {};
+      const now = new Date().toISOString();
+      const anchorCreatedAt = visibleMessagesRef.current.at(-1)?.createdAt ?? "";
+      setToolCalls((prev) => {
+        const existing = prev.find((item) => item.id === id);
+        const next: ToolCallItem = {
+          id,
+          name,
+          args,
+          result: existing?.result,
+          status: existing?.status === "done" || existing?.status === "cancelled" ? existing.status : "running",
+          createdAt: existing?.createdAt || now,
+          anchorCreatedAt: existing?.anchorCreatedAt ?? anchorCreatedAt,
+        };
+        return [...prev.filter((item) => item.id !== id), next].slice(-30);
+      });
+    }, [])
+  );
+
+  useRTVIClientEvent(
+    RTVIEvent.LLMFunctionCallStopped,
+    useCallback((data: { tool_call_id?: string; function_name?: string; cancelled?: boolean; result?: unknown }) => {
+      const id = data.tool_call_id;
+      if (!id) return;
+      const now = new Date().toISOString();
+      const anchorCreatedAt = visibleMessagesRef.current.at(-1)?.createdAt ?? "";
+      setToolCalls((prev) => {
+        const existing = prev.find((item) => item.id === id);
+        const next: ToolCallItem = {
+          id,
+          name: data.function_name || existing?.name || "tool",
+          args: existing?.args ?? {},
+          result: data.result ?? existing?.result,
+          status: data.cancelled ? "cancelled" : "done",
+          createdAt: existing?.createdAt || now,
+          anchorCreatedAt: existing?.anchorCreatedAt ?? anchorCreatedAt,
+        };
+        return [...prev.filter((item) => item.id !== id), next].slice(-30);
+      });
+    }, [])
+  );
+
+  useRTVIClientEvent(
     RTVIEvent.Disconnected,
     useCallback(() => {
       resetConversationExtras();
@@ -480,6 +616,9 @@ export function ConversationPanel() {
     agentTasks.forEach((task) =>
       list.push({ kind: "task", id: task.id, anchor: task.anchorCreatedAt, createdAt: task.createdAt, sortKey: 1, task })
     );
+    toolCalls.forEach((call) =>
+      list.push({ kind: "tool-call", id: call.id, anchor: call.anchorCreatedAt, createdAt: call.createdAt, sortKey: 1, call })
+    );
     assistantTurns
       .map((turn) => ({ ...turn, text: stripSilenceSentinel(turn.text) }))
       .filter((turn) => turn.text && !assistantMessageTexts.has(normalizeTranscript(turn.text)))
@@ -490,7 +629,7 @@ export function ConversationPanel() {
       list.push({ kind: "attachment", id: attachment.id, anchor: attachment.anchorCreatedAt, createdAt: attachment.createdAt, sortKey: 3, attachment })
     );
     return list;
-  }, [agentTasks, assistantTurns, assistantMessageTexts, attachments, labeledUserTurns]);
+  }, [agentTasks, toolCalls, assistantTurns, assistantMessageTexts, attachments, labeledUserTurns]);
 
   const { startExtras, extrasByAnchor, anchoredFinalizedUserTurns } = useMemo(() => {
     const messageCreatedAts = visibleMessages.map((m) => m.createdAt);
@@ -531,6 +670,7 @@ export function ConversationPanel() {
 
   const renderExtra = (extra: ExtraItem) => {
     if (extra.kind === "task") return <AgentTaskCard key={extra.id} task={extra.task} />;
+    if (extra.kind === "tool-call") return <ToolCallCard key={`tool-call-${extra.id}`} call={extra.call} />;
     if (extra.kind === "attachment") return <AttachmentPreview key={extra.id} attachment={extra.attachment} />;
     if (extra.kind === "user-turn") {
       return (

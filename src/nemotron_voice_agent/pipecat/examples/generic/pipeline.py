@@ -19,6 +19,8 @@ import asyncio
 
 from dotenv import load_dotenv
 from loguru import logger
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import LLMRunFrame, TTSUpdateSettingsFrame
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
@@ -27,21 +29,29 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
     LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
 )
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
-from pipecat.processors.frameworks.rtvi.observer import RTVIObserverParams
+from pipecat.processors.frameworks.rtvi.observer import RTVIFunctionCallReportLevel, RTVIObserverParams
 from pipecat.runner.types import RunnerArguments
 from pipecat.services.nvidia.llm import NvidiaLLMService, NvidiaLLMSettings
 from pipecat.services.nvidia.stt import NvidiaSTTService, NvidiaSTTSettings
 from pipecat.services.nvidia.tts import NvidiaTTSService, NvidiaTTSSettings
-from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy
+from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy, VADUserTurnStartStrategy
+from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 from nemotron_voice_agent.pipecat.examples.generic.silent_reply import AddressedReplyMixin, SilentReplyFilter
-from nemotron_voice_agent.pipecat.examples.generic.tools import TOOL_HANDLERS, build_tools_schema
+from nemotron_voice_agent.pipecat.examples.generic.tools import (
+    TOOL_HANDLERS,
+    build_tools_schema,
+)
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
+    audio_turn_fallback,
+    audio_turn_threshold,
     is_nvcf,
     is_streaming_llm_url,
     load_ipa_dictionary,
@@ -56,6 +66,14 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     resolve_tools_available,
 )
 from nemotron_voice_agent.pipecat.shared.activity_check import create_activity_check_processor
+from nemotron_voice_agent.pipecat.shared.audio_decision import (
+    AudioDecisionQuestion,
+    AudioDecisionUpdate,
+    EmotionContextInjector,
+    EmotionTagFilter,
+    audio_decision_message,
+    create_audio_decision_turn_analyzer,
+)
 from nemotron_voice_agent.pipecat.shared.audio_recorder import create_audio_recorder
 from nemotron_voice_agent.pipecat.shared.nemotron_speech_text_filter import nemotron_speech_text_transform
 from nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm import (
@@ -68,6 +86,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     build_context_messages,
     build_pipeline_params,
     build_user_aggregator_params,
+    build_user_mute_strategies,
     create_transport,
     latency_metric_group,
     register_session_start_handlers,
@@ -85,6 +104,32 @@ from nemotron_voice_agent.pipecat.shared.speaker import (
 
 load_dotenv(override=True)
 CHAT_HISTORY_RECENT_TURNS = parse_env_int("CHAT_HISTORY_RECENT_TURNS", 10)
+AUDIO_DECISION_QUESTIONS = (
+    AudioDecisionQuestion(
+        id="emotion",
+        text="How does the user sound?",
+        options={
+            "frustrated": "Frustrated, annoyed, impatient, or angry.",
+            "happy": "Happy, pleased, or cheerful.",
+            "neutral": "Neutral and calm.",
+            "confused": "Confused, lost, or unsure what is going on.",
+        },
+    ),
+)
+AUDIO_EMOTION_MIN_CONFIDENCE = 0.55
+AUDIO_EMOTION_GUIDANCE = (
+    "VOICE EMOTION ADAPTATION: Occasionally a user message ends with a private bracketed note "
+    "describing their vocal tone (frustrated, confused, or happy). Only when that note is present, "
+    "adapt your tone and response style (if there is no note, reply normally):\n"
+    "- frustrated: Respond calmly and empathetically first, apologize briefly for any friction, avoid sounding "
+    "defensive or robotic, and immediately offer concrete suggestions or next steps.\n"
+    "- confused: Reassure them warmly and clarify simply in plain everyday words.\n"
+    "- happy: Match their warmth with genuinely upbeat, celebratory energy while helping.\n"
+    "Never echo, repeat, or mention the bracketed tone note in your reply, never say you detected their "
+    "emotion, and never say 'you sound happy/frustrated/confused'. "
+    "When a vocal tone note is present, you may use up to two short spoken sentences "
+    "instead of the 75-character limit."
+)
 
 
 class AddressedNvidiaLLMService(AddressedReplyMixin, NvidiaLLMService):
@@ -289,14 +334,72 @@ async def bot(runner_args: RunnerArguments) -> None:
 
     messages = build_context_messages(base_system_content, system_prompt)
 
+    audio_turn_analyzer = None
+    audio_turn_settings: dict = {}
+    emotion_injector: EmotionContextInjector | None = None
+    audio_decisions_url = str(body.get("audio_decisions_url") or "").strip()
+    audio_decisions_backend = str(body.get("audio_decisions_backend") or "").strip()
+    audio_decisions_enabled = bool(audio_decisions_url) and body.get("audio_turn_detection") == "true"
+    if audio_decisions_enabled:
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            messages[0]["content"] = f"{messages[0]['content']}\n\n{AUDIO_EMOTION_GUIDANCE}"
+        else:
+            messages.insert(0, {"role": "system", "content": AUDIO_EMOTION_GUIDANCE})
+
     if tools_enabled:
         context = LLMContext(messages, tools=tools_schema, tool_choice=tool_choice)
     else:
         context = LLMContext(messages)
     preserve_prompt_messages = len(messages)
-    user_params = build_user_aggregator_params(
-        welcome_enabled, vad_only=transcribe_asr, vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5)
-    )
+
+    if audio_decisions_enabled:
+        emotion_injector = EmotionContextInjector(min_confidence=AUDIO_EMOTION_MIN_CONFIDENCE)
+
+        async def on_audio_decision_update(update: AudioDecisionUpdate) -> None:
+            emotion_injector.update(update)
+            await task.queue_frame(RTVIServerMessageFrame(data=audio_decision_message(update)))
+
+        analyzer_kwargs: dict = {
+            "base_url": audio_decisions_url,
+            "context": context,
+            "extra_questions": AUDIO_DECISION_QUESTIONS,
+            "on_update": on_audio_decision_update,
+        }
+        raw_fallback = body.get("audio_turn_fallback_secs")
+        if raw_fallback not in (None, ""):
+            raw_fb = str(raw_fallback).strip().lower()
+            analyzer_kwargs["silence_fallback_secs"] = None if raw_fb == "off" else float(raw_fb)
+        if body.get("audio_turn_threshold") not in (None, ""):
+            analyzer_kwargs["threshold"] = float(body["audio_turn_threshold"])
+        if body.get("audio_turn_history_messages") not in (None, ""):
+            analyzer_kwargs["history_messages"] = int(body["audio_turn_history_messages"])
+
+        audio_turn_analyzer = create_audio_decision_turn_analyzer(audio_decisions_backend, **analyzer_kwargs)
+        audio_turn_settings = {
+            "threshold": analyzer_kwargs.get("threshold"),
+            "fallback_secs": analyzer_kwargs.get("silence_fallback_secs"),
+        }
+        logger.info(
+            f"Audio decisions enabled: backend={audio_decisions_backend}, url={audio_decisions_url}, "
+            f"threshold={audio_turn_settings['threshold']}, silence_fallback={audio_turn_settings['fallback_secs']}s"
+        )
+    if audio_turn_analyzer is not None:
+        vad_stop = asr_entry.get("vad_stop_secs", 0.5) if transcribe_asr else 0.2
+        user_params = LLMUserAggregatorParams(
+            vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=vad_stop)),
+            user_mute_strategies=build_user_mute_strategies(welcome_enabled),
+            user_turn_strategies=UserTurnStrategies(
+                start=[VADUserTurnStartStrategy()],
+                stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=audio_turn_analyzer, wait_for_transcript=True)],
+            ),
+            user_turn_stop_timeout=None,
+        )
+    else:
+        user_params = build_user_aggregator_params(
+            welcome_enabled,
+            vad_only=transcribe_asr,
+            vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5),
+        )
     if speaker_processor and not multi_speaker_support:
         user_params.user_turn_strategies.start = [TranscriptionUserTurnStartStrategy(use_interim=False)]
     if streaming:
@@ -325,6 +428,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     logger.info(f"Proactive activity checks: {'enabled' if activity_check else 'disabled'}")
 
     silent_reply_filter = SilentReplyFilter() if speaker_processor and multi_speaker_support else None
+    emotion_tag_filter = EmotionTagFilter() if emotion_injector else None
 
     pipeline = Pipeline(
         [
@@ -333,7 +437,9 @@ async def bot(runner_args: RunnerArguments) -> None:
             stt,
             *([speaker_processor] if speaker_processor else []),
             user_aggregator,
+            *([emotion_injector] if emotion_injector else []),
             llm,
+            *([emotion_tag_filter] if emotion_tag_filter else []),
             *([silent_reply_filter] if silent_reply_filter else []),
             tts,
             *audio_recorder.outputs,
@@ -419,8 +525,9 @@ async def bot(runner_args: RunnerArguments) -> None:
         ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         observers=with_realtime_observers(latency_observer, transport=transport),
-        rtvi_observer_params=(
-            RTVIObserverParams(ignored_sources=[stt, speaker_processor]) if speaker_processor else None
+        rtvi_observer_params=RTVIObserverParams(
+            function_call_report_level={"*": RTVIFunctionCallReportLevel.FULL},
+            ignored_sources=[stt, speaker_processor] if speaker_processor else [],
         ),
         enable_tracing=IS_TRACING_ENABLED,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
@@ -475,6 +582,19 @@ async def bot(runner_args: RunnerArguments) -> None:
         payload = message.data if isinstance(message.data, dict) else {}
         if message.type == "set-voice":
             await _apply_set_voice(payload)
+        elif message.type == "audio-turn-settings" and audio_turn_analyzer:
+            _apply_audio_turn_settings(payload)
+
+    def _apply_audio_turn_settings(payload: dict) -> None:
+        fallback = audio_turn_fallback(payload.get("fallback_secs"))
+        if fallback is not None:
+            audio_turn_settings["fallback_secs"] = None if fallback == "off" else float(fallback)
+            audio_turn_analyzer.set_silence_fallback(audio_turn_settings["fallback_secs"])
+        threshold = audio_turn_threshold(payload.get("threshold"))
+        if threshold is not None:
+            audio_turn_settings["threshold"] = float(threshold)
+            audio_turn_analyzer.set_threshold(float(threshold))
+        logger.info(f"Audio turn settings: {audio_turn_settings}")
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(task)

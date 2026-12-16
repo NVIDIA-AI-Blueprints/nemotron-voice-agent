@@ -994,6 +994,56 @@ body {
   font-size: var(--text-xs);
 }
 
+.tool-call-card {
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-xs);
+
+  summary {
+    gap: var(--space-2);
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+  }
+}
+
+.tool-call-label {
+  font-size: var(--text-2xs);
+  font-weight: var(--font-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.tool-call-name {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-weight: var(--font-medium);
+}
+
+.tool-call-args-preview {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tool-call-chevron {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.tool-call-card details[open] > summary .tool-call-chevron {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
 .agent-task-body {
   margin-top: var(--space-2);
   padding-left: var(--space-4);
@@ -1304,6 +1354,86 @@ body {
 
 .subagent-badge-ambient {
   font-style: italic;
+}
+
+.audio-decisions-timing {
+  margin-bottom: var(--space-3);
+}
+
+.audio-turn-taking {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+}
+
+.audio-decisions-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.audio-decision {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.audio-decision-header {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.audio-decision-name {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  text-transform: capitalize;
+}
+
+.audio-decision-time {
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  text-transform: none;
+}
+
+.audio-decision-answer {
+  color: var(--nvidia-green);
+  font-weight: var(--font-medium);
+}
+
+.audio-decision-option {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) 3fr;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+}
+
+.audio-decision-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audio-decision-bar {
+  height: var(--space-1);
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.audio-decision-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--nvidia-green);
+  transition: width var(--transition-base);
 }
 
 .status-row {
