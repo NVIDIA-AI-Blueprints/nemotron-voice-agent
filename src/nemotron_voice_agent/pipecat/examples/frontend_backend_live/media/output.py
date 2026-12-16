@@ -7,7 +7,11 @@ from pipecat.evals.fastapi_transport import EvalFastAPIWebsocketOutputTransport
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCOutputTransport, SmallWebRTCTransport
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketOutputTransport, FastAPIWebsocketTransport
+from pipecat.transports.websocket.fastapi import (
+    FastAPIWebsocketClient,
+    FastAPIWebsocketOutputTransport,
+    FastAPIWebsocketTransport,
+)
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import PlaybackOutput
 
@@ -29,6 +33,17 @@ class _EvalOutput(_ConnectedPlaybackOutput, EvalFastAPIWebsocketOutputTransport)
     pass
 
 
+class _WebSocketClient(FastAPIWebsocketClient):
+    async def send(self, data: str | bytes) -> None:
+        """Let the transport's frame writer report whether the socket accepted its payload."""
+        if not self._can_send():
+            raise ConnectionError("WebSocket disconnected before writing the payload")
+        if isinstance(data, bytes):
+            await self._websocket.send_bytes(data)
+        else:
+            await self._websocket.send_text(data)
+
+
 _WEBSOCKET_OUTPUTS = {
     FastAPIWebsocketOutputTransport: _WebSocketOutput,
     EvalFastAPIWebsocketOutputTransport: _EvalOutput,
@@ -36,14 +51,17 @@ _WEBSOCKET_OUTPUTS = {
 
 
 def playback_output(transport: BaseTransport) -> FrameProcessor:
-    """Select the output subclass before connecting the transport to the pipeline.
+    """Install playback-aware transport components before setup.
 
-    Pipecat 1.15 does not expose an output factory. Reuse the transport's
-    client and settings here so it still owns the output and its lifecycle.
+    Pipecat 1.15 does not expose factories for the output or WebSocket client.
     """
     output = transport.output()
     if isinstance(transport, SmallWebRTCTransport) and type(output) is SmallWebRTCOutputTransport:
         transport._output = _WebRTCOutput(transport._client, transport._params, name=transport._output_name)
     elif isinstance(transport, FastAPIWebsocketTransport) and (output_type := _WEBSOCKET_OUTPUTS.get(type(output))):
-        transport._output = output_type(transport, transport._client, transport._params, name=transport._output_name)
+        client = _WebSocketClient(
+            transport._client._websocket, transport._callbacks, ws_close_timeout=transport._params.ws_close_timeout
+        )
+        transport._client = transport.input()._client = client
+        transport._output = output_type(transport, client, transport._params, name=transport._output_name)
     return transport.output()

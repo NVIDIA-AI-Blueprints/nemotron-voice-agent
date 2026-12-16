@@ -61,6 +61,9 @@ class Line:
     publication_items: tuple[dict, ...] = field(default=(), kw_only=True)
     handoff_request: tuple[tuple[int, str], ...] = field(default=(), kw_only=True)
     confirmed_items: frozenset[Any] = field(default_factory=frozenset, kw_only=True)
+    streaming: bool = field(default=False, kw_only=True)
+    audio_complete: bool = field(default=False, init=False)
+    _audio_prefix_end: int | None = field(default=None, init=False)
 
     @property
     def playback_state(self) -> str:
@@ -71,11 +74,20 @@ class Line:
 
     @property
     def fully_played(self) -> bool:
-        """Whether Pipecat recorded all the words from a completed line."""
-        return self.outcome is Outcome.HEARD and self.heard == self.text
+        """Whether all the words of the line played."""
+        if self.audio_complete and self.outcome in (None, Outcome.HEARD):
+            return True
+        return self.outcome is Outcome.HEARD and self.heard.split() == self.text.split()
 
-    def items_with_audio(self, sentences: Sequence[tuple[str, bool]]) -> frozenset[Any]:
-        """Confirm sections against ordered synthesis and playout evidence for each sentence."""
+    @property
+    def played_prefix_end(self) -> int | None:
+        """Locate the played prefix in the original line, where result boundaries are measured."""
+        if self._audio_prefix_end is not None:
+            return self._audio_prefix_end
+        return len(self.heard) if self.text.startswith(self.heard) else None
+
+    def record_audio(self, sentences: Sequence[tuple[str, bool]]) -> None:
+        """Record the played prefix and confirm sections using sentence-level audio evidence."""
         cursor = 0
         missing = []
         for words, played in sentences:
@@ -87,13 +99,14 @@ class Line:
             cursor = start + len(words)
             if not played:
                 missing.append((start, cursor))
+        self._audio_prefix_end = missing[0][0] if missing else cursor or None
         completed = set()
         start = 0
         for end, items in self.item_ends:
             if end <= cursor and not any(begin < end and start < stop for begin, stop in missing):
                 completed.update(items)
             start = end
-        return frozenset(completed)
+        self.confirmed_items = frozenset(completed)
 
 
 @dataclass(frozen=True)
@@ -122,9 +135,12 @@ class Settled(Protocol):
 class SpokenLines:
     """The lines of one call in flight, settled by their playout, and what each delegation told."""
 
-    def __init__(self, settled: Settled, *, observe: Callable[..., None]):
+    def __init__(
+        self, settled: Settled, *, observe: Callable[..., None], audio_recorded: Callable[[Line], None] | None = None
+    ):
         """Report each settled line to ``settled``."""
         self.settled, self.observe = settled, observe
+        self.audio_recorded = audio_recorded
         self.lines: dict[int, Line] = {}
         self.told: dict[str, list[Line]] = {}
         self.work_told: dict[str, list[Line]] = {}
@@ -347,9 +363,7 @@ class SpokenLines:
             (
                 line.number,
                 line.text,
-                line.heard
-                if line.outcome in loss or line.outcome is Outcome.HEARD and line.heard != line.text
-                else None,
+                line.heard if line.outcome in loss or line.outcome is Outcome.HEARD and not line.fully_played else None,
                 line.outcome in loss,
             )
             for line in self.context_lines(delegation_ids, work_refs)
@@ -364,10 +378,11 @@ class SpokenLines:
         )
 
     def presentation(self, line: Line) -> dict:
-        """Preserve one original publication without guessing words for individual result branches."""
+        """Record the words that played and identify individually attributable publications."""
+        blended = {item for _, items in line.item_ends if len(items) > 1 for item in items}
         results = []
         for item in line.items:
-            if not hasattr(item, "said"):
+            if not hasattr(item, "said") or item in blended:
                 continue
             result = {"delegation_id": item.said.delegation_id, "item_id": item.said.item_id}
             if item.said.attribution is not None:
@@ -433,6 +448,20 @@ class SpokenLines:
             if callable(note):
                 note(line)
 
+    def record_sentences(self, number: int, sentences: Sequence[tuple[str, bool]]) -> None:
+        """Record transport-confirmed words before the assistant turn settles."""
+        line = self.lines.get(number)
+        if line is None:
+            return
+        line.record_audio(sentences)
+        prefix = line.text[: line.played_prefix_end or 0].strip()
+        complete = bool(prefix and prefix == line.text.strip() and not line.streaming)
+        if prefix and (prefix != line.heard or complete != line.audio_complete):
+            line.heard = prefix
+            line.audio_complete = complete
+            if self.audio_recorded is not None:
+                self.audio_recorded(line)
+
     def ended(self, number: int, *, outcome: Outcome = Outcome.HEARD, retryable: bool = False) -> Playback | None:
         """Take a finished response off the output and wait for its aggregator transcript."""
         line = self.lines.get(number)
@@ -462,7 +491,8 @@ class SpokenLines:
                 self._settle(line, Outcome.NOT_HEARD)
             return None
         self._finishing.update(lines)
-        return Playback(playing, Outcome.CUT, tuple(line for line in lines.values() if line is not playing))
+        outcome = Outcome.HEARD if playing.audio_complete else Outcome.CUT
+        return Playback(playing, outcome, tuple(line for line in lines.values() if line is not playing))
 
     def played(self, playback: Playback, transcript: str) -> bool:
         """Settle each line once using the words recorded by Pipecat for its boundary."""
@@ -472,10 +502,14 @@ class SpokenLines:
         for line in sorted((played, *playback.dropped), key=lambda each: each.number):
             self._finishing.pop(line.number)
             if line is played:
-                line.heard = transcript
-                if playback.outcome in (Outcome.SYNTHESIS_FAILED, Outcome.PLAYBACK_FAILED):
-                    line.confirmed_items = line.items_with_audio(playback.sentences)
-                self._settle(line, playback.outcome)
+                outcome = playback.outcome
+                if not line.audio_complete or outcome is not Outcome.HEARD:
+                    words = transcript.split()
+                    if words != line.heard.split()[: len(words)]:
+                        line.heard = transcript
+                if outcome in (Outcome.CUT, Outcome.SYNTHESIS_FAILED, Outcome.PLAYBACK_FAILED):
+                    line.record_audio(playback.sentences)
+                self._settle(line, outcome)
             else:
                 self._settle(line, Outcome.NOT_HEARD)
         return True

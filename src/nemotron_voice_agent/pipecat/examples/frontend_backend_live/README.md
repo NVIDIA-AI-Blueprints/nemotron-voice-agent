@@ -6,7 +6,7 @@ The Pipecat server runs the same pipeline for the Bluebird Cafe UI bot and Live 
 
 Open the repository UI to ask about the cafe menu, update a cart, or place an order. Each task card in the **Conversation** tab tracks one delegated request and shows the status of any jobs that request starts. If routing fails without assigning any jobs, the card's **Stage** field shows **Couldn't start**. The **Backend tools** section of the **Tools** tab lists the functions configured for the browser example. To connect your own app over WebRTC or WebSocket and supply its prompts and tools, follow the [Live Gateway guide](../../../../../docs/how-to/use-live-gateway.md).
 
-Ask to place an order to start checkout. The café demo keeps orders in memory. The assistant interprets the spoken summary and caller's reply to check that the caller heard and approved the current items, options, quantities, and total. The café tool checks that a result from the current cart view or checkout preview finished playing before a later caller turn. A checkout preview supersedes earlier cart views, and cart changes invalidate prior playback evidence.
+Ask to place an order to start checkout. Your request can serve as approval after you hear the contents and total of the unchanged cart. When approval is still needed, the checkout preview plays in its own reply and the assistant waits for your answer. The checkout tool checks that the completed reply contains each distinct menu item name and the total in dollars and cents. The assistant interprets approval of quantities and options. A preview supersedes earlier cart views. Cart changes invalidate earlier summaries. The café demo keeps orders in memory.
 
 ## Default Models
 
@@ -90,9 +90,11 @@ Set `frontend.cascade.talker_style` by the model's service key, such as `nemotro
 
 While the assistant speaks, the first recognized caller word starts a turn by default. Set `frontend.cascade.speech.interrupt_min_words` to require more words. Smart Turn checks pauses to decide when the caller has finished.
 
-The Talker handles requests to stop speaking and delegates requests to stop, pause, or resume work. With per-sentence synthesis, the frontend keeps every sentence that finished playing before the interruption.
+The Talker handles requests to stop speaking and delegates requests to stop, pause, or resume work. With per-sentence synthesis, the frontend records a sentence after its audio clears the server output. If you interrupt, the frontend carries the completed sentences into the next delegated request.
 
-The Writer can present ready results while other work continues. The frontend tracks playback per result, so an interruption can leave unfinished results pending.
+If you ask for time, speech pauses while backend work continues. The assistant can check in once after 20 s. Set `frontend.cascade.speech.pause_check_in_seconds` to change the delay or to `null` to disable the check-in.
+
+The Writer can present ready results while other work continues. If you interrupt, the assistant handles your new request before resuming any unfinished reply that still applies. When the backend accepts an update to the same work, the frontend holds earlier unplayed replies for that work. The Writer can refer to the earlier wording when it presents the updated result.
 
 Set `TTS_STOP_FRAME_TIMEOUT_S` to adjust how long the TTS service waits for audio before closing an idle synthesis context. The default is 30 s, with a minimum of 5 s. This setting applies to the browser bot and Live API sessions.
 

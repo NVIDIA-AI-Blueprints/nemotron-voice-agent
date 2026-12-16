@@ -15,12 +15,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import yaml
-from pipecat.frames.frames import VADUserStoppedSpeakingFrame
+from pipecat.frames.frames import (
+    InputTransportMessageFrame,
+    LLMMessagesAppendFrame,
+    OutputTransportMessageUrgentFrame,
+    TTSAudioRawFrame,
+    VADUserStoppedSpeakingFrame,
+)
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.runner.types import RunnerArguments
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory, pipeline
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live import frontend as frontend_module
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import build_frontend
@@ -169,7 +176,7 @@ class GreetingTests(BotCase):
     async def test_the_edited_cafe_seed_keeps_the_intro_and_routing_policy(self):
         self.chat.script.extend(
             [
-                frontend_helpers.decision("speak", "Welcome to Bluebird."),
+                frontend_helpers.writer_reply("Welcome to Bluebird."),
                 frontend_helpers.decision("speak", "I can help with the menu and pickup orders."),
             ]
         )
@@ -271,7 +278,7 @@ class RealtimeGreetingTests(BotCase):
         self.serializer.set_emit(self.emit)
         self.transport._realtime_serializer = self.serializer
         self.body["protocol"] = "realtime"
-        self.chat.script.append(frontend_helpers.decision("speak", "Welcome to Bluebird."))
+        self.chat.script.append(frontend_helpers.writer_reply("Welcome to Bluebird."))
 
     async def emit(self, event):
         self.sent.append(event)
@@ -305,6 +312,103 @@ class RealtimeGreetingTests(BotCase):
 
         await self.run_bot(during_run)
         self.assertEqual(self.tts.spoken, [])
+
+
+class TypedTurnTests(BotCase):
+    @staticmethod
+    def typed_turn(message_id, text):
+        return InputTransportMessageFrame(
+            message={"label": "rtvi-ai", "type": "send-text", "id": message_id, "data": {"content": text}}
+        )
+
+    async def test_rtvi_text_routes_before_an_interrupted_answer_can_resume(self):
+        self.welcome = False
+        heard, remaining = "The menu has coffee.", "There are pastries too."
+        typed = "Please check my order."
+        self.chat.script.extend(
+            [
+                frontend_helpers.decision("delegate"),
+                frontend_helpers.writer_reply(f"{heard} {remaining}"),
+                frontend_helpers.decision("speak", "I can help with your order."),
+                frontend_helpers.writer_reply(),
+            ]
+        )
+
+        async def during_run(frontend):
+            voice = frontend.voice
+            output = self.transport.outbound
+            audio_paused = asyncio.Event()
+            audio_frames = 0
+
+            def pause_second_sentence(frame):
+                nonlocal audio_frames
+                if isinstance(frame, TTSAudioRawFrame):
+                    audio_frames += 1
+                    if audio_frames == 2:
+                        audio_paused.set()
+                        return True
+                return False
+
+            output.pause_at = pause_second_sentence
+            output.playing.clear()
+            try:
+                await self.stt.propose("What is on the menu?")
+                await self.until(lambda: voice.delegation.inputs, "the menu delegation")
+                voice.delegation.answer("del_1", "The menu has coffee and pastries.")
+                await self.until(audio_paused.is_set, "the second sentence's audio paused")
+                await self.until(
+                    lambda: frontend.assistant_aggregator.aggregation_string() == heard,
+                    "the first sentence recorded",
+                )
+                await frontend.worker.queue_frame(self.typed_turn("typed-turn", typed))
+                await self.until(lambda: len(self.chat.requests) >= 3, "the first model request after interruption")
+            finally:
+                output.playing.set()
+            await self.until(lambda: len(self.chat.requests) >= 4, "both the typed turn and result reconsidered")
+
+        frontend = await self.run_bot(during_run)
+        typed_request = self.chat.requests[2]["messages"]
+        self.assertEqual(typed_request[-1], {"role": "user", "content": typed})
+        history = "\n".join(message["content"] for message in typed_request[1:-1])
+        self.assertIn(f"assistant: {heard}{frontend.voice.prompts.cut_mark}", history)
+        self.assertNotIn(remaining, history)
+        self.assertIn(remaining, self.chat.requests[3]["messages"][-1]["content"])
+
+    async def test_rtvi_handles_the_next_message_after_unconfirmed_text_delivery(self):
+        self.welcome = False
+        first, second = "Please check my order.", "What can you do?"
+        self.chat.script.append(frontend_helpers.decision("speak", "I can describe the menu."))
+        errors = []
+        appends = []
+        process_frame = self.stt.process_frame
+
+        async def refuse_first_append(frame, direction):
+            if isinstance(frame, LLMMessagesAppendFrame) and frame.messages == [{"role": "user", "content": first}]:
+                appends.append(frame)
+                raise RuntimeError("Could not forward the text turn")
+            await process_frame(frame, direction)
+
+        @self.transport.outbound.event_handler("on_before_process_frame")
+        async def record_error(_, frame):
+            if isinstance(frame, OutputTransportMessageUrgentFrame) and frame.message.get("type") == "error-response":
+                errors.append(frame.message)
+
+        async def during_run(frontend):
+            with patch.object(frontend_module, "_TEXT_APPLIED_TIMEOUT_SECONDS", 0):
+                await frontend.worker.queue_frame(self.typed_turn("first-turn", first))
+                await self.until(lambda: errors and appends, "the unconfirmed delivery response")
+            await frontend.worker.queue_frame(self.typed_turn("second-turn", second))
+            await self.until(lambda: self.chat.requests, "the second typed turn routed")
+
+        with patch.object(self.stt, "process_frame", refuse_first_append):
+            await self.run_bot(during_run)
+        self.assertEqual(len(appends), 1)
+        self.assertEqual([error["id"] for error in errors], ["first-turn"])
+        self.assertIn("Could not confirm delivery of the text turn", errors[0]["data"]["error"])
+        self.assertEqual(len(self.chat.requests), 1)
+        messages = self.chat.requests[0]["messages"]
+        self.assertEqual(messages[-1], {"role": "user", "content": second})
+        self.assertNotIn(first, json.dumps(messages))
 
 
 class CloseTests(BotCase):
@@ -358,9 +462,9 @@ class BotCallTests(BotCase):
         worded = "One large latte is in your cart, five ninety-seven with tax."
         self.chat.script += [
             frontend_helpers.decision("delegate", "Let me add that."),
-            frontend_helpers.decision("speak", worded),
+            frontend_helpers.writer_reply(worded),
             frontend_helpers.decision("delegate", "One moment."),
-            frontend_helpers.decision("speak", "Your Matcha is ordered."),
+            frontend_helpers.writer_reply("Your Matcha is ordered."),
         ]
         arguments = '{"action":"add","item_id":"lat","size":"large"}'
         commentary = "Private worker state: apply this cart change to the current task."

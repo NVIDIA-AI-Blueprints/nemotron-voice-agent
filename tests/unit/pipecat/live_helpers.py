@@ -256,6 +256,7 @@ class FakeWebSocket:
         if not self.closed:
             self.sent_at_close = [event["type"] for event in self.from_server]
         self.closed = True
+        self.application_state = WebSocketState.DISCONNECTED
 
     def send(self, message):
         self.to_server.put_nowait(json.dumps(message))

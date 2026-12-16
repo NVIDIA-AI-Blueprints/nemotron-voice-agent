@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
@@ -27,7 +27,7 @@ class OptionalContext(WorkRecords):
 
     def __init__(self, item: dict, *, required: dict | None = None):
         """Keep the model-facing item and its budget fallback together in retained history."""
-        super().__init__(item)
+        super().__init__(item, snapshot=item.snapshot if isinstance(item, WorkRecords) else None)
         self.required = required
 
 
@@ -54,13 +54,25 @@ def cut_output(item: dict, limit: int, marker: str) -> dict:
     output = item.get("output")
     if item.get("type") != "function_call_output" or not isinstance(output, str) or len(output) <= limit:
         return item
+    return {**item, "output": cut_output_text(output, limit, marker)}
+
+
+def cut_output_text(output: str, limit: int, marker: str) -> str:
+    """Retain the ends of an overlong tool output with a marker for the omitted text."""
+    if len(output) <= limit:
+        return output
     half = limit // 2
-    return {**item, "output": output[:half] + marker.format(chars=len(output) - 2 * half) + output[-half:]}
+    return output[:half] + marker.format(chars=len(output) - 2 * half) + output[len(output) - half :]
 
 
 def item_size(item: dict) -> int:
     """Return an item's estimated size in tokens, as the budget counts it: the input item a request sends of it."""
-    return sum(approx_tokens(json.dumps(input_item(part))) for part in model_items((item,)))
+    return items_size((item,))
+
+
+def items_size(items: Sequence[dict]) -> int:
+    """Estimate size after projecting the complete candidate as the providers do."""
+    return sum(approx_tokens(json.dumps(input_item(part))) for part in model_items(items))
 
 
 def window_start(items: Sequence[dict | None], sizes: list[int], budget: int) -> int:
@@ -133,61 +145,70 @@ class TaskHistory:
         """Start from ``prefix``, what the task found; ``budget`` bounds ``history()``, ``output_chars`` each output."""
         self.budget, self.output_chars, self.marker = budget, output_chars, marker
         self.items: list[dict] = []
-        self._sizes: list[int] = []
         self.join(prefix)
         self.base = len(self.items)
 
     def join(self, items: list[dict]) -> None:
         """Add items at the end, in order, a long tool output cut once."""
-        for item in items:
-            item = self._copy_item(item)
-            self.items.append(item)
-            self._sizes.append(item_size(item))
+        self.items.extend(self._copy_item(item) for item in items)
 
     def apply_outputs(self, outputs: Sequence[dict]) -> None:
         """Append first results and replace provisional results in place by call identity."""
         pending = {output["call_id"]: output for output in outputs}
         for index, item in enumerate(self.items):
             if item.get("type") == "function_call_output" and (update := pending.pop(item.get("call_id"), None)):
-                result = self._copy_item(update)
-                self.items[index], self._sizes[index] = result, item_size(result)
+                self.items[index] = self._copy_item(update)
         self.join(list(pending.values()))
 
     def _copy_item(self, item: dict) -> dict:
         item = deepcopy(item)
         return item if self.output_chars is None else cut_output(item, self.output_chars, self.marker)
 
-    def history(self, extra: Sequence[dict] = ()) -> list[dict]:
-        """Return the view and required extra items within the budget; refuse if the newest request cannot fit."""
+    def history(self, extra: Sequence[dict] = (), *, required_from: int | None = None) -> list[dict]:
+        """Fit the view and extras, retaining all items from an optional earlier request boundary."""
         if self.budget is None:
             return deepcopy([*self.items, *extra])
-        available = self.budget - sum(map(item_size, extra))
-        items, sizes = self.items, self._sizes
-        start = window_start(items, sizes, available)
-        if start or sum(sizes[start:]) > available:
-            required = [item.required if isinstance(item, OptionalContext) else item for item in items]
-            required_sizes = [
-                size if item is lowered else item_size(lowered) if lowered is not None else 0
-                for item, lowered, size in zip(items, required, sizes, strict=True)
-            ]
-            required_start = window_start(required, required_sizes, available)
-            if required_start < start or sum(sizes[start:]) > available:
-                items, sizes, start = required, required_sizes, required_start
-        if sum(sizes[start:]) > available:
+        items = self.items
+        start = self._fitting_start(items, extra, required_from)
+        if start != 0:
+            required = self._required_items()
+            earlier = self._fitting_start(required, extra, required_from, before=start)
+            if earlier is not None:
+                items, start = required, earlier
+        if start is None:
             raise ContextBudgetExceeded("Backend context budget exceeded")
         return deepcopy([*(item for item in items[start:] if item is not None), *extra])
 
-    def extra_budget(self, required: Sequence[dict] = ()) -> int | None:
-        """Return the room left after the newest whole request and any additional required items."""
-        if self.budget is None:
-            return None
+    def _required_items(self) -> list[dict | None]:
+        return [item.required if isinstance(item, OptionalContext) else item for item in self.items]
+
+    def _fitting_start(
+        self,
+        items: Sequence[dict | None],
+        extra: Sequence[dict],
+        required_from: int | None,
+        *,
+        before: int | None = None,
+    ) -> int | None:
+        starts = [0, *(i for i, item in enumerate(items) if i and item is not None and starts_a_request(item))]
+        if required_from is not None and starts[-1] > required_from:
+            starts = [i for i in starts if i < required_from] + [required_from]
+        for start in starts:
+            if before is not None and start >= before:
+                break
+            if items_size([*(item for item in items[start:] if item is not None), *extra]) <= self.budget:
+                return start
+        return None
+
+    def state_fits(
+        self, extra: Sequence[dict] = (), *, required_from: int | None = None
+    ) -> Callable[[Sequence[dict]], bool]:
+        """Check each state candidate against the newest required request and extras together."""
         start = next((index for index in reversed(range(len(self.items))) if starts_a_request(self.items[index])), 0)
-        current = 0
-        for item, size in zip(self.items[start:], self._sizes[start:], strict=True):
-            if isinstance(item, OptionalContext):
-                size = item_size(item.required) if item.required is not None else 0
-            current += size
-        return self.budget - current - sum(map(item_size, required))
+        if required_from is not None:
+            start = min(start, required_from)
+        required = [item for item in self._required_items()[start:] if item is not None]
+        return lambda state: self.budget is None or items_size((*required, *state, *extra)) <= self.budget
 
     def owed(self, text: str, reported: Mapping[str, dict] | None = None) -> list[dict]:
         """Return an output for each call of the view that has none: its output in ``reported``, else ``text``."""

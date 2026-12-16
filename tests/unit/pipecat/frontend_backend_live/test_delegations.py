@@ -605,17 +605,17 @@ class HandoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reading.notices(), [])
 
     async def test_restored_forwarded_failure_cancel_and_loss_close_silently(self):
-        for terminal, expected in (
-            (failed("r1"), "failed"),
-            (incomplete("r1"), "cancelled"),
-            (incomplete("r1", "max_output_tokens"), "failed"),
-            ({**failed("r1"), "_nva_lost": True}, "lost"),
+        for terminal, stream_lost, expected in (
+            (failed("r1"), False, "failed"),
+            (incomplete("r1"), False, "cancelled"),
+            (incomplete("r1", "max_output_tokens"), False, "failed"),
+            (failed("r1"), True, "lost"),
         ):
             with self.subTest(expected=expected):
                 reading = Reading("D1")
                 reading.hand("D1", created("r1"), in_progress("r1"))
-                reading.reader.restore_terminal("D1", terminal)
-                reading.reader.restore_terminal("D1", terminal)
+                for _ in range(2):
+                    reading.reader.on_delegation_replay("D1", terminal, stream_lost=stream_lost, has_app_calls=False)
                 self.assertNotIn("D1", reading.reader.worknote)
                 self.assertNotIn("D1", reading.reader.open)
                 self.assertEqual(reading.results.calls, [])

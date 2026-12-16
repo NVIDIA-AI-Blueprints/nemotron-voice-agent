@@ -111,13 +111,19 @@ Choose a mode at startup with `session.delegation.type`. Supply `session.instruc
 
 Set `type: responses` and provide `delegation.responses.model`. Put your backend instructions and the function tools your app authorizes for this session in `delegation.responses.instructions` and `delegation.responses.tools`. The server runs the delegated work and forwards its events inside `response.event`. Your app executes its registered functions.
 
-The backend can provide more than one caller-facing message, including questions and status updates, while a response is still open. Use `response.completed`, `response.failed`, or `response.incomplete` to tell when that response ends. If it ends with app calls to process, follow the continuation procedure below. To choose the adapter or worker limit, refer to [Choose a Backend Adapter](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#choose-a-backend-adapter).
+The backend can send multiple caller-facing messages before a response ends. Use `response.completed`, `response.failed`, or `response.incomplete` to tell when it ends. If it ends with app calls to process, follow the continuation procedure below. To choose the adapter or worker limit, refer to [Choose a Backend Adapter](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#choose-a-backend-adapter).
 
-During stateful work, the worker sends questions and status updates through `caller_message`. Worker drafts and harness plans stay private. Stateless Responses requests can still return model `commentary` items.
+During stateful work, use `caller_message` with `kind: question` and `wait_for_reply: true` when the worker needs an answer to proceed. Core publishes the question, ends the worker's turn, and keeps the question open for the caller's reply. Leave `wait_for_reply` unset to ask a question while the worker continues other work. Core reuses an open question when the same task repeats the same wording on the same caller input.
+
+If the worker finishes before an interim question is published and still needs the answer, it can use the exact question as the entire spoken part of its final reply. Core keeps the question under the same ID and publishes it once.
+
+Core sends questions and direct replies to control requests as `final_answer` messages. Use `caller_message` with `kind: status` for routine progress. These updates arrive as `commentary`, and the voice pipeline keeps the latest one per task. Worker drafts and harness plans stay private. Stateless Responses requests can also return model `commentary` items.
 
 With `core.delegation.result_format: speak_display`, the worker can include an optional `display` field in `caller_message` or use `show` for a screen-only update. In a final result, `speak` is a brief spoken answer with the requested facts and any question the caller needs to answer. Core sends this text as a `final_answer` message. Supporting detail in `display` arrives as the `output` of a completed `mcp_call` named `show`, with the default `server_label` of `delegation_core`.
 
-Use `null` for `display` when the answer has no useful screen detail. Core can make one tool-free formatting attempt for plain text or invalid JSON and can fall back to a plain-text answer. For harness workers, formatting uses the backend endpoint configured for Live. A client-supplied response format takes precedence.
+Use `null` for `display` when the answer has no useful screen detail. Core can retry the formatting of a result once with tools disabled. If formatting fails, Core can use the original speech when it can recover it.
+
+If both fields are empty, Core can retry the final reply once using the existing caller input and tool results, with tools disabled. For harness workers, both retries use the backend endpoint configured for Live. A client-supplied response format takes precedence.
 
 ### Client Delegation
 
@@ -212,6 +218,6 @@ Set operator limits under `live.settings` in the `pipecat.examples.frontend-back
 - A speech service or frontend model that is still starting can return `server_error`. Retry after the service is ready.
 - WebSocket JSON events and WebRTC setup requests are capped at 1 MiB. Bad session settings return a structured error.
 - The frontend and backend keep bounded context. Configure the frontend with `frontend.cascade.memory.context_tokens` and the backend with `core.delegation.context_tokens`. [Tune Pipeline Performance](tune-pipeline-performance.md)
-- Output transcripts follow audio. In per-sentence synthesis, the gateway records a sentence after synthesis completes and the transport accepts its audio. In stitched synthesis, it applies those checks to the full line.
+- With per-sentence synthesis, the gateway records each sentence after synthesis completes and the transport accepts its audio. WebSocket sessions require a successful send on the primary socket. With stitched synthesis, the gateway applies these checks to the full line.
 
 For route refusals, backend validation errors, or missing audio, refer to [Frontend/Backend Live Troubleshooting](../06-troubleshooting.md#frontendbackend-live).

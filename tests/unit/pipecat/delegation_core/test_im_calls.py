@@ -297,7 +297,15 @@ class CallTests(IMCase):
             [("show", details), ("show", order)],
         )
         receipt = json.loads(outputs(adapter.runs[0].histories[-1])["call_W1.1_caller_message_1"])
-        self.assertEqual(receipt, {"kind": "question", "question_id": "W1.1.Q1", "publication": "written"})
+        self.assertEqual(
+            receipt,
+            {
+                "kind": "question",
+                "question_id": "W1.1.Q1",
+                "publication": "written",
+                "guidance": TEXTS.question_publication_note,
+            },
+        )
         self.assertEqual(record.result.state, "pushed")
 
     async def test_an_ask_after_the_tasks_own_cancel_work_is_refused(self):
@@ -312,7 +320,9 @@ class CallTests(IMCase):
         refused = {**WHERE, "call_id": "call_ask", "name": "caller_message", "reason": "stopped"}
         self.assertEqual(self.traced("tools.refused"), [refused])
 
-    async def asking_while_the_app_works(self, go_on: asyncio.Event, *later, before_answer=(), **settings) -> tuple:
+    async def asking_while_the_app_works(
+        self, go_on: asyncio.Event, *later, before_answer=(), final="Noted.", **settings
+    ) -> tuple:
         """Split D1 into a task whose app call ends D1's response, and a task that then asks, its question held.
 
         The asking task runs ``before_answer`` once ``go_on`` is set.
@@ -321,7 +331,7 @@ class CallTests(IMCase):
         """
         parked = asyncio.Event()
         menu = [app_call(call_id="call_menu"), answer("Menu.")]
-        asker = [wait(parked), asking(), wait(go_on), *before_answer, answer("Noted.")]
+        asker = [wait(parked), asking(), wait(go_on), *before_answer, answer(final)]
         conductor = planned(Start(("D1",), (TaskSpec("menu"), TaskSpec("coffee"))), *later)
         im = self.session(ScriptedAdapter(menu, asker, conductor=conductor, max_running=2), **settings)
         first = await self.request(im, "The menu, and a coffee.", "D1", settings=MENU_APP)
@@ -343,6 +353,27 @@ class CallTests(IMCase):
         self.assertEqual(said(rest)[0], ("final_answer", QUESTION))
         self.assertEqual(sorted(texts(rest)[1:]), ["Menu.", "Noted."])
         self.assertEqual(len(self.traced("im.question.written")), 1)
+
+    async def test_a_pending_question_is_written_once_when_repeated_in_the_final_reply(self):
+        finish = asyncio.Event()
+        im, first = await self.asking_while_the_app_works(finish, final=QUESTION)
+        asker = im.ledger.tasks["W1.2"]
+        (question,) = asker.questions
+        finish.set()
+        await self.until(lambda: asker.ended, "the asking task to finish")
+        receipt = json.loads(outputs(im.backend.runs[1].histories[-1])["call_W1.2_caller_message_1"])
+        self.assertEqual(
+            receipt,
+            {
+                "kind": "question",
+                "question_id": question.id,
+                "publication": "pending",
+                "guidance": TEXTS.question_pending_note,
+            },
+        )
+        rest = await self.answer_calls(im, first, settings=MENU_APP)
+        self.assertCountEqual(texts(rest), [QUESTION, "Menu."])
+        self.assertEqual([entry["question_id"] for entry in self.traced("im.question.written")], [question.id])
 
     async def test_a_held_question_is_never_said_when_its_work_stops_at_the_deadline(self):
         im, _ = await self.asking_while_the_app_works(asyncio.Event(), client_tool_timeout_seconds=0.2)

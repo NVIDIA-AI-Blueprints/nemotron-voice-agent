@@ -84,10 +84,9 @@ class Core:
         return {"attached": attached, "pending_calls": list(self.pending)}
 
 
-class Listener:
+class BasicListener:
     def __init__(self):
         self.seen = []
-        self.restored = []
 
     def on_delegation_event(self, delegation_id, event):
         self.seen.append(("event", delegation_id, deepcopy(event)))
@@ -95,17 +94,17 @@ class Listener:
     def on_delegation_lost(self, delegation_id):
         self.seen.append(("lost", delegation_id))
 
-    def restore_work_provenance(self, delegation_id, event):
-        self.restored.append((delegation_id, deepcopy(event)))
-        self.seen.append(("provenance", delegation_id, event["type"]))
+
+class Listener(BasicListener):
+    def __init__(self):
+        super().__init__()
+        self.restored = []
+
+    def on_delegation_replay(self, delegation_id, event, *, stream_lost, has_app_calls):
+        self.restored.append((delegation_id, deepcopy(event), stream_lost, has_app_calls))
         # A consumer cannot corrupt the canonical journal while taking a private snapshot.
         event[PRIVATE]["owner_ref"] = "consumer-local-copy"
-
-    def restore_final(self, delegation_id):
-        self.seen.append(("final", delegation_id))
-
-    def restore_terminal(self, delegation_id, event):
-        self.seen.append(("terminal", delegation_id, event["type"]))
+        return event["type"] == "response.completed" or (event.get("item") or {}).get("type") == "message"
 
 
 class ReplayTests(unittest.IsolatedAsyncioTestCase):
@@ -143,24 +142,20 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.listener.seen.clear()
         self.view.events.clear()
         await self.delegation.resume_attachment()
-        self.assertEqual(len(self.listener.restored), 4)
-        self.assertEqual([event for _, event in self.listener.restored], before)
-        kinds = [row[0] for row in self.listener.seen]
-        self.assertLess(kinds.index("provenance"), kinds.index("event"))
-        final_index, terminal_index = kinds.index("final"), kinds.index("terminal")
-        self.assertEqual(kinds[final_index - 1], "provenance")
-        self.assertEqual(kinds[terminal_index - 1], "provenance")
-        self.assertFalse(any(row[0] == "event" and row[2].get("item") == result for row in self.listener.seen))
+        self.assertEqual(self.listener.restored, [(request.delegation_id, event, False, False) for event in before])
+        self.assertEqual(self.listener.seen, [("event", request.delegation_id, event) for event in before[:2]])
         self.assertEqual([entry.event for entry in self.delegation.mailbox.entries], before)
         self.assertEqual(self.view.events, [])
 
     async def test_no_private_restore_callback_is_required_of_a_legacy_listener(self):
-        self.listener.restore_work_provenance = None
-        for event in tagged(response("response-1", ANSWER)):
+        listener = BasicListener()
+        self.delegation.listen(listener)
+        events = tagged(response("response-1", ANSWER))
+        for event in events:
             self.delegation.mailbox.record("transport", event).forwarded = True
         await self.delegation.resume_attachment()
-        self.assertIn(("final", "transport"), self.listener.seen)
-        self.assertEqual(self.listener.restored, [])
+        entries = self.delegation.mailbox.entries
+        self.assertEqual(listener.seen, [("event", "transport", entry.event) for entry in (entries[0], entries[-1])])
 
     async def test_never_forwarded_events_keep_their_first_normal_metadata_processing(self):
         events = tagged(response("response-1", ANSWER))
@@ -187,6 +182,18 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JournalTests(unittest.TestCase):
+    def test_status_eviction_compacts_only_an_adjacent_matching_submission(self):
+        retention = "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention"
+        for separated in (False, True):
+            with self.subTest(separated=separated), mock.patch(f"{retention}.MAX_ITEMS", 2 + separated):
+                mailbox = DeliveryMailbox()
+                submitted = mailbox.record_request("request", "submitted", "first")
+                header = mailbox.record("first", response("response-1", ANSWER)[0]) if separated else None
+                mailbox.record("second", status(1, "running"))
+                accepted = mailbox.record_request("request", "accepted", "first")
+                self.assertEqual(mailbox.entries, [submitted, header, accepted] if separated else [accepted])
+                self.assertEqual(mailbox.bytes, sum(mailbox._size(entry) for entry in mailbox.entries))
+
     def test_new_task_state_and_then_an_ordinary_event_replace_the_private_snapshot(self):
         mailbox = DeliveryMailbox()
         queued, running = status(1, "queued"), status(2, "running")

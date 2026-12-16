@@ -31,7 +31,8 @@ class Subscription:
     def __init__(self, send: Send, on_failure: Callable[[str], Awaitable[None]], source: str):
         """Start the writer task for one connection; ``on_failure(reason)`` runs once if the connection fails."""
         self.send, self.on_failure, self.source = send, on_failure, source
-        self.queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=QUEUE_SIZES[source])
+        self.queue: asyncio.Queue[tuple[dict, asyncio.Future[bool] | None]] = asyncio.Queue(maxsize=QUEUE_SIZES[source])
+        self._pending_writes: set[asyncio.Future[bool]] = set()
         self.half = self.queue.maxsize // 2
         # Set while the queue is at most half full, or once the writer has stopped: nothing then waits for room.
         self.room = asyncio.Event()
@@ -47,16 +48,18 @@ class Subscription:
             self._failure = asyncio.create_task(self.on_failure(reason), name=f"{self.source}-subscriber-failure")
 
     def _stop(self) -> None:
-        """Queue nothing more, and let whoever waits for room go on."""
         self.stopped = True
         self.room.set()
+        for receipt in self._pending_writes:
+            if not receipt.done():
+                receipt.set_result(False)
 
-    def put(self, message: dict) -> bool:
+    def put(self, message: dict, *, receipt: asyncio.Future[bool] | None = None) -> bool:
         """Queue a message; a full queue means the peer is too slow and its connection is failed."""
         if self.stopped:
             return False
         try:
-            self.queue.put_nowait(message)
+            self.queue.put_nowait((message, receipt))
         except asyncio.QueueFull:
             self.task.cancel()
             self._fail(f"The {self.source} connection fell {self.queue.maxsize} events behind the session")
@@ -65,15 +68,30 @@ class Subscription:
             self.room.clear()
         return True
 
+    async def write(self, message: dict) -> bool:
+        """Queue one event and wait for the existing writer to finish its send."""
+        receipt = asyncio.get_running_loop().create_future()
+        if not self.put(message, receipt=receipt):
+            return False
+        self._pending_writes.add(receipt)
+        try:
+            return await receipt
+        finally:
+            self._pending_writes.discard(receipt)
+
     async def _run(self) -> None:
         try:
             while True:
-                message = await self.queue.get()
+                message, receipt = await self.queue.get()
                 if self.queue.qsize() <= self.half:
                     self.room.set()
                 try:
+                    if receipt is not None and receipt.cancelled():
+                        continue
                     async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
                         await self.send(message)
+                    if receipt is not None and not receipt.done():
+                        receipt.set_result(True)
                 finally:
                     self.queue.task_done()
         except TimeoutError:
@@ -179,6 +197,13 @@ class Fanout:
         sub = self.subscribers.get(key)
         if sub is not None and server_event_allowed(self.config(), self.transport, message, sub.source):
             sub.put(deepcopy(message))
+
+    async def write_primary(self, message: dict) -> bool:
+        """Wait for the primary writer's actual send, without changing other subscribers' pacing."""
+        for sub in self.subscribers.values():
+            if sub.source == "primary" and server_event_allowed(self.config(), self.transport, message, sub.source):
+                return await sub.write(deepcopy(message))
+        return False
 
     async def wait_for_room(self) -> None:
         """Wait while the primary connection's queue is more than half full; at once without a primary."""

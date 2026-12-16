@@ -98,7 +98,9 @@ class Renderer:
         works.append("Eligible routing targets: " + json.dumps(data["routing_targets"], ensure_ascii=False))
         if "available_worker_slots" in data:
             works.append(f"Available worker slots: {data['available_worker_slots']}")
-        if "placement_attempt" in data:
+        if given.previous_refusal:
+            works.append("The previous decision was refused: " + given.previous_refusal)
+        elif "placement_attempt" in data:
             works.append("The previous turn ended without a complete decision.")
         if questions := data.get("pending_clarifications"):
             works.append("Pending routing questions:\n" + self._rows(questions))

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, model_validator
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import ToolNotExecuted
 from nemotron_voice_agent.pipecat.shared.strict_settings import StrictSettings, Text
@@ -38,12 +38,13 @@ class CallerMessage(StrictSettings):
     message: Text
     display: Text | None = None
     question_id: Text | None = None
+    wait_for_reply: StrictBool = False
 
     @model_validator(mode="after")
     def question_only(self):
         """Keep reissue identity exclusive to question publications."""
-        if self.kind != "question" and self.question_id is not None:
-            raise ValueError("Only a question can name question_id")
+        if self.kind != "question" and (self.question_id is not None or self.wait_for_reply):
+            raise ValueError("Only a question can name question_id or wait for a reply")
         return self
 
 

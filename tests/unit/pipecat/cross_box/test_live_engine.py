@@ -45,7 +45,7 @@ from tests.unit.pipecat.cascade_helpers import (
     core_hook,
 )
 from tests.unit.pipecat.core_helpers import chunk
-from tests.unit.pipecat.frontend_helpers import ScriptedChat, ToneTTS, decision, tool_call
+from tests.unit.pipecat.frontend_helpers import ScriptedChat, ToneTTS, decision, tool_call, writer_reply
 from tests.unit.pipecat.live_helpers import FakeWebSocket
 
 PROMPTS, LINES = load_prompts().cascade, load_prompts().lines
@@ -142,10 +142,10 @@ class DelegationTests(EngineCase):
             [
                 decision("delegate", "Let me check."),
                 [chunk(proposal, finish="stop")],
-                decision("speak", worded),
+                writer_reply(worded),
                 decision("delegate", "One moment."),
                 [chunk(followup, finish="stop")],
-                decision("speak", followup),
+                writer_reply(followup),
             ],
         )
         await self.stt.say("Exchange my items.")
@@ -185,7 +185,7 @@ class DelegationTests(EngineCase):
         ]
         self.assertEqual(len(backend), 2)
         delivered = "\n".join(row["content"] or "" for row in backend[1]["messages"] if row["role"] == "user")
-        self.assertIn(f"Earlier worker answer (reference only):\n{proposal}", delivered)
+        self.assertIn(f"Earlier worker answer (may not have played):\n{proposal}", delivered)
         recorded_speech = (
             f"Recorded conversation in this handoff\nAssistant: Let me check.\nAssistant: {worded}"
             "\n\nCaller input in this handoff\nCaller: Yes, proceed."
@@ -198,7 +198,7 @@ class DelegationTests(EngineCase):
     async def test_the_clients_tool_runs_and_its_answer_is_spoken(self):
         answer = "We have Earl Grey and Matcha."
         script = [decision("delegate", "Let me check."), menu_call(), [chunk(answer, finish="stop")]]
-        await self.serve(RESPONSES_SESSION, [*script, decision("speak", answer)])
+        await self.serve(RESPONSES_SESSION, [*script, writer_reply(answer)])
         await self.stt.say("What teas do you have?")
         created = (await self.ws.wait_for("session.delegation.created"))["delegation"]
         self.assertEqual(created["target"], "responses")
@@ -248,7 +248,7 @@ class DelegationTests(EngineCase):
         # A client's session names its own agent model, which the catalog lists: it starts with no error,
         # and its typed run goes to that model.
         answer = "Your order is on its way."
-        script = [[chunk(answer, finish="stop")], decision("speak", answer)]
+        script = [[chunk(answer, finish="stop")], writer_reply(answer)]
         await self.serve(OWN_MODEL_SESSION, script, models=("client/agent-model",))
         await asyncio.gather(*self.live_session.delegation.checks)
         typed = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Where is my order?"}]}
@@ -262,15 +262,14 @@ class DelegationTests(EngineCase):
         wording = messages[-1]
         self.assertEqual(wording["role"], "user")
         self.assertIn({"role": "user", "content": question}, messages[:-1])
-        ready = json.dumps({"speech": answer})
-        self.assertEqual(wording["content"], f"<current_update>\n{PROMPTS.update_label}{ready}\n</current_update>")
+        self.assertEqual(wording["content"], f"<current_update>\n{PROMPTS.update_label}{answer}\n</current_update>")
         context = [(m["role"], m["content"], m["kind"]) for m in self.engine.voice.conversation()]
         self.assertIn(("user", question, "typed"), context)
         self.assertNotIn("caller", [kind for _, _, kind in context])
         self.assertEqual([entry.kind for entry in self.engine.voice.heard_log.entries], [Heard.AGENT])
 
     async def test_client_mode_announces_and_speaks_the_commentary(self):
-        await self.serve(CLIENT_SESSION, [decision("delegate", "One moment."), decision("speak", "It is sunny today.")])
+        await self.serve(CLIENT_SESSION, [decision("delegate", "One moment."), writer_reply("It is sunny today.")])
         await self.stt.say("What is the weather?")
         created = (await self.ws.wait_for("session.delegation.created"))["delegation"]
         self.assertEqual(created["target"], "client")
@@ -285,8 +284,7 @@ class DelegationTests(EngineCase):
         self.assertIn("Weather: sunny, 72 degrees.", update)
         self.assertFalse(any("One moment." in message["content"] for message in messages))
         self.assertTrue(update.startswith("<current_update>"))
-        schema = self.chat.requests[1]["response_format"]["json_schema"]["schema"]
-        self.assertEqual(schema["properties"]["action"]["enum"], ["speak"])
+        self.assertNotIn("response_format", self.chat.requests[1])
         self.assertEqual(len(self.chat.requests), 2)
         self.assertNotIn("response.event", self.ws.kinds())
 
@@ -294,7 +292,7 @@ class DelegationTests(EngineCase):
         backend_answers = asyncio.Event()
         answer = [chunk("We have Earl Grey.", finish="stop")]
         script = [decision("delegate", "Let me check."), backend_answers, answer]
-        await self.serve(RESPONSES_SESSION, [*script, decision("speak", "We have Earl Grey.")])
+        await self.serve(RESPONSES_SESSION, [*script, writer_reply("We have Earl Grey.")])
         self.ws.send({"type": "session.thinking.append", "delegation_id": None, "content": "The caller is a regular."})
         await self.stt.say("What teas do you have?")
         await self.heard("check.")
