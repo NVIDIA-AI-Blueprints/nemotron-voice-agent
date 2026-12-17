@@ -102,6 +102,14 @@ Server recipes use model-specific NIM profiles and scaling controls instead of t
 
 Update each service's `device_ids` under `deploy.resources.reservations.devices` when splitting services across GPUs.
 
+### Generic Assistant Audio Decision Service
+
+`generic-assistant/server` and `generic-assistant/single-gpu` start the audio decision service on GPU `0` without extra Compose profiles. Cloud does not start it.
+
+- **Audio decisions** (`audio-decisions`): [`dialog-dcn`](../../docker/sidecars/docker-compose.dialog-dcn.yaml) uses host port `8610` and targets 13 GiB. By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. You can turn off audio decisions in the browser.
+
+Budget this extra VRAM in addition to the main model and speech services. This target does not guarantee that the full recipe fits on your GPU.
+
 ### Run Nemotron 3.5 Super VL
 
 Super VL is available from NVIDIA Cloud (`nemotron-super` with `NVIDIA_API_KEY` set) and as a self-hosted sidecar. The `frontend-backend-live/server` recipe starts the server NIM for its backend. For the other examples, the sidecar is optional, so add its profile next to the example's. Lightning stays their default LLM; select `nemotron-super` in the Services tab to use Super.

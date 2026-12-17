@@ -2,6 +2,8 @@
 
 Use only for `*/server` and `generic-assistant/server-perf` on a **workstation**. Skip for cloud and `*/single-gpu`.
 
+For `generic-assistant/server`, budget extra VRAM on GPU `0` for `dialog-dcn` (targets 13 GiB). This target does not guarantee that the full recipe fits. Check it with `curl -f http://localhost:8610/docs`.
+
 **Not supported on DGX Spark or Jetson Thor.** If the hardware readout is Spark or Thor, stop. Use `*/single-gpu` or cloud. Do not run NGC login or this file on those platforms.
 
 Auth and NGC login are in `../SKILL.md`. Do not use `HF_TOKEN` here.

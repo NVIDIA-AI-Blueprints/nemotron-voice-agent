@@ -63,6 +63,62 @@ class ServerRouteTests(unittest.TestCase):
         clear_service_context()
         set_active_services(None)
 
+    def test_decision_defaults_in_session_tickets(self) -> None:
+        selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
+        with (
+            patch.object(examples_registry, "_SELECTION", selection),
+            patch.dict(os.environ, {"APP_RUNTIME": "container", "SERVICE_RECIPE": "server", "NVIDIA_API_KEY": ""}),
+            patch.object(server, "_ensure_llm_ready_for_connection"),
+            patch.object(server, "_ensure_asr_ready_for_connection"),
+            patch.object(server, "_ensure_tts_ready_for_connection"),
+            patch.object(server, "_probe_status", return_value="ready") as probe,
+            TestClient(server.create_app()) as client,
+        ):
+
+            def session(**fields) -> dict:
+                response = client.post("/api/session-config", json=fields)
+                self.assertEqual(response.status_code, 200, response.text)
+                return server.session_ticket.redeem(response.json()["ticket"]).config
+
+            for recipe in ("server", "single-gpu"):
+                with self.subTest(recipe=recipe), patch.dict(os.environ, {"SERVICE_RECIPE": recipe}):
+                    listed = client.get("/api/services").json()
+                    ui = {
+                        "audio_decisions_id": listed["audio-decisions"][0]["id"],
+                        "audio_turn_detection": "true",
+                    }
+                    for config in (session(), session(**ui)):
+                        self.assertEqual(config["audio_turn_detection"], "true")
+                        self.assertEqual(config["audio_turn_threshold"], "0.8")
+                        self.assertEqual(config["audio_turn_fallback_secs"], "2")
+                        self.assertEqual(config["audio_decisions_url"], "http://dialog-dcn:8610")
+                        self.assertEqual(config["audio_decisions_backend"], "dialog-dcn")
+                    custom = session(**ui, audio_turn_threshold="0.6", audio_turn_fallback_secs="3")
+                    self.assertEqual(custom["audio_turn_threshold"], "0.6")
+                    self.assertEqual(custom["audio_turn_fallback_secs"], "3")
+
+            probe.reset_mock()
+            off = session(audio_turn_detection=False)
+            self.assertEqual(off["audio_turn_detection"], "false")
+            self.assertNotIn("audio_decisions_url", off)
+            probe.assert_not_called()
+            for status in ("starting", "offline", "error"):
+                probe.return_value = status
+                for config in (session(), session(**ui)):
+                    self.assertEqual(config["audio_turn_detection"], "false")
+                    self.assertNotIn("audio_decisions_url", config)
+
+            probe.reset_mock()
+            probe.side_effect = None
+            probe.return_value = "ready"
+            for env in ({"SERVICE_RECIPE": "cloud"}, {"DISABLED_SERVICE_SLOTS": "audio-decisions"}):
+                with patch.dict(os.environ, env):
+                    config = session()
+                    self.assertNotIn("audio_decisions_url", config)
+            unrelated = session(pipeline_mode="multilingual-assistant")
+            self.assertNotIn("audio_decisions_url", unrelated)
+            probe.assert_not_called()
+
     def test_health_returns_json_when_client_dist_exists(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             client_dist = Path(directory)

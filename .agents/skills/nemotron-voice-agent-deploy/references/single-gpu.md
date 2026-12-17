@@ -53,12 +53,15 @@ docker compose --profile <recipe> --profile transcribe-asr-single-gpu up -d nemo
 
 ### 3. Calculate the vLLM Budget
 
+For `generic-assistant/single-gpu`, also measure the extra VRAM used by `dialog-dcn` on GPU `0`. Start it with `docker compose --profile generic-assistant/single-gpu up -d dialog-dcn` after measuring speech. Audio targets 13 GiB. This target does not guarantee that the full recipe fits. For other recipes, use zero for `measured_decision_bytes`.
+
 Reserve extra memory for the OS, agent, CUDA context, request spikes, and model warm-up (`operational_headroom_bytes`). Calculate the remaining safe vLLM budget after normalizing values to bytes:
 
 ```text
 safe_vllm_bytes =
   min(cuda_free_before_speech, host_mem_available_before_speech)
   - measured_speech_bytes
+  - measured_decision_bytes
   - operational_headroom_bytes
 
 gpu_memory_utilization =
@@ -86,6 +89,8 @@ The Lightning Compose matrix selects the following model and precision automatic
 The `frontend-backend-live/single-gpu` recipe runs `nvidia-llm-vllm-lightning-frontend-backend` with `VLLM_USE_V2_MODEL_RUNNER: "0"` (Model Runner V1), so DGX Spark and Blackwell workstations serve NVFP4 there without DSpark or DFlash speculative decoding.
 
 Lightning vLLM health: `curl -f http://localhost:18000/health`. The same server serves chat completions and OpenAI Realtime text sessions for streaming input at `ws://localhost:18000/v1/realtime`.
+
+For `generic-assistant/single-gpu`, also check `dialog-dcn` with `curl -f http://localhost:8610/docs`.
 
 The Bolt E4B command scales Lightning to zero, so port `18000` does not answer. Bolt E4B vLLM health: `curl -f http://localhost:18004/health`.
 

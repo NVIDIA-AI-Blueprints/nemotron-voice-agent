@@ -42,7 +42,7 @@ from nemotron_voice_agent.core.settings import (
 PROMPTS_FILENAME = "prompts.yaml"
 TOOLS_FILENAME = "tools.yaml"
 SERVICE_RECIPES: tuple[str, ...] = ("auto", "cloud", *SELF_HOSTED_RECIPES)
-SERVICE_CATEGORIES: tuple[str, ...] = ("llm", "asr", "tts")
+SERVICE_CATEGORIES: tuple[str, ...] = ("llm", "asr", "tts", "audio-decisions")
 ExampleServiceConfig = Mapping[str, Any]
 
 
@@ -68,8 +68,19 @@ def service_recipe() -> str:
 
 
 _SLOT_AGNOSTIC_KEYS: frozenset[str] = frozenset(
-    {"pipeline_mode", "prompt_key", "prompt_content", "prompt_overrides", "tool_choice"}
+    {
+        "pipeline_mode",
+        "prompt_key",
+        "prompt_content",
+        "prompt_overrides",
+        "tool_choice",
+        "audio_turn_detection",
+        "audio_turn_fallback_secs",
+        "audio_turn_threshold",
+    }
 )
+AUDIO_TURN_FALLBACK_RANGE_SECS = (0.5, 10.0)
+AUDIO_TURN_THRESHOLD_RANGE = (0.05, 0.99)
 
 
 def _example_binding(example: ExampleServiceConfig | None) -> _ExampleBinding:
@@ -260,6 +271,7 @@ _HOST_RUNTIME_PORT_OVERRIDES: dict[tuple[str, int], int] = {
     ("nemotron-35-bolt-e4b-vllm", 8000): 18004,
     ("nvidia-llm-vllm", 8000): 18000,
     ("dynamo-frontend", 8000): 18005,
+    ("dialog-dcn", 8610): 8610,
     **{
         (service, ports.grpc): ports.host_grpc
         for services in LOCAL_SPEECH_PORTS.values()
@@ -514,7 +526,8 @@ def service_catalog_sources(example: ExampleServiceConfig | None = None) -> list
         sources.append((SELF_HOSTED_SOURCE, _self_hosted_section(data, recipe, binding)))
     if nvidia_cloud_available():
         server_catalog = _normalize_services_catalog(data.get("server"))
-        sources.append((CLOUD_SOURCE, _select_example_services(_nvcf_catalog(server_catalog), binding)))
+        cloud_catalog = _select_example_services(_nvcf_catalog(server_catalog), binding)
+        sources.append((CLOUD_SOURCE, cloud_catalog))
     profiles = load_settings_profiles()
     return [(source, _attach_settings(catalog, profiles, binding.settings)) for source, catalog in sources]
 
@@ -639,10 +652,28 @@ _CATALOG_HYDRATION: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
         "tts_settings",
         "",
     ),
+    (
+        "audio_decisions_id",
+        "audio-decisions",
+        {
+            "base_url": "audio_decisions_url",
+            "backend": "audio_decisions_backend",
+            "threshold": "audio_turn_threshold",
+            "silence_fallback_secs": "audio_turn_fallback_secs",
+            "history_messages": "audio_turn_history_messages",
+        },
+        "audio_decisions_settings",
+        "",
+    ),
 )
 _HYDRATION_FIELD_MAPS: dict[str, dict[str, str]] = {slot: fields for _, slot, fields, _, _ in _CATALOG_HYDRATION}
 _CATALOG_ONLY_BODY_FIELDS = frozenset(
-    {"tts_zero_shot_audio_prompt_file", "asr_speaker_diarization_supported", "asr_speaker_diarization_max_speakers"}
+    {
+        "tts_zero_shot_audio_prompt_file",
+        "asr_speaker_diarization_supported",
+        "asr_speaker_diarization_max_speakers",
+        "audio_turn_history_messages",
+    }
 )
 # Request fields per slot that only the client sets and that have no catalog counterpart.
 _SLOT_REQUEST_FIELDS: dict[str, frozenset[str]] = {"asr": frozenset({"asr_speaker_diarization"})}
@@ -655,7 +686,15 @@ SESSION_CONFIG_KEYS: frozenset[str] = _SLOT_AGNOSTIC_KEYS.union(*_SLOT_CONFIG_KE
 
 # Body fields the client may set explicitly; catalog hydration must not overwrite them.
 _CLIENT_OVERRIDABLE_BODY_FIELDS = frozenset(
-    {"asr_language_code", "tts_language_code", "tts_voice_id", "max_tokens", "temperature"}
+    {
+        "asr_language_code",
+        "tts_language_code",
+        "tts_voice_id",
+        "max_tokens",
+        "temperature",
+        "audio_turn_threshold",
+        "audio_turn_fallback_secs",
+    }
 )
 
 
@@ -702,12 +741,19 @@ def hydrate_config_from_catalog(config: dict) -> None:
                     config[extra_field] = json.dumps(extra, separators=(",", ":"))
             else:
                 applied = apply_service_settings({}, entry["settings"], user_values)
-                for spec in entry["settings"].values():
+                for key, spec in entry["settings"].items():
+                    body_field = field_map[spec["path"]]
+                    if (
+                        key not in user_values
+                        and body_field in _CLIENT_OVERRIDABLE_BODY_FIELDS
+                        and config.get(body_field) not in ("", None)
+                    ):
+                        continue
                     value = get_path(applied, spec["path"])
                     if value is MISSING:
-                        config.pop(field_map[spec["path"]], None)
+                        config.pop(body_field, None)
                     else:
-                        config[field_map[spec["path"]]] = str(value)
+                        config[body_field] = str(value)
         if _streaming_requested(user_streaming) and entry.get("streaming_url"):
             config[field_map["base_url"]] = entry["streaming_url"]
 
@@ -716,6 +762,30 @@ def _streaming_requested(raw: object) -> bool:
     """Return whether the client asked for streaming input and the bound example supports it."""
     requested = raw is True or (isinstance(raw, str) and raw.strip().lower() == "true")
     return requested and "streaming_input" in _effective_binding().capabilities
+
+
+def _number_in(raw: object, low: float, high: float) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if low <= value <= high else None
+
+
+def audio_turn_fallback(raw: object) -> str | None:
+    """Return ``off`` or the seconds in ``AUDIO_TURN_FALLBACK_RANGE_SECS``, or ``None`` for anything else."""
+    if isinstance(raw, str) and raw.strip().lower() == "off":
+        return "off"
+    secs = _number_in(raw, *AUDIO_TURN_FALLBACK_RANGE_SECS)
+    return None if secs is None else f"{secs:g}"
+
+
+def audio_turn_threshold(raw: object) -> str | None:
+    """Return the probability in ``AUDIO_TURN_THRESHOLD_RANGE``, or ``None`` for anything else."""
+    p = _number_in(raw, *AUDIO_TURN_THRESHOLD_RANGE)
+    return None if p is None else f"{p:g}"
 
 
 def filter_session_config(data: dict) -> dict:
@@ -742,13 +812,24 @@ def filter_session_config(data: dict) -> dict:
         filtered = {k: v for k, v in filtered.items() if k in allowed}
     # Defense in depth: never trust a client path even if it bypasses the allowlists.
     filtered.pop("tts_zero_shot_audio_prompt_file", None)
-    if "asr_speaker_diarization" in filtered:
-        requested = filtered["asr_speaker_diarization"]
-        filtered["asr_speaker_diarization"] = (
-            "true"
-            if requested is True or (isinstance(requested, str) and requested.strip().lower() == "true")
-            else "false"
-        )
+    for flag in ("asr_speaker_diarization", "audio_turn_detection"):
+        if flag in filtered:
+            requested = filtered[flag]
+            filtered[flag] = (
+                "true"
+                if requested is True or (isinstance(requested, str) and requested.strip().lower() == "true")
+                else "false"
+            )
+    for key, sanitize in (
+        ("audio_turn_fallback_secs", audio_turn_fallback),
+        ("audio_turn_threshold", audio_turn_threshold),
+    ):
+        if key in filtered:
+            value = sanitize(filtered[key])
+            if value is None:
+                filtered.pop(key)
+            else:
+                filtered[key] = value
     # Custom (non-catalog) selections skip hydration, so the raw client value would
     # reach ``normalize_lang_code`` in the pipeline. Keep only usable strings.
     raw_tts_language_code = filtered.get("tts_language_code")

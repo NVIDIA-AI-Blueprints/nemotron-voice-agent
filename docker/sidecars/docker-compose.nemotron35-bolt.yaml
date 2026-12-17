@@ -4,6 +4,10 @@
 # no NIM exists for this model, so there is no */server service.
 services:
   nemotron-35-bolt-vllm:
+    depends_on:
+      dialog-dcn:
+        condition: service_healthy
+        required: false
     profiles:
       - nemotron-35-bolt-single-gpu
     image: vllm/vllm-openai:v0.32.0

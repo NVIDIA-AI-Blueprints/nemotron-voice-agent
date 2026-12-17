@@ -48,6 +48,7 @@ class ExampleEntry(TypedDict):
 
     label: str
     services: dict[str, list[str]]
+    optional_services: list[str]
     settings: dict[str, dict[str, dict[str, Any]]]
     categories: dict[str, str]
     capabilities: list[str]
@@ -141,6 +142,8 @@ def _resolve_service_defaults(example: EnrichedExample) -> dict[str, list[dict]]
             None,
         )
         if found is None:
+            if slot in example["optional_services"]:
+                continue
             recipe = service_recipe()
             hint = (
                 " Start the self-hosted sidecars, set SERVICE_RECIPE, or set a real NVIDIA_API_KEY for NVIDIA Cloud."
@@ -345,6 +348,14 @@ def _optional_hook(example_id: str, entry: dict, name: str) -> str | None:
     return spec
 
 
+def _parse_optional_services(example_id: str, entry: dict, services: dict[str, list[str]]) -> list[str]:
+    optional = _parse_str_list(example_id, "optional_services", entry.get("optional_services", []))
+    unknown = [slot for slot in optional if slot not in services]
+    if unknown:
+        raise RuntimeError(f"Example {example_id!r} optional_services must reference slots in services: {unknown}")
+    return optional
+
+
 def _parse_example(example_id: str, entry: Any) -> ExampleEntry:
     if not isinstance(entry, dict):
         raise RuntimeError(f"Example {example_id!r} must be a mapping")
@@ -359,6 +370,7 @@ def _parse_example(example_id: str, entry: Any) -> ExampleEntry:
     return {
         "label": label,
         "services": services,
+        "optional_services": _parse_optional_services(example_id, entry, services),
         "settings": _parse_settings(example_id, entry, services),
         "categories": _parse_categories(example_id, entry, services),
         "capabilities": _parse_str_list(example_id, "capabilities", entry.get("capabilities", [])),
@@ -461,7 +473,14 @@ def visible_transports() -> tuple[str, ...]:
 
 def _lookup_by_key(key: str) -> EnrichedExample:
     """Return the registry entry for example id ``key`` with ``id`` and wire ``key`` set; raises on miss."""
-    return {**EXAMPLES[key], "id": key, "key": key}
+    example: EnrichedExample = {**EXAMPLES[key], "id": key, "key": key}
+    disabled = {slot.strip() for slot in os.getenv("DISABLED_SERVICE_SLOTS", "").split(",") if slot.strip()} & set(
+        example["optional_services"]
+    )
+    if disabled:
+        example["services"] = {slot: keys for slot, keys in example["services"].items() if slot not in disabled}
+        example["optional_services"] = [slot for slot in example["optional_services"] if slot not in disabled]
+    return example
 
 
 def find(value: str = "", *, ignore_lock: bool = False) -> EnrichedExample:

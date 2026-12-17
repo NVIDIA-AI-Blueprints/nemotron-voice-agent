@@ -3,6 +3,7 @@
 
 import { useApp } from "../context/useApp";
 import { useConnectionState } from "../hooks/useConnectionState";
+import { AudioDecisionsPanel } from "./AudioDecisionsPanel";
 import { CollapsibleCard } from "./CollapsibleCard";
 import { StatusSection } from "./status-panel/StatusSection";
 import { SessionSection } from "./status-panel/SessionSection";
@@ -45,6 +46,8 @@ export function Sidebar() {
           </CollapsibleCard>
 
           {currentSessionId && <SubagentsPanel key={currentSessionId} />}
+
+          {currentSessionId && <AudioDecisionsPanel key={currentSessionId} />}
 
           {canUseWebcam && currentSessionId && (
             <CollapsibleCard

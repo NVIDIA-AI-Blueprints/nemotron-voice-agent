@@ -384,6 +384,8 @@ export function ServicesPanel() {
     llms, llmsLoading, selectedLLMId, selectLLM, addLLM,
     asrServices, asrLoading, selectedASRId, selectASR, addASR, updateASR, removeASR,
     ttsServices, ttsLoading, selectedTTSId, selectTTS, addTTS, updateTTS, removeTTS,
+    audioDecisionServices, audioDecisionsLoading, selectedAudioDecisionId,
+    selectAudioDecision, addAudioDecision, updateAudioDecision, removeAudioDecision,
     serviceSettings, setServiceSetting, streamingInput, setStreamingInput,
   } = useApp();
 
@@ -393,6 +395,7 @@ export function ServicesPanel() {
   const [addingLLM, setAddingLLM] = useState(false);
   const [addingASR, setAddingASR] = useState(false);
   const [addingTTS, setAddingTTS] = useState(false);
+  const [addingAudioDecision, setAddingAudioDecision] = useState(false);
   const [expandedCard, setExpandedCard] = useState("");
 
   const slotList = selectedExample?.slots ?? [];
@@ -456,6 +459,9 @@ export function ServicesPanel() {
   const ttsCards = groupByCatalogKey(ttsServices.filter((s) => s.builtIn), (s) => ({
     id: s.id, source: s.source, status: s.status, details: compact([s.server, s.voiceId && `voice: ${s.voiceId}`]), schema: s.settings,
   }));
+  const audioDecisionCards = groupByCatalogKey(audioDecisionServices.filter((s) => s.builtIn), (s) => ({
+    id: s.id, source: s.source, status: s.status, details: compact([s.server, s.model]), schema: s.settings,
+  }));
 
   const renderCatalogSection = (slot: string) => {
     const entries: ServiceEntry[] = catalog?.[slot] ?? [];
@@ -466,11 +472,11 @@ export function ServicesPanel() {
       details: compact([String(entry.server ?? entry.base_url ?? ""), String(entry.model ?? entry.model_id ?? "")]),
       schema: serviceSettingsSchema(entry),
     }));
+    if (cards.length === 0) return null;
     const activeId = entries.find((entry) => entry.selected === true)?.id ?? "";
     const title = `${slot.split("-").map((part) => (part.toUpperCase() === "LLM" ? "LLM" : part[0]?.toUpperCase() + part.slice(1))).join(" ")} Services`;
     return (
       <ServiceSection key={slot} title={title}>
-        {cards.length === 0 && <p style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>No services configured</p>}
         {renderCards(slot, cards, activeId)}
       </ServiceSection>
     );
@@ -562,6 +568,37 @@ export function ServicesPanel() {
                   key={svc.id} svc={svc} isActive={selectedTTSId === svc.id}
                   fields={[{ label: "Server", key: "server" }, { label: "Voice ID", key: "voiceId" }, { label: "Function ID", key: "functionId" }]}
                   onSelect={isLocked ? undefined : selectTTS} onUpdate={updateTTS} onRemove={removeTTS}
+                />
+              ))}
+            </CustomServicesGroup>
+          )}
+        </ServiceSection>
+      );
+    }
+
+    if (slot === "audio-decisions") {
+      const custom = audioDecisionServices.filter((s) => !s.builtIn);
+      return (
+        <ServiceSection key={slot} title="Audio Decisions Services" onAdd={() => setAddingAudioDecision(!addingAudioDecision)}>
+          {audioDecisionsLoading && <p style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>Loading...</p>}
+          {addingAudioDecision && (
+            <SimpleAddForm
+              fields={[
+                { label: "Server URL (e.g. http://audio-decisions:8610)", key: "server", required: true },
+                { label: "Backend (optional)", key: "backend" },
+              ]}
+              onAdd={(v) => { addAudioDecision(v.name, v.server, v.backend || undefined); setAddingAudioDecision(false); }}
+              onCancel={() => setAddingAudioDecision(false)}
+            />
+          )}
+          {renderCards(slot, audioDecisionCards, selectedAudioDecisionId, selectAudioDecision)}
+          {custom.length > 0 && (
+            <CustomServicesGroup>
+              {custom.map((svc) => (
+                <SimpleServiceRow
+                  key={svc.id} svc={svc} isActive={selectedAudioDecisionId === svc.id}
+                  fields={[{ label: "Server URL", key: "server" }, { label: "Backend", key: "backend" }]}
+                  onSelect={isLocked ? undefined : selectAudioDecision} onUpdate={updateAudioDecision} onRemove={removeAudioDecision}
                 />
               ))}
             </CustomServicesGroup>

@@ -51,9 +51,9 @@ This example runs with **Cloud**, **Server** (NIM), benchmark-only **Server Perf
    | Recipe profile | App service | Sidecars |
    | --- | --- | --- |
    | `generic-assistant` | `generic-assistant` | none (cloud NVCF) |
-   | `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
+   | `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service`, `dialog-dcn` |
    | `generic-assistant/server-perf` | `generic-assistant-server-perf` | `nvidia-llm-perf`, `nemotron-asr-streaming-english-perf`, `magpie-multilingual-tts-service-perf` |
-   | `generic-assistant/single-gpu` | `generic-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-asr`, `nemo-speech-tts` |
+   | `generic-assistant/single-gpu` | `generic-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-asr`, `nemo-speech-tts`, `dialog-dcn` |
    | `generic-assistant/dynamo` | `generic-assistant-dynamo` | `dynamo-frontend`, `dynamo-lightning-worker`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
    > The standard Lightning `server` deployment uses NIM's automatic compatible-profile selection. The `single-gpu` deployment uses its hardware-aware vLLM configuration. The four-GPU `server-perf` benchmark pins NVFP4 TP2 for Blackwell. On older hardware, change it to a compatible TP2 profile as described in [Configure LLM](../../../../../docs/how-to/configure-llm.md).
 
@@ -70,6 +70,14 @@ This example runs with **Cloud**, **Server** (NIM), benchmark-only **Server Perf
    ```
 
 For a host-native run, follow [Local Development Without Docker](../../../../../docs/01-getting-started.md#optional-local-development-without-docker).
+
+## Audio Decisions
+
+`generic-assistant/server` and `generic-assistant/single-gpu` start the audio decision service on GPU `0` without extra profiles. Cloud does not start it.
+
+- **Audio decisions** (`audio-decisions`, `dialog-dcn`, host port `8610`): By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. Switch audio decisions **Off** in the browser to disable both Dialog-DCN features.
+
+Allow extra VRAM for this service. Audio targets 13 GiB. This [memory target](../../../../../docs/how-to/configure-llm.md#generic-assistant-audio-decision-service) does not guarantee that the full recipe fits.
 
 ## Transcribe ASR
 

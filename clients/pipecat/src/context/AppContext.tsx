@@ -9,12 +9,13 @@ import {
   useRef,
   type ReactNode,
 } from "react";
-import { useDeployment, useDefaultLLMs, useDefaultPrompts, useDefaultASR, useDefaultTTS, useDefaultTools, usePromptLayout, type DeploymentOption, type LLMService, type Prompt, type PromptLayoutGroup, type ServiceSettingValues, type SimpleService, type Tool, type TransportOption, type TransportType } from "../api";
+import { useDeployment, useDefaultLLMs, useDefaultPrompts, useDefaultASR, useDefaultTTS, useDefaultAudioDecisions, useDefaultTools, usePromptLayout, type DeploymentOption, type LLMService, type Prompt, type PromptLayoutGroup, type ServiceSettingValues, type SimpleService, type Tool, type TransportOption, type TransportType } from "../api";
 import { isRecord, isSelectablePrompt, readLSArray, writeLSJson } from "../utils";
 import { AppContext } from "./app-context";
 
 const ASR_STORAGE = "nvidia-voice-agent-asr-custom";
 const TTS_STORAGE = "nvidia-voice-agent-tts-custom";
+const AUDIO_DECISIONS_STORAGE = "nvidia-voice-agent-audio-decisions-custom";
 const LLM_STORAGE = "nvidia-voice-agent-llm-custom";
 const PROMPT_STORAGE = "nvidia-voice-agent-prompts-custom";
 const PROMPT_OVERRIDE_STORAGE = "nvidia-voice-agent-prompt-overrides";
@@ -179,6 +180,15 @@ export interface AppState {
   removeTTS: (id: string) => void;
   selectedTTS: SimpleService | undefined;
 
+  audioDecisionServices: SimpleService[];
+  audioDecisionsLoading: boolean;
+  selectedAudioDecisionId: string;
+  selectAudioDecision: (id: string) => void;
+  addAudioDecision: (name: string, server: string, backend?: string) => SimpleService;
+  updateAudioDecision: (id: string, updates: Partial<Omit<SimpleService, "id" | "builtIn">>) => void;
+  removeAudioDecision: (id: string) => void;
+  selectedAudioDecision: SimpleService | undefined;
+
   selectedVoiceId: string;
   setSelectedVoiceId: (id: string) => void;
 
@@ -189,6 +199,16 @@ export interface AppState {
   /** Settings for speaker labels, applied when the next ASR stream opens. */
   speakerDiarizationEnabled: boolean;
   setSpeakerDiarizationEnabled: (enabled: boolean) => void;
+
+  /** Whether the audio decision model decides when the user's turn ends, applied when the next session starts. */
+  audioTurnDetectionEnabled: boolean;
+  setAudioTurnDetectionEnabled: (enabled: boolean) => void;
+  /** Seconds of silence after the model says the turn goes on that end it anyway, or ``off``. Undefined uses catalog default. */
+  audioTurnFallbackSecs: string | undefined;
+  setAudioTurnFallbackSecs: (secs: string) => void;
+  /** The model's probability from which the user's turn ends. Undefined uses catalog default. */
+  audioTurnThreshold: string | undefined;
+  setAudioTurnThreshold: (threshold: string) => void;
 
   prompts: Prompt[];
   promptsLoading: boolean;
@@ -330,6 +350,46 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   }, [selectedExample?.key, selectedExampleDefaultSessionLanguage]);
 
   const [speakerDiarizationEnabled, setSpeakerDiarizationEnabled] = useState(false);
+  const [audioTurnOverride, setAudioTurnDetectionEnabled] = useState<boolean>();
+  const [audioTurnFallbackSecs, setAudioTurnFallbackSecs] = useState<string>();
+  const [audioTurnThreshold, setAudioTurnThreshold] = useState<string>();
+
+  // --- Audio Decision Services state ---
+  const { data: defaultAudioDecisions = [], isLoading: audioDecisionsLoading } = useDefaultAudioDecisions(serviceCatalogKey);
+  const {
+    customItems: customAudioDecisions,
+    items: audioDecisionServices,
+    selectedId: effectiveSelectedAudioDecisionId,
+    select: selectAudioDecision,
+    persistCustom: persistAudioDecisions,
+    removeCustom: removeAudioDecision,
+    selected: selectedAudioDecision,
+  } = useManagedServiceCatalog<SimpleService>({
+    defaultItems: defaultAudioDecisions,
+    loading: audioDecisionsLoading,
+    customStorageKey: AUDIO_DECISIONS_STORAGE,
+    preferredBuiltInId: getDefaultServiceId(selectedExample, "audio-decisions"),
+  });
+  const audioTurnDetectionEnabled = selectedExample?.capabilities?.includes("audio_turns") === true
+    && !!selectedAudioDecision
+    && (!selectedAudioDecision.builtIn || selectedAudioDecision.status === "ready")
+    && (audioTurnOverride ?? selectedAudioDecision.builtIn);
+
+  const addAudioDecision = useCallback((name: string, server: string, backend?: string) => {
+    const svc: SimpleService = {
+      id: `custom-audio-decisions-${crypto.randomUUID()}`,
+      name,
+      server,
+      backend: backend || undefined,
+      builtIn: false,
+    };
+    persistAudioDecisions([...customAudioDecisions, svc]);
+    return svc;
+  }, [customAudioDecisions, persistAudioDecisions]);
+
+  const updateAudioDecision = useCallback((id: string, updates: Partial<Omit<SimpleService, "id" | "builtIn">>) => {
+    persistAudioDecisions(customAudioDecisions.map((s) => (s.id === id ? { ...s, ...updates } : s)));
+  }, [customAudioDecisions, persistAudioDecisions]);
 
   // --- TTS state ---
   const { data: defaultTTS = [], isLoading: ttsLoading } = useDefaultTTS(serviceCatalogKey);
@@ -455,8 +515,12 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     serviceSettings, setServiceSetting, streamingInput, setStreamingInput,
     asrServices, asrLoading, selectedASRId: effectiveSelectedASRId, selectASR, addASR, updateASR, removeASR, selectedASR,
     ttsServices, ttsLoading, selectedTTSId: effectiveSelectedTTSId, selectTTS, addTTS, updateTTS, removeTTS, selectedTTS,
+    audioDecisionServices, audioDecisionsLoading, selectedAudioDecisionId: effectiveSelectedAudioDecisionId,
+    selectAudioDecision, addAudioDecision, updateAudioDecision, removeAudioDecision, selectedAudioDecision,
     selectedVoiceId, setSelectedVoiceId,
     speakerDiarizationEnabled, setSpeakerDiarizationEnabled,
+    audioTurnDetectionEnabled, setAudioTurnDetectionEnabled, audioTurnFallbackSecs, setAudioTurnFallbackSecs,
+    audioTurnThreshold, setAudioTurnThreshold,
     selectedSessionLanguage, setSelectedSessionLanguage,
     prompts, promptsLoading, promptLayout, promptOverrides, promptEditsStatus, setPromptOverride,
     selectedPromptKey: effectiveSelectedPromptKey, selectPrompt: setSelectedPromptKey, addPrompt, updatePrompt, removePrompt, selectedPrompt,
@@ -466,7 +530,11 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
        serviceSettings, setServiceSetting, streamingInput, setStreamingInput,
        asrServices, asrLoading, effectiveSelectedASRId, selectASR, addASR, updateASR, removeASR, selectedASR,
        ttsServices, ttsLoading, effectiveSelectedTTSId, selectTTS, addTTS, updateTTS, removeTTS, selectedTTS,
+       audioDecisionServices, audioDecisionsLoading, effectiveSelectedAudioDecisionId,
+       selectAudioDecision, addAudioDecision, updateAudioDecision, removeAudioDecision, selectedAudioDecision,
        speakerDiarizationEnabled, setSpeakerDiarizationEnabled,
+       audioTurnDetectionEnabled, setAudioTurnDetectionEnabled, audioTurnFallbackSecs, setAudioTurnFallbackSecs,
+       audioTurnThreshold, setAudioTurnThreshold,
        selectedVoiceId, selectedSessionLanguage, setSelectedSessionLanguage,
        prompts, promptsLoading, promptLayout, promptOverrides, promptEditsStatus, setPromptOverride,
        effectiveSelectedPromptKey, addPrompt, updatePrompt, removePrompt, selectedPrompt,

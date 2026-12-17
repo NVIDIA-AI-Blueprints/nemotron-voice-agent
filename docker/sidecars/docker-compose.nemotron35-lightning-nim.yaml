@@ -32,6 +32,10 @@ x-nim-llm-env: &nim-llm-env
 services:
   nvidia-llm:
     <<: *nim-llm
+    depends_on:
+      dialog-dcn:
+        condition: service_healthy
+        required: false
     profiles:
       - generic-assistant/server
       - multilingual-assistant/server
