@@ -35,7 +35,7 @@ from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.processors.frameworks.rtvi.observer import RTVIFunctionCallReportLevel, RTVIObserverParams
 from pipecat.runner.types import RunnerArguments
 from pipecat.services.nvidia.llm import NvidiaLLMService, NvidiaLLMSettings
-from pipecat.services.nvidia.stt import NvidiaSTTService, NvidiaSTTSettings
+from pipecat.services.nvidia.stt import NvidiaSTTSettings
 from pipecat.services.nvidia.tts import NvidiaTTSService, NvidiaTTSSettings
 from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy, VADUserTurnStartStrategy
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
@@ -80,6 +80,7 @@ from nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm import (
     NvidiaStreamingLLMService,
     StreamingLLMUserAggregator,
 )
+from nemotron_voice_agent.pipecat.shared.nvidia_stt_isolated import IsolatedNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.nvidia_transcribe_stt import NvidiaTranscribeSTTService
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     apply_pinned_prompt_summary,
@@ -93,6 +94,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     turn_taking_latency_secs,
     with_realtime_observers,
 )
+from nemotron_voice_agent.pipecat.shared.session_setup_cache import SharedSslClientMixin
 from nemotron_voice_agent.pipecat.shared.speaker import (
     SpeakerDiarizationProcessor,
     finalized_turn_payloads,
@@ -132,11 +134,11 @@ AUDIO_EMOTION_GUIDANCE = (
 )
 
 
-class AddressedNvidiaLLMService(AddressedReplyMixin, NvidiaLLMService):
+class AddressedNvidiaLLMService(SharedSslClientMixin, AddressedReplyMixin, NvidiaLLMService):
     """NvidiaLLMService that asks spoken turns for the multi-speaker JSON reply."""
 
 
-class AddressedNvidiaStreamingLLMService(AddressedReplyMixin, NvidiaStreamingLLMService):
+class AddressedNvidiaStreamingLLMService(SharedSslClientMixin, AddressedReplyMixin, NvidiaStreamingLLMService):
     """NvidiaStreamingLLMService that asks spoken turns for the multi-speaker JSON reply."""
 
 
@@ -216,7 +218,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             ),
         )
     else:
-        stt = NvidiaSTTService(**asr_kwargs, stop_history=320)
+        stt = IsolatedNvidiaSTTService(**asr_kwargs, stop_history=320)
     logger.info(
         f"ASR: server={asr_server}, ssl={asr_ssl}, function_id={asr_function_id or '(default)'}, "
         f"language={asr_language_code or '(default)'}, punctuation={asr_automatic_punctuation}"

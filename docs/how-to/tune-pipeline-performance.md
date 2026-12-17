@@ -6,6 +6,7 @@ This section covers pipeline configurations for optimizing the performance and u
 - [Chat History Limit](#chat-history-limit)
 - [Audio Output Buffering](#audio-output-buffering)
 - [Uvicorn Worker Scaling](#uvicorn-worker-scaling)
+- [ASR Stream Capacity and Input Batching](#asr-stream-capacity-and-input-batching)
 - [Transport Selection](#transport-selection)
 
 ## Smart Turn Detection
@@ -110,6 +111,20 @@ Keep `UVICORN_WORKERS=1` for local development or a personal assistant. For clou
 With `UVICORN_WORKERS > 1` the browser UI works on both transports. `POST /api/session-config` returns an encrypted, short-lived ticket that carries the session config, and the browser presents it on `POST /api/offer` or `WS /api/ws?ticket=`, so any worker can start the session. Media uploads travel as chunked RTVI messages over the session's own connection, so the bytes reach the worker that runs the bot. No sticky routing or shared storage is needed.
 
 Across several replicas or hosts, set the same `SESSION_TICKET_SECRET` on every replica so they can redeem each other's tickets. With one host, the server generates the key before it starts the workers. A config too large to fit a ticket (about 6,000 characters once encrypted) is rejected with HTTP 413. A ticket is valid for 120 seconds and can start a session on any worker within that time, so a leaked ticket can still start a session until it expires. Each start gets its own session id, so redeeming a ticket twice does not share state between the two sessions. The WebRTC connection lives in the worker that accepted it. With several workers, a renegotiation such as an ICE restart can reach a different worker and fail with HTTP 400, and the client must then start a new session.
+
+### Balance sessions across workers
+
+With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the worker that wakes first takes the next connection, so a few workers can end up with most sessions and their event loops fall behind. The server therefore balances sessions itself: a worker takes a new connection only while it holds the fewest sessions of all live workers, so the first sessions go one per worker and the load then grows evenly. There is nothing to configure. It is active whenever `UVICORN_WORKERS > 1`, and it runs the server on the standard asyncio event loop instead of uvloop.
+
+### Connection setup cost
+
+Starting a session used to run work on the worker's event loop that is the same for every session: building a Silero VAD model session, building an SSL context for the LLM client, re-parsing the YAML catalogs, and importing the pipeline on a worker's first session. Each took tens to hundreds of milliseconds, during which the other sessions in that worker received no audio processing. The server now shares the VAD session and SSL context per process, caches parsed catalogs until the file changes, and warms each worker at start. WebSocket per-message compression is off, because raw PCM does not compress.
+
+## ASR Stream Capacity
+
+The Generic and Multilingual Assistants read each session's streaming ASR results on a dedicated `nva-asr-stream` thread pool in every `uvicorn` worker. Each active session holds one of those threads for its whole lifetime. Keeping them off the event loop's default executor stops a worker full of sessions from starving the service readiness checks that run before a WebSocket is accepted. Without that separation, a worker that already held 32 sessions could reject new connections with `Health check timed out` even though every model was healthy.
+
+Each worker admits at most 64 concurrent `/api/ws` sessions for these two examples. A worker at the limit refuses the connection with HTTP 503 before accepting it. Where the server cannot send an HTTP response, it accepts the socket and closes it at once with WebSocket code `1013` (try again later), so a load balancer can retry another replica. The limit is per `uvicorn` worker process; with `UVICORN_WORKERS=N`, the container admits up to `N` times this value. WebRTC sessions do not use this check.
 
 ## Transport Selection
 

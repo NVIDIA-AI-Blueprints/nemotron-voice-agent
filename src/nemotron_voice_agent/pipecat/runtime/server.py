@@ -88,6 +88,10 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     set_service_context,
 )
 from nemotron_voice_agent.pipecat.runtime.webcam_frame_store import webcam_client_config
+from nemotron_voice_agent.pipecat.shared.nvidia_stt_isolated import (
+    get_asr_stream_slots,
+    reject_at_capacity,
+)
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     PIPELINE_AUDIO_IN_SAMPLE_RATE,
     PIPELINE_AUDIO_OUT_SAMPLE_RATE,
@@ -98,8 +102,15 @@ from nemotron_voice_agent.pipecat.shared.prewarm import (
     prewarm_tts,
     warmup_tts_synthesis,
 )
+from nemotron_voice_agent.pipecat.shared.session_setup_cache import warm_worker
 from nemotron_voice_agent.pipecat.shared.speaker import speaker_diarization_requested
 from nemotron_voice_agent.pipecat.shared.subagents import load_subagent_registry
+from nemotron_voice_agent.pipecat.shared.worker_balance import (
+    BalanceMiddleware,
+    WorkerBalancer,
+    balancing_enabled,
+    start_balancer,
+)
 
 CLIENT_DIST = REPO_ROOT / "clients" / "pipecat" / "dist"
 _CONNECT_PREWARM_TIMEOUT_SECS = parse_env_int("CONNECT_PREWARM_TIMEOUT_SECS", 45)
@@ -110,6 +121,9 @@ _TURN_LISTEN_PORT = 3478
 # Each LLM slot: the session field that holds its base URL, and its name in readiness messages.
 _LLM_SLOTS = {"llm": ("base_url", "LLM"), "thinker-llm": ("thinker_base_url", "Thinker LLM")}
 _INDEX_NO_CACHE_HEADERS = {"Cache-Control": "no-store"}
+# Examples whose pipelines read ASR through ``IsolatedNvidiaSTTService``; only their sessions hold a per-worker ASR
+# stream slot. Examples that declare ASR but keep the stock service (Frontend/Backend Live) are not capped.
+_ASR_STREAM_LIMITED_EXAMPLES = frozenset({"generic-assistant", "multilingual-assistant"})
 
 
 _TRANSPORT_OPTIONS: tuple[dict[str, str], ...] = (
@@ -150,7 +164,7 @@ def _parse_min_int(value: str, minimum: int = 1) -> int:
 
 def _run_single_worker(args: argparse.Namespace, app: FastAPI, ssl_kwargs: dict) -> None:
     """Run uvicorn with a pre-built app instance."""
-    uvicorn.run(app, host=args.host, port=args.port, **ssl_kwargs)
+    uvicorn.run(app, host=args.host, port=args.port, ws_per_message_deflate=False, **ssl_kwargs)
 
 
 def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) -> None:
@@ -162,6 +176,10 @@ def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) 
         port=args.port,
         workers=workers,
         factory=True,
+        # Worker balancing pauses accepting through asyncio's selector, which uvloop does not expose.
+        loop="asyncio" if balancing_enabled(workers) else "auto",
+        # Raw PCM does not compress, and deflating every audio frame costs CPU on the event loop.
+        ws_per_message_deflate=False,
         **ssl_kwargs,
     )
 
@@ -735,13 +753,22 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
     )
 
     handler = SmallWebRTCRequestHandler(host=host)
+    workers = parse_env_int("UVICORN_WORKERS", 1, min_value=1)
+    worker_balancer: dict[str, WorkerBalancer] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        await warm_worker([lambda: examples_registry.resolve_bot(selected_example)])
+        if balancing_enabled(workers):
+            worker_balancer["balancer"] = await start_balancer(workers)
         yield
+        if "balancer" in worker_balancer:
+            await worker_balancer["balancer"].stop()
         await handler.close()
 
     app = FastAPI(lifespan=lifespan)
+    if balancing_enabled(workers):
+        app.add_middleware(BalanceMiddleware, balancer_ref=lambda: worker_balancer.get("balancer"))
 
     app.add_middleware(
         CORSMiddleware,
@@ -897,32 +924,43 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
             return
         with logger.contextualize(stream_id=session_id or "-"):
             example = _resolve_example(config)
-            if not session_id:
-                try:
-                    await _ensure_services_ready_for_connection(config, example)
-                except RuntimeError as exc:
-                    logger.warning(f"Rejecting WebSocket start during service readiness check: {exc}")
-                    await websocket.close(code=1011, reason=str(exc))
-                    return
-
-            await websocket.accept()
-            selected = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
-            bot_fn = examples_registry.resolve_bot(selected)
-            _bind_example_context_by_key(example["key"])
-
-            runner_args = SimpleNamespace(
-                websocket=websocket,
-                body={**config, "session_id": session_id},
-                handle_sigint=False,
-                pipeline_idle_timeout_secs=parse_env_int("PIPELINE_IDLE_TIMEOUT_SECS", 600, min_value=300),
-            )
+            asr_slots = get_asr_stream_slots() if example.get("key") in _ASR_STREAM_LIMITED_EXAMPLES else None
+            if asr_slots is not None and not asr_slots.try_acquire():
+                await reject_at_capacity(websocket, asr_slots)
+                return
             try:
-                await bot_fn(runner_args)
-            except Exception as e:
-                logger.error(f"WebSocket session error: {e}")
+                await _serve_websocket(websocket, session_id, config, example)
             finally:
-                with contextlib.suppress(Exception):
-                    await websocket.close()
+                if asr_slots is not None:
+                    asr_slots.release()
+
+    async def _serve_websocket(websocket: WebSocket, session_id: str, config: dict, example: dict) -> None:
+        if not session_id:
+            try:
+                await _ensure_services_ready_for_connection(config, example)
+            except RuntimeError as exc:
+                logger.warning(f"Rejecting WebSocket start during service readiness check: {exc}")
+                await websocket.close(code=1011, reason=str(exc))
+                return
+
+        await websocket.accept()
+        selected = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
+        bot_fn = examples_registry.resolve_bot(selected)
+        _bind_example_context_by_key(example["key"])
+
+        runner_args = SimpleNamespace(
+            websocket=websocket,
+            body={**config, "session_id": session_id},
+            handle_sigint=False,
+            pipeline_idle_timeout_secs=parse_env_int("PIPELINE_IDLE_TIMEOUT_SECS", 600, min_value=300),
+        )
+        try:
+            await bot_fn(runner_args)
+        except Exception as e:
+            logger.error(f"WebSocket session error: {e}")
+        finally:
+            with contextlib.suppress(Exception):
+                await websocket.close()
 
     # ---- OpenAI Realtime–shaped JSON WebSocket ----
 

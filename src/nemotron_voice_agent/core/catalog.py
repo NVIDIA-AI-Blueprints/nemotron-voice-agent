@@ -3,6 +3,7 @@
 
 """The service catalog, `services.yaml`: its recipes, its NVIDIA Cloud endpoints, and its cloud entries."""
 
+import copy
 from pathlib import Path
 
 import yaml
@@ -16,13 +17,28 @@ SELF_HOSTED_RECIPES: tuple[str, ...] = ("server", "single-gpu")
 RECIPES: tuple[str, ...] = ("cloud", *SELF_HOSTED_RECIPES)
 
 
+# Parsed YAML keyed by (path, mtime_ns, size). Every WebSocket start reads several catalogs, and parsing them
+# with the pure-Python YAML loader blocks the event loop for tens of milliseconds, so a busy worker would stall
+# the audio of its other sessions. An edited file changes its key, so it is still re-read.
+_YAML_CACHE: dict[tuple[str, int, int], dict] = {}
+_YAML_CACHE_MAX = 64
+
+
 def load_yaml_file(filepath: Path, *, required: bool = False) -> dict:
     """Load and return the contents of a YAML file as a dict.
 
     Returns an empty dict if the file is absent, unreadable, malformed, or
     the parsed value is not a mapping. With ``required``, raises
-    ``RuntimeError`` in those cases instead.
+    ``RuntimeError`` in those cases instead. The parsed mapping is cached until the file changes;
+    callers get their own deep copy and may modify it.
     """
+    try:
+        stat = filepath.stat()
+        key = (str(filepath), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None and key in _YAML_CACHE:
+        return copy.deepcopy(_YAML_CACHE[key])
     try:
         data = yaml.safe_load(filepath.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -32,6 +48,11 @@ def load_yaml_file(filepath: Path, *, required: bool = False) -> dict:
             logger.warning(f"Failed to load YAML from {filepath}: {exc}")
         return {}
     if isinstance(data, dict):
+        if key is not None:
+            if len(_YAML_CACHE) >= _YAML_CACHE_MAX:
+                _YAML_CACHE.clear()
+            _YAML_CACHE[key] = data
+            return copy.deepcopy(data)
         return data
     if required:
         raise RuntimeError(f"YAML root must be a mapping: {filepath}")
