@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from loguru import logger
@@ -93,12 +94,16 @@ class RealtimeLifecycleObserver(BaseObserver):
         emit: EmitFn,
         conversation: ConversationState,
         max_frames: int = 4096,
+        flush_output_audio: Callable[[], Awaitable[None]] | None = None,
+        discard_output_audio: Callable[[], Awaitable[None]] | None = None,
         **kwargs: Any,
     ) -> None:
         """Create an observer bound to shared conversation state + emit callback."""
         super().__init__(**kwargs)
         self._emit_fn = emit
         self._conversation = conversation
+        self._flush_output_audio = flush_output_audio
+        self._discard_output_audio = discard_output_audio
         self._processed_frames: set[int] = set()
         self._frame_history: deque[int] = deque(maxlen=max_frames)
         self._processed_metric_frames: set[int] = set()
@@ -469,6 +474,20 @@ class RealtimeLifecycleObserver(BaseObserver):
             )
         )
 
+    async def _settle_output_audio(self, status: str) -> None:
+        """Flush (completed) or discard (any other status) the downlink resampler tail.
+
+        A failure here must never stop ``response.done`` from reaching the client,
+        so it is logged and swallowed.
+        """
+        hook = self._flush_output_audio if status == "completed" else self._discard_output_audio
+        if hook is None:
+            return
+        try:
+            await hook()
+        except Exception:
+            logger.exception(f"Realtime downlink audio {'flush' if status == 'completed' else 'discard'} failed")
+
     async def _finish_response(self, *, status: str) -> None:
         if self._conversation.response_status != "in_progress":
             self._llm_text_buffer = ""
@@ -483,6 +502,8 @@ class RealtimeLifecycleObserver(BaseObserver):
         if not self._bot_transcript_from_tts and buffer and not self._conversation.assistant_transcript:
             self._conversation.append_assistant_transcript(buffer)
             await self._emit_transcript_delta(buffer)
+
+        await self._settle_output_audio(status)
 
         await finish_response(
             self._conversation,

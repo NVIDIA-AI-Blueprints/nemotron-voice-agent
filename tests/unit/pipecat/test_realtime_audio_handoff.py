@@ -8,11 +8,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import unittest
+from array import array
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from pipecat.frames.frames import InputAudioRawFrame, OutputAudioRawFrame, TTSStoppedFrame
+from pipecat.frames.frames import InputAudioRawFrame, InterruptionFrame, OutputAudioRawFrame, TTSStoppedFrame
 from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.transports.base_output import BaseOutputTransport
@@ -32,6 +34,39 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.gateway import handl
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import RealtimeLifecycleObserver
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
 from tests.unit.pipecat.realtime_helpers import FakeWebSocket
+
+
+def _tone(samples: int, *, start: int = 0, rate: int = 16000, amplitude: int = 12000) -> bytes:
+    """Return a 440 Hz mono PCM16 test tone."""
+    data = array("h", (int(amplitude * math.sin(2 * math.pi * 440 * (start + i) / rate)) for i in range(samples)))
+    return data.tobytes()
+
+
+def _peak(pcm: bytes) -> int:
+    """Return the loudest absolute sample in PCM16 bytes."""
+    data = array("h")
+    data.frombytes(pcm)
+    return max((abs(v) for v in data), default=0)
+
+
+def _make_serializer() -> tuple[RealtimeFrameSerializer, list[dict[str, Any]]]:
+    """Return a 24 kHz client serializer at the 16 kHz pipeline rate, plus its emitted events."""
+    emitted: list[dict[str, Any]] = []
+
+    async def emit(event: dict[str, Any]) -> None:
+        emitted.append(event)
+
+    ser = RealtimeFrameSerializer(
+        session_view={
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": 24000}},
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}},
+            }
+        }
+    )
+    ser.set_emit(emit)
+    ser._pipeline_rate = 16000
+    return ser, emitted
 
 
 class AudioHelperTests(unittest.IsolatedAsyncioTestCase):
@@ -68,6 +103,26 @@ class AudioHelperTests(unittest.IsolatedAsyncioTestCase):
         resampler.reset()
         self.assertIsNot(resampler._uplink, uplink_before)
         self.assertIsNot(resampler._downlink, downlink_before)
+
+    async def test_downlink_flush_returns_the_held_tail(self) -> None:
+        # Real resampler: 3 chunks of 200 ms at 16 kHz -> 24 kHz. The filter delays the
+        # audio, so flush must return a non-empty tail that completes the stream.
+        resampler = AudioResampler()
+        sent = 0
+        for index in range(3):
+            out = await resampler.from_pipeline(_tone(3200, start=index * 3200), 24000, pipeline_rate=16000)
+            sent += len(out) // 2
+        tail = await resampler.flush_downlink()
+        self.assertGreater(len(tail), 0)
+        self.assertGreaterEqual(sent + len(tail) // 2, 14400)
+
+    async def test_downlink_reset_drops_the_held_tail(self) -> None:
+        # Real resampler: after a loud chunk and a reset, silence must come out as silence.
+        resampler = AudioResampler()
+        await resampler.from_pipeline(_tone(3200), 24000, pipeline_rate=16000)
+        await resampler.reset_downlink()
+        out = await resampler.from_pipeline(bytes(640), 24000, pipeline_rate=16000)
+        self.assertEqual(_peak(out), 0)
 
 
 class SerializerAudioTests(unittest.IsolatedAsyncioTestCase):
@@ -622,6 +677,108 @@ class SerializerAudioTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(emitted[-1]["error"]["code"], "invalid_audio")
+
+    async def test_flush_output_audio_emits_tail_before_completed_done(self) -> None:
+        emitted: list[dict[str, Any]] = []
+
+        async def emit(event: dict[str, Any]) -> None:
+            emitted.append(event)
+
+        ser = RealtimeFrameSerializer(
+            session_view={
+                "audio": {
+                    "input": {"format": {"type": "audio/pcm", "rate": 24000}},
+                    "output": {"format": {"type": "audio/pcm", "rate": 24000}},
+                }
+            }
+        )
+        ser.set_emit(emit)
+        ser._pipeline_rate = 16000
+        ser.conversation.begin_response()
+
+        observer = RealtimeLifecycleObserver(
+            emit=emit,
+            conversation=ser.conversation,
+            flush_output_audio=ser.flush_output_audio,
+            discard_output_audio=ser.discard_output_audio,
+        )
+
+        pcm = _tone(3200)  # 200 ms at 16 kHz, the gateway's pipeline rate
+        await ser.serialize(OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        before_flush = [e for e in emitted if e["type"] == "response.output_audio.delta"]
+        self.assertEqual(len(before_flush), 1)
+
+        output_transport = MagicMock(spec=BaseOutputTransport)
+        await observer.on_push_frame(
+            FramePushed(
+                source=output_transport,
+                destination=MagicMock(),
+                frame=TTSStoppedFrame(),
+                direction=FrameDirection.DOWNSTREAM,
+                timestamp=0,
+            )
+        )
+        types = [e["type"] for e in emitted]
+        audio_deltas = [e for e in emitted if e["type"] == "response.output_audio.delta"]
+        self.assertGreaterEqual(len(audio_deltas), 2)
+        self.assertLess(types.index("response.output_audio.delta"), types.index("response.done"))
+        self.assertEqual(types[-1], "response.done")
+
+    async def test_output_audio_without_active_response_does_not_touch_resampler(self) -> None:
+        ser, _emitted = _make_serializer()
+        with patch.object(ser._resampler, "from_pipeline", new=AsyncMock(return_value=b"\x01\x02")) as from_pipeline:
+            await ser.serialize(OutputAudioRawFrame(audio=_tone(160), sample_rate=16000, num_channels=1))
+        from_pipeline.assert_not_awaited()
+
+    async def test_interruption_frame_resets_downlink_resampler(self) -> None:
+        ser, _emitted = _make_serializer()
+        with patch.object(ser._resampler, "reset_downlink", new=AsyncMock()) as reset_downlink:
+            await ser.serialize(InterruptionFrame())
+        reset_downlink.assert_awaited_once_with()
+
+    async def test_response_cancel_resets_downlink_resampler(self) -> None:
+        ser, _emitted = _make_serializer()
+        ser.conversation.begin_response()
+        with patch.object(ser._resampler, "reset_downlink", new=AsyncMock()) as reset_downlink:
+            await ser.deserialize(json.dumps({"type": "response.cancel"}))
+        reset_downlink.assert_awaited_once_with()
+
+    async def test_completed_finish_flushes_and_does_not_discard(self) -> None:
+        ser, emitted = _make_serializer()
+        flush, discard = AsyncMock(), AsyncMock()
+        observer = RealtimeLifecycleObserver(
+            emit=ser.emit, conversation=ser.conversation, flush_output_audio=flush, discard_output_audio=discard
+        )
+        ser.conversation.begin_response()
+        await observer._finish_response(status="completed")
+        flush.assert_awaited_once_with()
+        discard.assert_not_awaited()
+        self.assertEqual(emitted[-1]["type"], "response.done")
+
+    async def test_non_completed_finish_discards_and_does_not_flush(self) -> None:
+        for status in ("cancelled", "failed"):
+            with self.subTest(status=status):
+                ser, emitted = _make_serializer()
+                flush, discard = AsyncMock(), AsyncMock()
+                observer = RealtimeLifecycleObserver(
+                    emit=ser.emit, conversation=ser.conversation, flush_output_audio=flush, discard_output_audio=discard
+                )
+                ser.conversation.begin_response()
+                await observer._finish_response(status=status)
+                discard.assert_awaited_once_with()
+                flush.assert_not_awaited()
+                self.assertEqual(emitted[-1]["type"], "response.done")
+                self.assertEqual(emitted[-1]["response"]["status"], status)
+
+    async def test_failed_flush_still_emits_response_done(self) -> None:
+        ser, emitted = _make_serializer()
+        flush = AsyncMock(side_effect=RuntimeError("resampler broke"))
+        observer = RealtimeLifecycleObserver(emit=ser.emit, conversation=ser.conversation, flush_output_audio=flush)
+        ser.conversation.begin_response()
+        await observer._finish_response(status="completed")
+        flush.assert_awaited_once_with()
+        self.assertEqual(emitted[-1]["type"], "response.done")
+        self.assertEqual(emitted[-1]["response"]["status"], "completed")
 
 
 class GatewayHandoffTests(unittest.IsolatedAsyncioTestCase):

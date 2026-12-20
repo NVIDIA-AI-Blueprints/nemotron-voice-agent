@@ -189,6 +189,14 @@ class AudioResampler:
         self._uplink = create_stream_resampler()
         self._downlink = create_stream_resampler()
 
+    async def flush_downlink(self) -> bytes:
+        """Flush buffered downlink filter tail at normal response end and reset stream."""
+        return await self._downlink.flush()
+
+    async def reset_downlink(self) -> None:
+        """Discard any buffered downlink filter tail (e.g. on interruption/cancel)."""
+        await self._downlink.reset()
+
     async def to_pipeline(
         self,
         pcm: bytes,
