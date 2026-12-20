@@ -96,6 +96,8 @@ If you ask for time, speech pauses while backend work continues. The assistant c
 
 The Writer can present ready results while other work continues. If you interrupt, the assistant handles your new request before resuming any unfinished reply that still applies. When the backend accepts an update to the same work, the frontend holds earlier unplayed replies for that work. The Writer can refer to the earlier wording when it presents the updated result.
 
+Set `frontend.cascade.tts_preroll_ms` to buffer generated audio before playback starts. The default is 0 ms.
+
 Set `TTS_STOP_FRAME_TIMEOUT_S` to adjust how long the TTS service waits for audio before closing an idle synthesis context. The default is 30 s, with a minimum of 5 s. This setting applies to the browser bot and Live API sessions.
 
 The frontend can speak a progress update when the backend sends a new progress note. Set `frontend.cascade.delegation.progress_after_seconds` to change the initial delay of 8 seconds or to `null` to disable automatic progress updates.

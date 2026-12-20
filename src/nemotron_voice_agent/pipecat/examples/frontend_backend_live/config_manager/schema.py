@@ -96,7 +96,7 @@ class LiveConfig(StrictModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     speech: SpeechConfig = Field(default_factory=SpeechConfig)
     # Reply audio held before playback starts, so uneven TTS chunks do not stall it; 0: off.
-    tts_preroll_ms: Annotated[int, Field(strict=True, ge=0, le=2000)] = 300
+    tts_preroll_ms: Annotated[int, Field(strict=True, ge=0, le=2000)] = 0
     # The root hands these two over from the core's ``delegation`` block.
     display_label: Name = "delegation_core"
     client_tool_timeout_seconds: Seconds | None = None

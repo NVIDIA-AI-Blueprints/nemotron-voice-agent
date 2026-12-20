@@ -50,18 +50,20 @@ _WEBSOCKET_OUTPUTS = {
 }
 
 
-def playback_output(transport: BaseTransport) -> FrameProcessor:
+def playback_output(transport: BaseTransport, *, serializer_writes_audio: bool = False) -> FrameProcessor:
     """Install playback-aware transport components before setup.
 
-    Pipecat constructs the output and WebSocket client inside the transport.
+    Keep Pipecat's original client when the serializer reports its own audio writes.
     """
     output = transport.output()
     if isinstance(transport, SmallWebRTCTransport) and type(output) is SmallWebRTCOutputTransport:
         transport._output = _WebRTCOutput(transport._client, transport._params, name=transport._output_name)
     elif isinstance(transport, FastAPIWebsocketTransport) and (output_type := _WEBSOCKET_OUTPUTS.get(type(output))):
-        client = _WebSocketClient(
-            transport._client._websocket, transport._callbacks, ws_close_timeout=transport._params.ws_close_timeout
-        )
-        transport._client = transport.input()._client = client
+        client = transport._client
+        if not serializer_writes_audio:
+            client = _WebSocketClient(
+                client._websocket, transport._callbacks, ws_close_timeout=transport._params.ws_close_timeout
+            )
+            transport._client = transport.input()._client = client
         transport._output = output_type(transport, client, transport._params, name=transport._output_name)
     return transport.output()

@@ -31,7 +31,11 @@ from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.transports.base_output import BaseOutputTransport
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
+from pipecat.transports.websocket.fastapi import (
+    FastAPIWebsocketClient,
+    FastAPIWebsocketParams,
+    FastAPIWebsocketTransport,
+)
 
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import LIVE_AUDIO_IN_RATE
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.bridge import (
@@ -130,6 +134,22 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await output.write_audio_frame(reply(100)))
             send.assert_not_awaited()
             report.assert_not_awaited()
+
+    async def test_live_websocket_keeps_the_native_client_and_reports_gateway_write_failure(self):
+        port, probe = RecordingPort(), Probe()
+        built = edges(port=port, connection=None)
+        output = built.outputs[0]
+        client = built.inputs[0]._client
+        self.assertIs(type(client), FastAPIWebsocketClient)
+        self.assertIs(output._client, client)
+
+        with patch.object(port, "send_output_audio", new_callable=AsyncMock) as send:
+            send.side_effect = [True, False]
+            await run_frames([output, probe], [TTSStartedFrame(), reply(100), reply(100), TTSStoppedFrame()])
+
+        self.assertEqual(send.await_count, 2)
+        self.assertEqual([frame.audio for frame in probe.of(OutputAudioRawFrame)], [tone(100)])
+        self.assertEqual(len(probe.of(AudioWriteGap)), 1)
 
     async def test_a_22050_hz_reply_reaches_the_wire_rate_whole(self):
         for audio_format in (AudioFormat(), AudioFormat(rate=16000)):

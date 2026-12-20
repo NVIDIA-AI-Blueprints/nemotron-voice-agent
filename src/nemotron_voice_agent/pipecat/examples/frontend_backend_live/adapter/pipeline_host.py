@@ -96,7 +96,8 @@ class WebSocketEdges:
                 serializer=serializer,
             ),
         )
-        return [websocket.input()], [playback_output(websocket), LiveWebSocketSilence(session, serializer)]
+        output = playback_output(websocket, serializer_writes_audio=True)
+        return [websocket.input()], [output, LiveWebSocketSilence(session, serializer)]
 
 
 MEDIA_EDGES: dict[str, type[MediaEdges]] = {"webrtc": WebRtcEdges, "websocket": WebSocketEdges}
