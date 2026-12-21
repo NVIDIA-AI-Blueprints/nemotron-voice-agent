@@ -47,6 +47,7 @@ import inspect
 import os
 import secrets
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,6 +108,7 @@ from nemotron_voice_agent.pipecat.shared.speaker import speaker_diarization_requ
 from nemotron_voice_agent.pipecat.shared.subagents import load_subagent_registry
 
 CLIENT_DIST = REPO_ROOT / "clients" / "pipecat" / "dist"
+_DEFAULT_EXECUTOR_THREADS = 512
 _CONNECT_PREWARM_TIMEOUT_SECS = parse_env_int("CONNECT_PREWARM_TIMEOUT_SECS", 45)
 _STATUS_PROBE_TIMEOUT_SECS = 2
 _seen_service_targets: set[str] = set()
@@ -746,11 +748,14 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        executor = ThreadPoolExecutor(max_workers=_DEFAULT_EXECUTOR_THREADS, thread_name_prefix="nva-default")
+        asyncio.get_running_loop().set_default_executor(executor)
         app.state.worker_balancer = await start_balancer(workers) if balancing else None
         yield
         if app.state.worker_balancer is not None:
             await app.state.worker_balancer.stop()
         await handler.close()
+        executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(lifespan=lifespan)
     app.state.worker_balancer = None

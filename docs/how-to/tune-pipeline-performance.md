@@ -117,18 +117,9 @@ With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the wor
 
 You do not configure this. It is active whenever `UVICORN_WORKERS > 1` on a platform with file locks, and it runs the server on the standard asyncio event loop instead of uvloop. If the asyncio internals that it relies on are missing, the worker logs a warning and accepts connections without balancing.
 
-## Transport Selection
+### Default Thread Pool
 
-Pipecat registers a separate endpoint for each transport.
-
-| Transport | Endpoint | Best For |
-|-----------|----------|----------|
-| **WebRTC** | `POST /api/offer` | Direct browser sessions using WebRTC media transport |
-| **WebSocket** | `WS /api/ws` | RTVI testing and integrations that handle audio framing and playback |
-
-For a custom telephony bridge or server-to-server integration, the WebSocket endpoint uses the Pipecat client frame format. It is not a SIP endpoint. WebRTC provides media transport and jitter handling for browser clients. Compare playback gaps and interruption delay on your target client under load rather than assuming one transport always has lower latency.
-
-<a id="choosing-which-transports-are-exposed"></a>
+The Generic and Multilingual Assistants hold one thread of the event loop's default thread pool for each active streaming automatic speech recognition (ASR) session. The readiness checks that run before a WebSocket is accepted use the same pool. The standard pool has 32 threads, so a worker that holds 32 sessions cannot start the next readiness check and refuses the client with `Health check timed out` although every model is healthy. Each worker therefore runs with a 512-thread pool, so the pool never limits the number of sessions. Threads start only when needed.
 
 ### Choose Transports for the Browser
 
