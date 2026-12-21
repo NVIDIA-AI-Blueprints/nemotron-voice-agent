@@ -67,7 +67,7 @@ class MemoryConfig(StrictModel):
 
 
 class SpeechConfig(StrictModel):
-    """How the caller's turn starts and ends (``media/turns.py``)."""
+    """Caller turn timing and pauses in assistant speech."""
 
     # Speech this long marks the caller as speaking.
     vad_start_seconds: Seconds = 0.12
@@ -77,6 +77,8 @@ class SpeechConfig(StrictModel):
     turn_silence_seconds: Seconds = 1.2
     # The words that start the caller's turn while the bot speaks.
     interrupt_min_words: WholeNumber = 1
+    # Offer one check-in after this long when the caller asks to wait; null: stay silent until the caller returns.
+    pause_check_in_seconds: Seconds | None = 20.0
 
 
 class LiveConfig(StrictModel):
@@ -94,7 +96,7 @@ class LiveConfig(StrictModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     speech: SpeechConfig = Field(default_factory=SpeechConfig)
     # Reply audio held before playback starts, so uneven TTS chunks do not stall it; 0: off.
-    tts_preroll_ms: Annotated[int, Field(strict=True, ge=0, le=2000)] = 300
+    tts_preroll_ms: Annotated[int, Field(strict=True, ge=0, le=2000)] = 0
     # The root hands these two over from the core's ``delegation`` block.
     display_label: Name = "delegation_core"
     client_tool_timeout_seconds: Seconds | None = None

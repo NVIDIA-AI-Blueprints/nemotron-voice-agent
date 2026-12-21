@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     LLMFullResponseEndFrame,
     TextType,
+    TranscriptionFrame,
     TTSStoppedFrame,
     TTSTextFrame,
 )
@@ -64,7 +65,14 @@ def build_stt(body: dict, default_asr: dict) -> NvidiaSTTService:
     if language:
         kwargs["settings"].language = language
     logger.info(f"ASR: server={server}, function_id={function_id or '(default)'}, language={language or '(default)'}")
-    return NvidiaSTTService(**kwargs, stop_history=320)
+    stt = NvidiaSTTService(**kwargs, stop_history=320)
+
+    @stt.event_handler("on_before_push_frame")
+    async def preserve_caller_transcript(_, frame: Frame) -> None:
+        if isinstance(frame, TranscriptionFrame):
+            frame.interruptible = False
+
+    return stt
 
 
 @dataclass

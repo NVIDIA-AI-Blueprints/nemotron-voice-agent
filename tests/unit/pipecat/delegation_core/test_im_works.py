@@ -22,8 +22,10 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     Start,
     Steer,
     TaskSpec,
+    UncorrectedDecision,
     WorkTarget,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import items_size
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.run import (
     RECORD_STEPS,
     RECORD_TEXT_CHARS,
@@ -319,7 +321,9 @@ class PlacementTests(WorksCase):
         reference = next(item for item in history if item.get("id") == answer_id)
         rendered = input_item(reference)
         self.assertEqual(rendered["role"], "user")
-        self.assertEqual(rendered["content"][0]["text"], "Earlier worker answer (reference only):\nIts continuation.\n")
+        self.assertEqual(
+            rendered["content"][0]["text"], "Earlier worker answer (may not have played):\nIts continuation.\n"
+        )
         predecessor = im.ledger.tasks["W1.2"]
         self.assertEqual((predecessor.successor_work_id, predecessor.successor_task_id), ("W2", "W2.1"))
         self.assertEqual(im.task_steering_state(predecessor), "continued")
@@ -370,7 +374,8 @@ class PlacementTests(WorksCase):
         context = str(worker.histories[0])
         self.assertIn("Verified usage was 15.1 GB", context)
         self.assertNotIn("Unrelated result", context)
-        self.assertNotIn("Verified usage was 15.1 GB", str(worker.task.conversation.backend_state_for_budget(200)))
+        compact = worker.task.conversation.backend_state_fitting(lambda state: items_size(state) <= 200)
+        self.assertNotIn("Verified usage was 15.1 GB", str(compact))
         with self.assertRaises(ContextBudgetExceeded):
             worker.task.history(extra=ask("New request. " + "x" * (4 * (im.settings.context_tokens - 200))))
 
@@ -385,6 +390,57 @@ class PlacementTests(WorksCase):
 
         await self.request(im, "Look up a new account.", f"D{last + 1}", timeout=2)
         self.assertNotIn("Verified usage was 15.1 GB", str(adapter.runs[-1].histories[0]))
+
+    async def test_repeated_tool_receipts_share_output_in_budgeted_rounds_and_continuations(self):
+        last = MAX_KEPT_CLOSED + 3
+        repeated = "Account status is unchanged. " * 44
+        changed = "Account status changed to active."
+        receipts = [
+            *(("lookup", {"account": "A"}, f"check_{number}", repeated) for number in range(4)),
+            ("lookup", {"account": "B"}, "other_account", repeated),
+            ("lookup", {"account": "A"}, "changed", changed),
+        ]
+
+        async def route(given, place):
+            source = given.arrivals[0].delegation_id
+            number = int(source[1:])
+            predecessor = f"W{number - 1}.1" if number > 1 else None
+            return await place(Start((source,), (TaskSpec("Check account status.", predecessor),)))
+
+        def record(run):
+            for name, arguments, call_id, output in receipts:
+                run.task.tool_started(call_item(name, arguments, call_id), "accounts")
+                run.task.tool_outcome(call_id, output, "done")
+
+        adapter = ScriptedAdapter([Act(record), answer()], conductor=ScriptedConductor(route))
+        im = self.session(adapter, context_tokens=1_400)
+        for number in range(1, last + 1):
+            events = await self.request(im, "Check the account again.", f"D{number}", timeout=2)
+            self.assertEqual(events[-1]["type"], "response.completed", f"request {number}")
+            if number == 1:
+                self.assertEqual(
+                    [im.ledger.actions[call_id].output for _, _, call_id, _ in receipts],
+                    [output for _, _, _, output in receipts],
+                )
+
+        self.assertNotIn("W1", im.ledger.works)
+        self.assertNotIn("check_0", im.ledger.actions)
+        for run in (adapter.runs[0], adapter.runs[-1]):
+            (state,) = [
+                json.loads(part["text"])["private_backend_state"]
+                for item in run.histories[0]
+                for part in item.get("content", ())
+                if isinstance(part, dict) and part.get("text", "").startswith('{"private_backend_state":')
+            ]
+            facts = {fact["call_id"]: fact for fact in state["execution_facts"]}
+            self.assertEqual(list(facts), [call_id for _, _, call_id, _ in receipts])
+            self.assertEqual({fact["task_id"] for fact in facts.values()}, {"W1.1"})
+            self.assertEqual(facts["check_0"]["output"], repeated)
+            self.assertEqual(facts["other_account"]["output"], repeated)
+            self.assertEqual(facts["changed"]["output"], changed)
+            for call_id in ("check_1", "check_2", "check_3"):
+                self.assertEqual(facts[call_id]["output_same_as"], {"task_id": "W1.1", "call_id": "check_0"})
+                self.assertNotIn("output", facts[call_id])
 
     async def test_a_task_waiting_for_the_app_holds_no_slot(self):
         gates = [asyncio.Event(), asyncio.Event()]
@@ -420,6 +476,30 @@ class PlacementTests(WorksCase):
         thinking.set()
         await self.turns()
         self.assertEqual(calls, [["D1"], ["D1", "D2"], ["D3"]])
+
+    async def test_an_arrival_clears_the_refusal_from_a_restarted_decision(self):
+        correction = asyncio.Event()
+        calls = []
+
+        async def plan(given, place):
+            sources = tuple(arrival.delegation_id for arrival in given.arrivals)
+            calls.append((sources, given.attempt, given.previous_refusal))
+            if len(calls) == 1:
+                raise UncorrectedDecision(DecisionRejected("Choose a known target"))
+            if len(calls) == 2:
+                correction.set()
+                await asyncio.Future()
+            await place(Start(sources))
+
+        adapter = ScriptedAdapter([answer("Current result.")], conductor=ScriptedConductor(plan))
+        im = self.session(adapter)
+        first = im.admit(ask("Check the reservation."), delegation_id="D1").stream
+        await asyncio.wait_for(correction.wait(), 2)
+        second = im.admit(ask("Include the booking date."), delegation_id="D2").stream
+        _, latest = await asyncio.gather(read_all(first, timeout=2), read_all(second, timeout=2))
+
+        self.assertEqual(calls, [(("D1",), 1, None), (("D1",), 2, "Choose a known target"), (("D1", "D2"), 2, None)])
+        self.assertEqual(answers(latest), ["Current result."])
 
     async def test_a_finished_conductor_cannot_place_from_a_queued_callback(self):
         callbacks, batches = [], []
@@ -647,7 +727,7 @@ class PlacementTests(WorksCase):
                 rendered = input_item(reference)
                 self.assertEqual(rendered["role"], "user")
                 self.assertEqual(
-                    rendered["content"][0]["text"], f"Earlier worker answer (reference only):\n{previous.answer}\n"
+                    rendered["content"][0]["text"], f"Earlier worker answer (may not have played):\n{previous.answer}\n"
                 )
                 dequeued = [fields["continues"] for fields in self.traced("backend.dequeue")]
                 self.assertEqual(dequeued, [None, continues])
@@ -1547,7 +1627,7 @@ class AfterCallTests(WorksCase):
         self.assertEqual((plain.after_call, plain.tasks[0].answer), (False, None))
         kept_state, plain_state, _ = im.records()
         records = ([long[:RECORD_TEXT_CHARS]], ["lookup: done"] * RECORD_STEPS)
-        self.assertEqual((kept_state["answers"], kept_state["steps"]), records)
+        self.assertEqual((kept_state["earlier_worker_answers"], kept_state["steps"]), records)
         self.assertEqual(plain_state, {"state": "answered"})
 
     async def test_the_keep_time_starts_again_when_the_job_ends(self):

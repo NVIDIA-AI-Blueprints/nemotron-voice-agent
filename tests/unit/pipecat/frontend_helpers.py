@@ -90,6 +90,11 @@ def decision(action: str, speech: str = "", *, size: int = 6, finish: str = "sto
     return [chunk(text[at : at + size]) for at in range(0, len(text), size)] + [chunk(finish=finish)]
 
 
+def writer_reply(speech: str = "", *, finish: str = "stop") -> list:
+    """Return a Writer reply with plain text and a completion reason."""
+    return [chunk(speech, finish=finish)]
+
+
 async def wait_until(predicate, what: str, timeout: float = 4.0) -> None:
     try:
         async with asyncio.timeout(timeout):
@@ -481,6 +486,7 @@ class RecordingPort:
 
     async def send_output_audio(self, audio):
         self.log.append(("audio", audio))
+        return True
 
     async def report_error(self, message, client_event_id=None):
         self.log.append(("error", message))

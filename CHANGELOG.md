@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Browser UI with several workers.** The browser UI now works with multiple server workers on both WebRTC and WebSocket.
 - **Vision Assistant Subagents.** A cascaded multi-agent vision example (`vision-assistant-subagents`) supporting live webcam vision, uploaded image/audio/video analysis, and reasoning escalation across Cloud, Server, and Single GPU (including Jetson Thor). Defaults to Nemotron 3.5 Bolt E4B and enables vision support for Nemotron 3.5 Bolt 74B, Nemotron 3.5 Super VL, and Nemotron 3 Nano Omni.
 - **Generic Assistant audio decisions.** The Server and Single GPU recipes now include Audio Decision model turn detection and voice emotion detection, plus inline tool-call indicators in the conversation panel.
+- **Speech pause check-in for Frontend/Backend Live.** Backend work continues while speech is paused. Set `frontend.cascade.speech.pause_check_in_seconds` to change the 20 s check-in delay or to `null` to disable the check-in.
 
 ### Removed
 
@@ -25,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pipecat upgraded to 1.18.0.** Updated server (`pipecat-ai==1.18.0`, RTVI `2.4.0`) and `@pipecat-ai/*` client packages, migrating speaker diarization, G.711 codecs, word-TTS sequencing, and audio-level events to the 1.18 APIs.
 - **Updated NIM container images.** Updated Chatterbox TTS Multilingual to `1.1.1`, Nemotron ASR Streaming to `1.5.0`, Parakeet 1.1B CTC English ASR to `1.6.4`, Nemotron 3.5 Lightning NIM to `2.1.7`, Nemotron 3.5 Super VL NIM to `2.1.7`, and Nemotron 3 Nano Omni NIM to `2.1.7`. Consolidated Magpie TTS Zeroshot into `docker-compose.magpie-tts.yaml` using the `magpie-tts-multilingual:1.11.0` container image.
 - **Shared session secret.** Replicas behind one load balancer must set the same `SESSION_TICKET_SECRET`.
+- **Frontend/Backend Live Writer prompts.** The Writer returns a plain-text reply using conversation history, pending work, and ready results.
+
+### Fixed
+
+- **Live delegation and playback.** Blocking questions wait for caller input. Results that finish as work pauses stay available when it resumes. With per-sentence synthesis, completed sentences stay in conversation history after interruptions. Earlier unplayed results wait while an update to the same work is pending.
 
 <a id="v2-4-0"></a>
 

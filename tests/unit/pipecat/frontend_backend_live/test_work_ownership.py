@@ -18,6 +18,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     OwnerState,
     Provenance,
     TaskFact,
+    decode_provenance,
     encode_provenance,
 )
 from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY
@@ -64,6 +65,14 @@ def observe_header(registry, proof, transport=None):
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_snapshot_predecessors_may_be_external_but_cannot_form_a_cycle(self):
+        valid = snapshot(bindings=[Binding("A", "D3", 0, ("B",)), Binding("B", "D3", 0, ("older",))])
+        wire = encode_provenance(valid)
+        self.assertEqual(decode_provenance({WORK_PROVENANCE_KEY: wire}), valid)
+        wire["bindings"][1]["predecessors"] = ["A"]
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            decode_provenance({WORK_PROVENANCE_KEY: wire})
+
     def test_a_first_settlement_with_pending_work_is_rejected_atomically(self):
         registry = WorkOwnership()
         invalid = snapshot(settlements=[OwnerSettlement("old", 3, "answered", OwnerState(("A",), pending=True))])
@@ -126,6 +135,12 @@ class OwnershipTests(unittest.TestCase):
         observe_header(registry, newest)
         observe_header(registry, older)
         self.assertEqual(registry.tasks_for("A"), (running,))
+        both = replace(newest, tasks=(running, replace(running, task_ref="sibling")))
+        wire = encode_provenance(both)
+        self.assertEqual(decode_provenance({WORK_PROVENANCE_KEY: wire}), both)
+        wire["tasks"][0]["branch_ref"] = "other"
+        with self.assertRaisesRegex(ValueError, "branches owned by that response"):
+            decode_provenance({WORK_PROVENANCE_KEY: wire})
         with self.assertRaisesRegex(ValueError, "Contradictory work owner snapshot"):
             observe_header(registry, replace(newest, tasks=(queued,)))
 

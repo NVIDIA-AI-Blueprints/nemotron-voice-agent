@@ -16,7 +16,10 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import item_size
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.notes import ProgressNotes
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import (
+    SpeakDisplay,
+    recovered_result,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import StopReason
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stream import (
@@ -39,6 +42,7 @@ from tests.unit.pipecat.delegation_core.helpers import (
     ScriptedAdapter,
     ScriptedConductor,
     ScriptedProvider,
+    ScriptedRun,
     ScriptStep,
     StartEach,
     answer,
@@ -48,6 +52,7 @@ from tests.unit.pipecat.delegation_core.helpers import (
     call_round,
     gated,
     items_of,
+    message_item,
     planned,
     progress,
     read_all,
@@ -78,6 +83,57 @@ def cut(reason):
 
 
 class ResponseTests(IMCase):
+    async def test_completed_worker_reply_waits_for_resumption_before_publication(self):
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                await self._resume_completed_worker_reply(empty=empty)
+
+    async def _resume_completed_worker_reply(self, *, empty):
+        terminal_ready, deliver_terminal = asyncio.Event(), asyncio.Event()
+        reply = "The menu has decaf."
+        paired = json.dumps({"speak": reply, "display": None})
+        recoveries = []
+
+        class PausableRun(ScriptedRun):
+            async def events(self):
+                async for event in super().events():
+                    if event["type"] == "response.completed":
+                        terminal_ready.set()
+                        await deliver_terminal.wait()
+                    yield event
+
+            async def suspend(self):
+                return "stopped"
+
+        class PausableAdapter(ScriptedAdapter):
+            async def format_result(self, model, payload):
+                recoveries.append(payload)
+                return {"output": [message_item(paired, "final_answer", "recovered")]}
+
+        final = '{"speak":"","display":null}' if empty else paired
+        backend = PausableAdapter([answer(final)], run=PausableRun)
+        im = self.session(backend, result_format=SPEAK_DISPLAY)
+        stream = im.admit(ask("Find decaf."), delegation_id="D1").stream
+        await asyncio.wait_for(terminal_ready.wait(), 2)
+        (run,) = backend.runs
+        task = run.task
+
+        task.request_pause()
+        self.assertEqual(await task.wait_paused(), "stopped")
+        deliver_terminal.set()
+        await self.turns()
+        self.assertEqual(task.record.state, "paused")
+        self.assertEqual(task.record.answer_publication, "none")
+        self.assertEqual(recoveries, [])
+
+        task.request_resume()
+        self.assertEqual(texts(await read_all(stream, timeout=2)), [reply])
+        self.assertEqual(task.record.state, "answered")
+        self.assertEqual(run.resumes, 0)
+        self.assertEqual(len(recoveries), int(empty))
+        if empty:
+            self.assertEqual(recoveries[0]["tool_choice"], "none")
+
     async def test_a_response_publishes_caller_facing_items_and_the_newest_usage(self):
         usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
         note, draft = "Opening the menu.", "Let me look."
@@ -235,29 +291,64 @@ class ResponseTests(IMCase):
             await tools.execute("c2", "book_table", "{}")
         self.assertEqual(str(error.exception), unknown)
 
+    def test_recovery_rejects_malformed_response_output(self):
+        for output in (None, [None], [{"type": []}]):
+            for original in (None, "Your tea is booked."):
+                with self.subTest(output=output, original=original):
+                    self.assertEqual(recovered_result({"output": output}, original), (None, "unexpected_output"))
+
     async def test_format_retry_uses_only_the_completed_answer_and_never_reruns_tools(self):
         original = "Your tea is booked.\nIt costs $4.50.\nPickup counter."
         notice = f"[Pickup notice] {original}"
         speech, display = "Your tea is booked.\nIt costs $4.50.", "Pickup counter."
         paired = json.dumps({"speak": speech, "display": display})
-        malformed = f"```json\n{paired}\n```"
+        literal_lines = paired.replace(r"\n", "\n")
+        fenced = f"```json\n{paired}\n```"
+        malformed_text = text_round(42)
+        malformed = 'Here is the result.\n\n{"speak": "Incomplete'
+        malformed_lines = f"{malformed}\n\nStill inside the result."
+        nested = '{"speak": "Incomplete", "display": {"speak": "Nested reply", "display": null}'
+        duplicate = '{"speak": "Different result.", ' + paired[1:]
         broken_json = '```json\n{"speak":"Incomplete"\n```'
         code = 'Here is the example.\n\n```python\nprint(42)\n\n{"example": 42}\n```'
-        missing_display = json.dumps({"speak": speech})
+        ordinary_json = 'Your tea is booked.\n\n{"pickup": true}'
+        status = '{"status":"done"}'
+        speech_pair = json.dumps({"speak": speech, "display": None})
+        pair_with_status = f"{speech_pair}\n{status}"
+        broken_pair_with_status = '{"speak":"Incomplete\n' + status
+        inline_json_example = f'Example text is {{"speak":"Sample answer"}}.\n{status}'
+        footer_as_speech = json.dumps({"speak": status, "display": None})
+        missing_display = json.dumps({"speak": speech}).replace(r"\n", "\n")
+        invalid_display = json.dumps({"speak": speech, "display": [display]})
         display_only = json.dumps({"speak": " ", "display": speech})
         for reply, repair, expected, expected_display in (
             (original, text_round(paired), [speech], [display]),
             (notice, [ConnectionError("provider unavailable")], [notice], []),
+            (notice, malformed_text, [notice], []),
             (original, text_round(paired.replace("$4.50", "$45.00")), [original], []),
             (original, text_round(paired.replace(display, "Pickup fee $4.50.")), [original], []),
             (missing_display, text_round(json.dumps({"speak": speech, "display": None})), [speech], []),
+            (missing_display, text_round("Invalid repair."), [speech], []),
+            (invalid_display, text_round(paired.replace("$4.50", "$45.00")), [speech], []),
             (display_only, text_round(json.dumps({"speak": speech, "display": None})), [], []),
-            (malformed, text_round(paired), [speech], [display]),
+            (literal_lines.replace("Your tea", "\x00Your tea"), text_round(paired), [], []),
+            (duplicate, text_round(paired), [], []),
+            (original, text_round(duplicate), [original], []),
             (malformed, text_round("Still prose."), [], []),
+            (malformed_lines, [ConnectionError("provider unavailable")], [], []),
+            (nested, [ConnectionError("provider unavailable")], [], []),
+            (f"Result: {nested}", text_round('{"speak":"Nested reply","display":null}'), [], []),
             (malformed, call_round("book", {}, "unexpected"), [], []),
-            (malformed, [ConnectionError("provider unavailable")], [], []),
             (broken_json, [ConnectionError("provider unavailable")], [], []),
             (code, [ConnectionError("provider unavailable")], [code], []),
+            (ordinary_json, [ConnectionError("provider unavailable")], [ordinary_json], []),
+            (pair_with_status, [ConnectionError("provider unavailable")], [speech], []),
+            (pair_with_status, text_round(speech_pair), [speech], []),
+            (pair_with_status, text_round(footer_as_speech), [speech], []),
+            (broken_pair_with_status, [ConnectionError("provider unavailable")], [], []),
+            (f"{notice}\n\n{pair_with_status}", [ConnectionError("provider unavailable")], [speech], []),
+            (f"{notice}\n\n{broken_pair_with_status}", [ConnectionError("provider unavailable")], [], []),
+            (inline_json_example, [ConnectionError("provider unavailable")], [inline_json_example], []),
         ):
             with self.subTest(reply=reply, expected=expected, repair=repair[0]):
                 tools = RecordingTools(["book"])
@@ -265,6 +356,11 @@ class ResponseTests(IMCase):
                 im = self.session(llm_adapter(provider, tools=[tools]), result_format=SPEAK_DISPLAY)
                 events = await self.request(im, "Book my tea.", "D1", timeout=2)
                 self.assertEqual(texts(events), expected)
+                if repair is malformed_text:
+                    settled = self.traced("backend.result_repair.finished")[-1]
+                    self.assertEqual(settled["rejection"], "unexpected_output")
+                if reply == invalid_display:
+                    self.assertEqual(self.traced("backend.result_repair.finished")[-1]["rejection"], "changed_content")
                 displays = [item["output"] for item in items_of(events, "mcp_call") if item["name"] == "show"]
                 self.assertEqual(displays, expected_display)
                 self.assertEqual([name for _, name, _ in tools.calls], ["book"])
@@ -278,7 +374,17 @@ class ResponseTests(IMCase):
         prefaced = f"{original}\n\n{paired}"
         for reply, result_format, settings, expected, expected_display in (
             (paired, SPEAK_DISPLAY, None, speech, [display]),
+            (literal_lines, SPEAK_DISPLAY, None, speech, [display]),
             (prefaced + "\n\n", SPEAK_DISPLAY, None, speech, [display]),
+            (fenced, SPEAK_DISPLAY, None, speech, [display]),
+            (f"Use the {{counter}} label. Result: {paired}", SPEAK_DISPLAY, None, speech, [display]),
+            (
+                f'An earlier example is {{"display": "Example"}}. Final result.{paired}',
+                SPEAK_DISPLAY,
+                None,
+                speech,
+                [display],
+            ),
             (original, None, None, original, []),
             (prefaced, SPEAK_DISPLAY, {"text": {"format": {"type": "text"}}}, prefaced, []),
         ):
@@ -303,7 +409,7 @@ class ResponseTests(IMCase):
                 revised = "Pickup is available tomorrow."
                 provider = ScriptedProvider(
                     call_round("book", {}),
-                    text_round(f"```json\n{original}\n```"),
+                    text_round(original[:-1]),
                     gated(asyncio.Event(), text_round(original)),
                     text_round(json.dumps({"speak": revised, "display": None})),
                 )
@@ -320,10 +426,128 @@ class ResponseTests(IMCase):
                     await work.stop(StopReason())
                 else:
                     self.assertEqual(texts(await self.request(im, "What about tomorrow?", "D2", timeout=2)), [revised])
-                self.assertEqual(texts(await read_all(stream, timeout=2)), [])
+                prior = await read_all(stream, timeout=2)
+                self.assertEqual(texts(prior), [])
+                if control == "steer":
+                    self.assertEqual((prior[-1]["type"], task.record.state), ("response.completed", "answered"))
                 self.assertEqual((provider.opened, len(tools.calls)), (4 if control == "steer" else 3, 1))
                 (settled,) = self.traced("backend.result_repair.finished")[before:]
                 self.assertEqual(settled["error_type"], "CancelledError")
+
+    async def test_blank_reply_retries_only_the_final_answer_with_the_original_request_and_tool_result(self):
+        blank = '{"speak":" ","display":null}'
+        answer = "Your tea is booked for 4:30."
+        settings = {"instructions": "Include the time.", "tools": [MENU]}
+        receipt = '{"booking":"confirmed","time":"4:30"}'
+        caller = "Book my tea."
+        good_reply = text_round(json.dumps({"speak": answer, "display": None}))
+        for original, reply, expected in (
+            (blank, good_reply, [answer]),
+            (f"Result: {blank}", good_reply, [answer]),
+            ('{"speak":"\t","display":"\n"}', good_reply, [answer]),
+            (blank, text_round('{"speak":"","display":""}'), []),
+            (blank, call_round("get_menu", {}, "unexpected"), []),
+        ):
+            with self.subTest(original=original, reply=reply[0]):
+                provider = ScriptedProvider(call_round("get_menu", {}, "booking"), text_round(original), reply)
+                im = self.session(llm_adapter(provider), result_format=SPEAK_DISPLAY)
+                opening = await self.request(im, caller, "D1", settings=settings, timeout=2)
+                self.assertEqual([item["call_id"] for item in items_of(opening, "function_call")], ["booking"])
+                ending = await self.answer_calls(im, opening, receipt, settings=settings)
+                self.assertEqual(texts(ending), expected)
+                self.assertEqual(ending[-1]["type"], "response.completed" if expected else "response.failed")
+                self.assertEqual(items_of(ending, "function_call"), [])
+                self.assertEqual(im.ledger.actions["booking"].output, receipt)
+                self.assertNotIn("unexpected", im.ledger.actions)
+                self.assertEqual(provider.opened, 3)
+                request = provider.payloads[-1]
+                self.assertEqual(
+                    (request["tools"], request["tool_choice"], request["_restricted_tools"]), ([], "none", True)
+                )
+                self.assertIn("Include the time.", request["instructions"])
+                self.assertIn(TEXTS.empty_result_note, request["instructions"])
+                self.assertIn(caller, str(request["input"]))
+                self.assertNotIn(original, str(request["input"]))
+                (output,) = [item for item in request["input"] if item.get("type") == "function_call_output"]
+                self.assertEqual((output["call_id"], output["output"]), ("booking", receipt))
+
+    async def test_empty_final_after_a_written_question_completes_without_another_model_call(self):
+        question = "Which size would you like?"
+        ask_size = call_round("caller_message", {"kind": "question", "message": question}, "ask-size")
+        blank = text_round('{"speak":"","display":null}')
+        recovered = "The large tea is available."
+        recovery = text_round(json.dumps({"speak": recovered, "display": None}))
+        for waits_for_app, caller_turn_pending in ((False, False), (True, False), (False, True)):
+            with self.subTest(waits_for_app=waits_for_app, caller_turn_pending=caller_turn_pending):
+                app_round = [call_round("get_menu", {}, "menu")] if waits_for_app else []
+                finish = asyncio.Event()
+                provider = ScriptedProvider(ask_size, *app_round, gated(finish, blank), blank, recovery)
+                im = self.session(llm_adapter(provider), result_format=SPEAK_DISPLAY)
+                settings = {"tools": [MENU]}
+                admitted = im.admit(ask("Find a tea."), delegation_id="D1", settings=settings)
+                settle = None
+                if caller_turn_pending:
+                    await self.until(lambda provider=provider: provider.opened == 2, "the final reply to open")
+                    settle = im.begin_caller_turn()
+                    self.assertIsNotNone(settle)
+                finish.set()
+                try:
+                    opening = await read_all(admitted.stream, timeout=2)
+                finally:
+                    if settle is not None:
+                        settle()
+                self.assertEqual(texts(opening), [question])
+                if waits_for_app:
+                    final = await self.answer_calls(im, opening, '{"tea":"available"}', settings=settings)
+                    self.assertEqual(texts(final), [])
+                else:
+                    final = opening
+                self.assertEqual(final[-1]["type"], "response.completed")
+                self.assertEqual(provider.opened, 2 + waits_for_app)
+                [asked] = im.ledger.tasks["W1.1"].questions
+                self.assertTrue(asked.open)
+                self.assertEqual(asked.dispatch, "written")
+
+                # The next caller input cannot use that already-published question to excuse an empty answer.
+                resumed = await self.request(im, "Large, please.", "D2", settings=settings, timeout=2)
+                self.assertEqual(texts(resumed), [recovered])
+                self.assertEqual(provider.opened, 4 + waits_for_app)
+                self.assertIn(TEXTS.empty_result_note, provider.payloads[-1]["instructions"])
+
+    async def test_resolved_question_cannot_make_an_empty_final_complete(self):
+        finish = asyncio.Event()
+        provider = ScriptedProvider(
+            call_round("caller_message", {"kind": "question", "message": "Which size?"}, "ask-size"),
+            gated(finish, text_round('{"speak":"","display":null}')),
+            text_round('{"speak":"There is one size.","display":null}'),
+        )
+        im = self.session(llm_adapter(provider), result_format=SPEAK_DISPLAY)
+        stream = im.admit(ask("Find tea."), delegation_id="D1").stream
+        await self.until(lambda: provider.opened == 2, "the final reply to open")
+        (task,) = im.works["W1"].tasks
+        [asked] = task.presentation.owned_questions()
+        resolution = [{"question_id": asked.id, "disposition": "no_longer_needed"}]
+        await task.tools().execute("resolve-size", "resolve_questions", json.dumps({"resolutions": resolution}))
+        finish.set()
+        self.assertEqual(texts(await read_all(stream, timeout=2)), ["Which size?", "There is one size."])
+        self.assertEqual(provider.opened, 3)
+
+    async def test_newer_input_cancels_blank_reply_retry(self):
+        blank = '{"speak":"","display":null}'
+        reply = "Pickup is available tomorrow."
+        provider = ScriptedProvider(
+            text_round(blank),
+            gated(asyncio.Event(), text_round('{"speak":"Pickup is today.","display":null}')),
+            text_round(json.dumps({"speak": reply, "display": None})),
+        )
+        im = self.session(llm_adapter(provider), result_format=SPEAK_DISPLAY)
+        (stream,) = await self.admit_each(im, "When is pickup?")
+        await self.until(lambda: provider.opened == 2, "the final reply retry to open")
+        revised = await self.request(im, "What about tomorrow?", "D2", timeout=2)
+        self.assertEqual(texts(revised), [reply])
+        self.assertEqual(texts(await read_all(stream, timeout=2)), [])
+        self.assertEqual(provider.opened, 3)
+        self.assertEqual(self.traced("backend.result_retry.finished")[-1]["error_type"], "CancelledError")
 
     async def test_rounds_and_snapshots_read_the_composed_instructions(self):
         notes = (TEXTS.caller_note.strip(), TEXTS.voice_note.strip())

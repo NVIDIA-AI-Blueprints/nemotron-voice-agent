@@ -19,7 +19,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import
 from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError
 from nemotron_voice_agent.pipecat.shared import audio_recorder
 from tests.unit.pipecat.cascade_helpers import FakeTTS, cascade_parts
-from tests.unit.pipecat.frontend_helpers import ScriptedChat, decision, wait_until
+from tests.unit.pipecat.frontend_helpers import ScriptedChat, decision, wait_until, writer_reply
 from tests.unit.pipecat.live.test_live_reconnect import ANSWER, CONFIG, RestorableAdapter
 from tests.unit.pipecat.live.test_live_websocket import RecordingSTT
 from tests.unit.pipecat.live_helpers import FakeWebSocket, Stream, response
@@ -31,7 +31,7 @@ class ReconnectPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         async def factory(config, transport, ice_servers):
             stt, tts = RecordingSTT(), FakeTTS()
-            chat = ScriptedChat(decision("speak", "Your reservation is confirmed."), decision("wait", ""))
+            chat = ScriptedChat(writer_reply("Your reservation is confirmed."), decision("wait", ""))
             parts = cascade_parts(config, transport, ice_servers, chat=chat, stt=stt, tts=tts)
             frontends.append(parts.frontend)
             voices.append(tts)

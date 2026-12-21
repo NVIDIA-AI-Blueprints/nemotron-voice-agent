@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -29,6 +30,13 @@ MENU = [
     ("bmf", "Blueberry Muffin", "pastry", 3.5, False, "Made with Maine blueberries."),
     ("avt", "Avocado Toast", "food", 8.5, False, "Sourdough, chili flake, lemon."),
 ]
+_MENU_NAME_PATTERNS = [
+    r"\s+".join(re.escape(word) for word in name.split())
+    for name in sorted((item[1] for item in MENU), key=len, reverse=True)
+]
+_MENU_NAMES = re.compile(rf"\b({'|'.join(_MENU_NAME_PATTERNS)})s?\b", re.IGNORECASE)
+_USD_AMOUNTS = re.compile(r"\$(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\.[0-9]{2}(?![0-9]|[.,][0-9])")
+
 # The schemas are the one list of tools; each name is a method of CafeTools.
 TOOL_NAMES = frozenset(tool["name"] for tool in CAFE_TOOLS)
 SIZES = {"small": 0, "medium": 0.5, "large": 1}
@@ -229,14 +237,18 @@ class CafeTools:
             self._preview_sequence = sequence
         self._readbacks.setdefault(context.task_id, CartReadback(sequence, context.prior_publications))
 
-    def _delivered_before_caller(self, context: ToolCallContext | None) -> bool:
-        """Require a complete playback record for a publication made with the unchanged cart."""
+    def _delivered_before_caller(self, context: ToolCallContext | None, cart: dict) -> bool:
+        """Require the current cart names and total in a completed reply before approval."""
         if context is None or context.caller_sequence is None:
             return False
+        names = {line["name"].casefold() for line in cart["lines"]}
+        total = f"${cart['total']:.2f}"
         return any(
             (readback := self._readbacks.get(result.task_id)) is not None
             and result.item_id not in readback.prior_publications
             and readback.caller_sequence < result.sequence < context.caller_sequence
+            and total in {amount.replace(",", "") for amount in _USD_AMOUNTS.findall(result.text)}
+            and names <= {" ".join(name.casefold().split()) for name in _MENU_NAMES.findall(result.text)}
             for result in context.played_results
         )
 
@@ -246,8 +258,10 @@ class CafeTools:
         if not cart["lines"]:
             return {"status": "error", "error": "The cart is empty.", "cart": cart}
         explicit_preview = args.get("confirmed") is not True
-        if explicit_preview or not self._delivered_before_caller(context):
+        if explicit_preview or not self._delivered_before_caller(context, cart):
             self._remember_cart(context, explicit_preview=explicit_preview)
+            if context is not None and context.require_individual_playback is not None:
+                context.require_individual_playback()
             return {
                 "status": "needs_confirmation",
                 "cart": cart,

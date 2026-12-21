@@ -63,7 +63,11 @@ class PlaybackOutput(BaseOutputTransport):
             if isinstance(frame, OutputAudioRawFrame):
                 await self._write_pcm(frame)
                 return
-            if isinstance(frame, TTSTextFrame) and _PCM_DRAIN in frame.metadata and _PCM_SENTENCE in frame.metadata:
+            if (
+                isinstance(frame, (TTSTextFrame, SilentSentence))
+                and _PCM_DRAIN in frame.metadata
+                and _PCM_SENTENCE in frame.metadata
+            ):
                 await self._drain_pcm()
                 frame.metadata[_PCM_DRAIN] = self.sample_rate
             elif isinstance(frame, TTSStoppedFrame):
@@ -158,9 +162,12 @@ class SilentSentences(FrameProcessor):
                 if failed:
                     self._failed_context = None
                 if failed or not had_audio:
-                    await self.push_frame(SilentSentence(frame.raw_text or frame.text), direction)
-                    return
-                if not frame.pts:
+                    silent = SilentSentence(frame.raw_text or frame.text)
+                    silent.transport_destination = frame.transport_destination
+                    silent.interruptible = frame.interruptible
+                    silent.pts = frame.pts
+                    frame = silent
+                if had_audio and not frame.pts:
                     frame.metadata[_PCM_DRAIN] = None
             elif isinstance(frame, (LLMFullResponseStartFrame, InterruptionFrame)):
                 self._audio = False
@@ -183,8 +190,8 @@ class SentenceAudioPositions(FrameProcessor):
         if direction is FrameDirection.DOWNSTREAM:
             if isinstance(frame, OutputAudioRawFrame):
                 self._position += Fraction(frame.num_frames, frame.sample_rate)
-            elif isinstance(frame, TTSTextFrame):
-                if self._position != self._sentence_end:
+            elif isinstance(frame, (TTSTextFrame, SilentSentence)):
+                if self._position != self._sentence_end or isinstance(frame, SilentSentence):
                     self._sentence_start, self._sentence_end = self._sentence_end, self._position
                 frame.metadata[_PCM_SENTENCE] = self._sentence_start, self._sentence_end
             elif isinstance(frame, TTSStoppedFrame):
@@ -199,8 +206,8 @@ class PlaybackText(FrameProcessor):
     """Release only audible text and link Pipecat's turn boundaries to the associated response."""
 
     def __init__(self, lines: SpokenLines, **kwargs):
-        """Track output against the frontend's spoken lines."""
-        super().__init__(**kwargs)
+        """Record confirmed output inline so an interruption cannot flush queued evidence."""
+        super().__init__(enable_direct_mode=True, **kwargs)
         self.lines = lines
         self._response: int | None = None
         self._playing = False
@@ -229,26 +236,26 @@ class PlaybackText(FrameProcessor):
             self._gaps.append((start, self._position))
             self._retryable = frame.retryable and self._retryable is not False
             return self._spoken_text()
-        elif isinstance(frame, SilentSentence):
-            if self._response is not None:
-                self._sentences.append((frame.words, False))
-                self._synthesis_failed = True
-            return []
         elif isinstance(frame, OutputAudioRawFrame) and self._response is not None and frame.audio:
             self._position += Fraction(frame.num_frames, frame.sample_rate)
             if not self._playing:
                 self._playing = True
                 self.lines.started(self._response)
             return [frame, *self._spoken_text()]
-        elif isinstance(frame, TTSTextFrame):
+        elif isinstance(frame, (TTSTextFrame, SilentSentence)):
             start, end = frame.metadata.pop(_PCM_SENTENCE, (Fraction(), Fraction()))
             rate = frame.metadata.pop(_PCM_DRAIN, None)
             if self._response is not None:
                 if rate is not None:
                     self._drained_sentence(start, end, rate)
-                self._held.append((start, end, frame, len(self._sentences)))
-                self._sentences.append((frame.raw_text or frame.text, False))
-                return self._spoken_text()
+                if isinstance(frame, TTSTextFrame):
+                    self._held.append((start, end, frame, len(self._sentences)))
+                    self._sentences.append((frame.raw_text or frame.text, False))
+                    return self._spoken_text()
+                self._sentences.append((frame.words, False))
+                self._synthesis_failed = True
+            if isinstance(frame, SilentSentence):
+                return []
         elif isinstance(frame, TTSStoppedFrame):
             # Pipecat may pad its final packet. That padding cannot cover the next speech segment.
             boundary = frame.metadata.pop(_PCM_POSITION, self._position)
@@ -295,8 +302,10 @@ class PlaybackText(FrameProcessor):
             start, end, frame, sentence = self._held.popleft()
             if not any(gap_start < end and start < gap_end for gap_start, gap_end in self._gaps):
                 words, _ = self._sentences[sentence]
-                self._sentences[sentence] = words, True
+                self._sentences[sentence] = words, frame.append_to_context
                 frames.append(frame)
+        if frames and self._response is not None:
+            self.lines.record_sentences(self._response, self._sentences)
         return frames
 
     def _reset(self, response: int | None) -> None:

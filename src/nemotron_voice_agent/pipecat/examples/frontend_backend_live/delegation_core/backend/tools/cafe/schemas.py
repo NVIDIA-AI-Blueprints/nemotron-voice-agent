@@ -109,9 +109,9 @@ CAFE_TOOLS = [
                 "confirmed": {
                     "type": "boolean",
                     "description": (
-                        "Set false to preview if any current cart detail was not heard or approval is missing. "
-                        "Set true only when the recorded conversation shows that the caller heard the full "
-                        "unchanged cart and then approved that checkout."
+                        "Set true when the recorded conversation shows the caller heard the full, unchanged cart "
+                        "and then said yes to the order or explicitly asked to place it. "
+                        "Set false to get a preview if the caller still needs to hear the cart or approve it."
                     ),
                 },
             },
