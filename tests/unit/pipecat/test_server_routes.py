@@ -91,11 +91,18 @@ class ServerRouteTests(unittest.TestCase):
                         self.assertEqual(config["audio_turn_detection"], "true")
                         self.assertEqual(config["audio_turn_threshold"], "0.8")
                         self.assertEqual(config["audio_turn_fallback_secs"], "2")
+                        self.assertEqual(config["audio_emotion_min_confidence"], "0.55")
                         self.assertEqual(config["audio_decisions_url"], "http://dialog-dcn:8610")
                         self.assertEqual(config["audio_decisions_backend"], "dialog-dcn")
-                    custom = session(**ui, audio_turn_threshold="0.6", audio_turn_fallback_secs="3")
+                    custom = session(
+                        **ui,
+                        audio_turn_threshold="0.6",
+                        audio_turn_fallback_secs="3",
+                        audio_decisions_settings='{"emotion_min_confidence": 0.72}',
+                    )
                     self.assertEqual(custom["audio_turn_threshold"], "0.6")
                     self.assertEqual(custom["audio_turn_fallback_secs"], "3")
+                    self.assertEqual(custom["audio_emotion_min_confidence"], "0.72")
 
             probe.reset_mock()
             off = session(audio_turn_detection=False)
@@ -180,7 +187,20 @@ class ServerRouteTests(unittest.TestCase):
             self.assertEqual(bad.status_code, 400)
             malformed = other_worker.post("/api/offer", content=b"not json")
             self.assertEqual(malformed.status_code, 422)
-            ok = other_worker.post("/api/offer", json={**offer, "requestData": {"session_ticket": ticket}})
+            ok = other_worker.post(
+                "/api/offer",
+                json={
+                    **offer,
+                    "requestData": {
+                        "session_ticket": ticket,
+                        "text_decisions_id": "self-hosted:nemotron-decision-8b",
+                        "text_decisions_url": "http://evil.invalid:8000/v1",
+                        "text_decisions_model_id": "evil/model",
+                        "text_decisions_threshold": 0.1,
+                        "text_decisions_settings": {"threshold": 0.1},
+                    },
+                },
+            )
             self.assertEqual(ok.status_code, 200)
             snake = other_worker.post("/api/offer", json={**offer, "request_data": {"session_ticket": ticket}})
             self.assertEqual(snake.status_code, 200)
@@ -188,6 +208,14 @@ class ServerRouteTests(unittest.TestCase):
         for runner_args in bot_args:
             body = runner_args.body
             self.assertNotIn("session_ticket", body)
+            for key in (
+                "text_decisions_id",
+                "text_decisions_url",
+                "text_decisions_model_id",
+                "text_decisions_threshold",
+                "text_decisions_settings",
+            ):
+                self.assertNotIn(key, body)
             self.assertEqual(body["pipeline_mode"], "generic-assistant")
             self.assertTrue(body["session_id"].startswith(issued["session_id"] + "-"))
         session_ids = [runner_args.body["session_id"] for runner_args in bot_args]

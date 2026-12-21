@@ -135,6 +135,8 @@ server:
       threshold: 0.8
       silence_fallback_secs: "2"
       history_messages: 0
+      emotion_min_confidence: 0.55
+      settings: audio-decisions
 
 single-gpu:
   llm:
@@ -222,3 +224,13 @@ single-gpu:
       threshold: 0.8
       silence_fallback_secs: "2"
       history_messages: 0
+      emotion_min_confidence: 0.55
+      settings: audio-decisions
+  text-decisions:
+    nemotron-decision-8b:
+      name: "Nemotron 3.5 Decision 8B"
+      model_id: "nvidia/nemotron-3.5-decision-8b"
+      base_url: "http://nemotron-35-decision-vllm:8000/v1"
+      health_path: "/health"
+      threshold: 0.5
+      settings: text-decisions

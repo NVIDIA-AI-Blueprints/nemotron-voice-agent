@@ -849,7 +849,7 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
             await _select_optional_services(config, example)
         selected = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
         bot_fn = examples_registry.resolve_bot(selected)
-        audio_decision_keys = {
+        decision_keys = {
             "audio_decisions_id",
             "audio_decisions_url",
             "audio_decisions_backend",
@@ -858,10 +858,16 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
             "audio_turn_threshold",
             "audio_turn_fallback_secs",
             "audio_turn_history_messages",
+            "audio_emotion_min_confidence",
+            "text_decisions_id",
+            "text_decisions_url",
+            "text_decisions_model_id",
+            "text_decisions_threshold",
+            "text_decisions_settings",
         }
 
         async def on_connection(connection: SmallWebRTCConnection):
-            body = {k: v for k, v in request_data.items() if k != "session_ticket" and k not in audio_decision_keys}
+            body = {k: v for k, v in request_data.items() if k != "session_ticket" and k not in decision_keys}
             body.update(config)
             body["session_id"] = session_id
             _bind_example_context_by_key(example["key"])

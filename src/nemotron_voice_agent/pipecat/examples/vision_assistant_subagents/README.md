@@ -2,7 +2,7 @@
 
 Multi-agent cascaded voice pipeline built on Pipecat's built-in multi-agent framework (`pipecat.workers`). This example combines Nemotron streaming automatic speech recognition (ASR), a vision-language model (VLM), and Magpie text-to-speech (TTS). A transport agent owns I/O, ASR, and TTS. A speaker agent owns spoken output, while background worker agents handle uploaded media, live webcam vision, and deliberate reasoning. This split keeps the voice conversation responsive while specialized agents analyze uploaded media and live webcam frames or escalate difficult turns to a reasoning pass.
 
-The pattern divides responsibility across five workers (`VisionTransportAgent`, `SpeakerVisionAgent`, `MediaAnalyzerWorker`, `WebcamAgent`, and `ThinkerWorker`) over a shared `WorkerBus` with explicit dispatch and acknowledgement points. It showcases agent boundaries and prompt separation, visual barge-in, deferred media dispatch, rolling webcam scene summaries, on-demand high-resolution capture, proactive hand-gesture behavior, and UI capability declarations for attachments and webcam support.
+The pattern divides responsibility across five workers (`VisionTransportAgent`, `SpeakerVisionAgent`, `MediaAnalyzerWorker`, `WebcamAgent`, and `ThinkerWorker`) over a shared `WorkerBus` with explicit dispatch and acknowledgement points. It showcases agent boundaries and prompt separation, visual barge-in, deferred media dispatch, rolling webcam scene summaries, on-demand high-resolution capture, proactive hand-gesture behavior, streaming audio turn detection and voice emotion adaptation (`audio_turns`), and UI capability declarations for attachments and webcam support.
 
 The following diagram shows the Vision Assistant Subagents architecture.
 
@@ -49,8 +49,8 @@ This example runs with **Cloud**, **Server** (NIM ASR, Bolt E4B NIM, and Magpie 
    | Recipe profile | App service | Shared sidecars pulled from `docker/sidecars/` |
    | --- | --- | --- |
    | `vision-assistant-subagents` | `vision-assistant-subagents` | None (cloud NVCF) |
-   | `vision-assistant-subagents/server` | `vision-assistant-subagents-server` | `nemotron-asr-streaming-english`, `nemotron-35-bolt-e4b`, `magpie-multilingual-tts-service` |
-   | `vision-assistant-subagents/single-gpu` | `vision-assistant-subagents-single-gpu` | `nemo-speech-asr-frontend-backend`, `nemotron-35-bolt-e4b-vllm`, `nemo-speech-tts` |
+   | `vision-assistant-subagents/server` | `vision-assistant-subagents-server` | `nemotron-asr-streaming-english`, `nemotron-35-bolt-e4b`, `magpie-multilingual-tts-service`, `dialog-dcn` |
+   | `vision-assistant-subagents/single-gpu` | `vision-assistant-subagents-single-gpu` | `nemo-speech-asr-frontend-backend`, `nemotron-35-bolt-e4b-vllm`, `nemotron-35-decision-vllm`, `dialog-dcn`, `nemo-speech-tts` |
 
 6. Open the UI at `https://localhost:7860/`. Keep TLS enabled for browser UI and webcam testing. Setting `PIPELINE_TLS=false` serves plain HTTP for headless performance and API testing. For plain-HTTP browser testing, refer to [Browser Access](../../../../../docs/06-troubleshooting.md#browser-access).
 7. Select **Connect**.
@@ -61,6 +61,11 @@ This example runs with **Cloud**, **Server** (NIM ASR, Bolt E4B NIM, and Magpie 
 
 For a [host-native run](../../../../../docs/01-getting-started.md#optional-local-development-without-docker), set `pipecat.selection` to `vision-assistant-subagents` in [`examples_registry.yaml`](../../../../../examples_registry.yaml).
 
+## Optional Decision Services
+
+- **Text Decisions (`nemotron-35-decision-vllm`, port `18006`, ~10 GiB VRAM):** Included in `vision-assistant-subagents/single-gpu` (supports SM80+ GPUs, native NVFP4 on Blackwell SM100+ / DGX Spark / Jetson Thor). Routes user turns (`respond`, `think`, `analyze_attachment`, `capture_highres`, `clarify`) via `/v1/systemone`. When unavailable (for example on Cloud or Server), the Speaker automatically falls back to its built-in JSON action-envelope routing. When cold-starting alongside Bolt E4B on a single GPU, set `VLLM_VRAM_HEADROOM_MIB=14336` in `.env` so Bolt E4B leaves enough free VRAM for Decision 8B without blocking startup.
+- **Audio Decisions (`dialog-dcn`, port `8610`, ~13 GiB VRAM):** Included in `vision-assistant-subagents/server` and `vision-assistant-subagents/single-gpu`. Replaces Smart Turn with streaming audio turn detection and voice emotion adaptation. Toggle **Audio decision model** in the browser UI's settings panel and tune threshold / silence fallback live in the **Audio Decisions** panel.
+
 ## Customization
 
 The following files define the pipeline, subagents, routing rules, and prompts for this example.
@@ -68,7 +73,7 @@ The following files define the pipeline, subagents, routing rules, and prompts f
 | Path | Role |
 | --- | --- |
 | `pipeline.py` | Entry point that wires the five workers into a `WorkerRunner` over a shared `WorkerBus`. |
-| `subagents/speaker/agent.py` | `SpeakerVisionAgent` and `SubagentsSpeakerVisionService`, a structured-JSON wrapper around Pipecat's `NvidiaLLMService`. |
+| `subagents/speaker/agent.py` | `SpeakerVisionAgent` and `SubagentsSpeakerVisionService`. Offloads per-turn action routing to the `text-decisions` slot so the Speaker streams plain text directly with a lean prompt. |
 | `subagents/transport/agent.py` | `VisionTransportAgent` for transport I/O, Nemotron streaming ASR, TTS, visual barge-in, analyzer dispatch, and the pinned subagent state board. |
 | `subagents/media_analyzer/agent.py` | `MediaAnalyzerWorker` (`vision_media_analyzer`) for uploaded image, audio, and video attachments. Uses the VLM for visual content and Nemotron ASR (`speech_transcript.py`) for speech in audio and video files. |
 | `subagents/webcam/agent.py` | `WebcamAgent` (`vision_webcam`) for rolling scene summaries and gesture signals from live webcam frames. |
@@ -78,7 +83,7 @@ The following files define the pipeline, subagents, routing rules, and prompts f
 | `subagents.yaml` | Source of truth for worker IDs (`vision_media_analyzer`, `vision_webcam`, `vision_thinker`), capabilities, routing rules, reasoning modes, reasoning budgets, and UI labels. |
 | `prompts.yaml` | Example-local prompt catalog with the top-level `vision_subagents_assistant` prompt and per-agent prompts under `agent_prompts`. |
 
-The example declares `capabilities: [attachments, webcam]` under `pipecat.examples.vision-assistant-subagents` in [`examples_registry.yaml`](../../../../../examples_registry.yaml). The registry gates both the matching UI surfaces and the `upload-*` messages: `VisionTransportAgent` builds its upload receiver from that entry, so removing a capability turns off its uploads as well.
+The example declares `capabilities: [attachments, webcam, audio_turns]` under `pipecat.examples.vision-assistant-subagents` in [`examples_registry.yaml`](../../../../../examples_registry.yaml). The registry gates both the matching UI surfaces and the `upload-*` messages: `VisionTransportAgent` builds its upload receiver from that entry, so removing a capability turns off its uploads as well.
 
 Uploads travel over the session's own RTVI connection (WebRTC data channel or WebSocket), so they reach the bot's process at any `UVICORN_WORKERS` value. The protocol is defined in `runtime/session_uploads.py`.
 

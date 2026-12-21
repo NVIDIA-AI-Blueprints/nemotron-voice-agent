@@ -39,6 +39,8 @@ from pipecat.services.stt_service import STTService
 from pipecat.turns.user_mute.mute_until_first_bot_complete_user_mute_strategy import (
     MuteUntilFirstBotCompleteUserMuteStrategy,
 )
+from pipecat.turns.user_start import VADUserTurnStartStrategy
+from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_processor import UserTurnProcessor
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
@@ -46,6 +48,9 @@ from pipecat.utils.time import time_now_iso8601
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.media_dispatch_processor import (
     PostAckMediaDispatchProcessor,
+)
+from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.media_analyzer import (
+    MediaAnalyzerWorker,
 )
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.thinker import ThinkerWorker
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.webcam import WebcamAgent
@@ -58,8 +63,18 @@ from nemotron_voice_agent.pipecat.runtime.attachment_store import (
 )
 from nemotron_voice_agent.pipecat.runtime.session_uploads import UploadError, UploadReceiver
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
-from nemotron_voice_agent.pipecat.runtime.utils import load_ipa_dictionary, normalize_lang_code, parse_env_float
+from nemotron_voice_agent.pipecat.runtime.utils import (
+    audio_turn_fallback,
+    audio_turn_threshold,
+    load_ipa_dictionary,
+    normalize_lang_code,
+    parse_env_float,
+)
 from nemotron_voice_agent.pipecat.runtime.webcam_frame_store import clear_session_webcam_frames
+from nemotron_voice_agent.pipecat.shared.audio_decision import (
+    AudioDecisionUpdate,
+    EmotionTagFilter,
+)
 from nemotron_voice_agent.pipecat.shared.nemotron_speech_text_filter import nemotron_speech_text_transform
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     build_pipeline_params,
@@ -88,10 +103,19 @@ from .webcam_controller import (
 )
 
 _ANALYZER_FOLLOWUP_TURN_DELAY_SECS = 2.6
+_AUDIO_EMOTION_IGNORE = frozenset({"neutral"})
 
 
-def _build_user_turn_processor() -> UserTurnProcessor:
-    """Smart Turn ends a user turn once its final ASR transcript has arrived."""
+def _build_user_turn_processor(audio_turn_analyzer=None) -> UserTurnProcessor:
+    """Build the user-turn processor using Audio Decisions when enabled, else Smart Turn."""
+    if audio_turn_analyzer is not None:
+        return UserTurnProcessor(
+            user_turn_strategies=UserTurnStrategies(
+                start=[VADUserTurnStartStrategy()],
+                stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=audio_turn_analyzer, wait_for_transcript=True)],
+            ),
+            user_turn_stop_timeout=None,
+        )
     return UserTurnProcessor(user_turn_strategies=UserTurnStrategies(stop=build_smart_turn_stop_strategies()))
 
 
@@ -128,6 +152,9 @@ class VisionTransportAgent(PipelineWorker):
         runner_args: RunnerArguments,
         session_id: str,
         subagent_registry: SubagentRegistry,
+        audio_turn_analyzer: Any = None,
+        audio_turn_settings: dict[str, Any] | None = None,
+        audio_emotion_min_confidence: float = 0.55,
         proactive_directives: dict[str, str] | None = None,
     ) -> None:
         """Initialize the transport owner and build its bridged pipeline.
@@ -158,6 +185,10 @@ class VisionTransportAgent(PipelineWorker):
         self._user_speaking = False
         self._user_turn_open = False
         self._user_turn_started_at: str | None = None
+        self._audio_turn_analyzer = audio_turn_analyzer
+        self._audio_turn_settings: dict[str, Any] = dict(audio_turn_settings or {})
+        self._audio_emotion_min_confidence = audio_emotion_min_confidence
+        self._latest_voice_emotion: tuple[str, float] | None = None
 
         tts_settings_kwargs: dict[str, Any] = {"voice": tts_voice}
         if tts_synthesis_mode:
@@ -256,34 +287,53 @@ class VisionTransportAgent(PipelineWorker):
     def _build_pipeline(self, *, bus: WorkerBus, worker_name: str) -> Pipeline:
         """Build the transport pipeline with a bus bridge in the LLM slot."""
         assistant_aggregator = LLMAssistantAggregator(self._context)
-        self._user_turn_processor = _build_user_turn_processor()
-        return Pipeline(
-            [
-                self._transport.input(),
-                UserMuteProcessor(strategies=[MuteUntilFirstBotCompleteUserMuteStrategy()]),
-                VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2))),
-                self._stt,
-                self._user_turn_processor,
-                BusBridgeProcessor(
-                    bus=bus,
-                    worker_name=worker_name,
-                    exclude_frames=(
-                        ClientConnectedFrame,
-                        LLMFullResponseStartFrame,
-                        LLMTextFrame,
-                        LLMFullResponseEndFrame,
-                        RTVIServerMessageFrame,
-                        SpeechControlParamsFrame,
-                        UserMuteStartedFrame,
-                        UserMuteStoppedFrame,
-                    ),
+        self._user_turn_processor = _build_user_turn_processor(self._audio_turn_analyzer)
+        processors: list[Any] = [
+            self._transport.input(),
+            UserMuteProcessor(strategies=[MuteUntilFirstBotCompleteUserMuteStrategy()]),
+            VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2))),
+            self._stt,
+            self._user_turn_processor,
+            BusBridgeProcessor(
+                bus=bus,
+                worker_name=worker_name,
+                exclude_frames=(
+                    ClientConnectedFrame,
+                    LLMFullResponseStartFrame,
+                    LLMTextFrame,
+                    LLMFullResponseEndFrame,
+                    RTVIServerMessageFrame,
+                    SpeechControlParamsFrame,
+                    UserMuteStartedFrame,
+                    UserMuteStoppedFrame,
                 ),
-                PostAckMediaDispatchProcessor(handler=self),
-                self._tts,
-                self._transport.output(),
-                assistant_aggregator,
-            ]
-        )
+            ),
+            PostAckMediaDispatchProcessor(handler=self),
+        ]
+        if self._audio_turn_analyzer is not None:
+            processors.append(EmotionTagFilter())
+        processors.extend([self._tts, self._transport.output(), assistant_aggregator])
+        return Pipeline(processors)
+
+    def record_voice_emotion(self, update: AudioDecisionUpdate) -> None:
+        """Track the latest vocal emotion probabilities streamed by the audio decision model."""
+        probs = update.answers.get("emotion")
+        if not probs:
+            return
+        label, prob = max(probs.items(), key=lambda item: item[1])
+        self._latest_voice_emotion = (label, prob)
+
+    def consume_voice_emotion(self) -> str | None:
+        """Pop the latest confident non-neutral voice emotion tag for the Speaker LLM."""
+        latest, self._latest_voice_emotion = self._latest_voice_emotion, None
+        if latest is None:
+            return None
+        label, prob = latest
+        if label in _AUDIO_EMOTION_IGNORE or prob < self._audio_emotion_min_confidence:
+            return None
+        tag = f"[Voice emotion: {label}]"
+        logger.info(f"VisionTransportAgent: passing {tag} (p={prob:.2f}) to Speaker")
+        return tag
 
     def _build_latency_observer(self) -> UserBotLatencyObserver:
         """Build the latency observer that emits per-turn metric groups over RTVI."""
@@ -402,12 +452,28 @@ class VisionTransportAgent(PipelineWorker):
             payload = message.data if isinstance(message.data, dict) else {}
             if message.type == "set-voice":
                 await self._apply_set_voice(payload)
+            elif message.type == "audio-turn-settings" and self._audio_turn_analyzer is not None:
+                self._apply_audio_turn_settings(payload)
             elif message.type == "webcam-state":
                 await self._webcam_controller.apply_webcam_state(payload)
             elif message.type == "webcam-chunk":
                 await self._webcam_controller.set_window_seconds(payload)
             elif UploadReceiver.handles(message.type):
                 await self._handle_upload_message(message.type, payload)
+
+    def _apply_audio_turn_settings(self, payload: dict[str, Any]) -> None:
+        """Apply live threshold / silence-fallback adjustments from the UI panel."""
+        if self._audio_turn_analyzer is None:
+            return
+        fallback = audio_turn_fallback(payload.get("fallback_secs"))
+        if fallback is not None:
+            self._audio_turn_settings["fallback_secs"] = None if fallback == "off" else float(fallback)
+            self._audio_turn_analyzer.set_silence_fallback(self._audio_turn_settings["fallback_secs"])
+        threshold = audio_turn_threshold(payload.get("threshold"))
+        if threshold is not None:
+            self._audio_turn_settings["threshold"] = float(threshold)
+            self._audio_turn_analyzer.set_threshold(float(threshold))
+        logger.info(f"Vision Assistant Subagents audio turn settings: {self._audio_turn_settings}")
 
     async def _handle_upload_message(self, message_type: str, payload: dict) -> None:
         """Feed one upload message to the session's receiver and acknowledge it to the client."""
@@ -486,6 +552,10 @@ class VisionTransportAgent(PipelineWorker):
     def is_camera_on(self) -> bool:
         """Return whether live webcam monitoring is currently enabled."""
         return self._webcam_controller.enabled
+
+    def current_media_findings(self) -> str:
+        """Return the latest pinned Media Analyzer findings text, or empty if none."""
+        return self._subagent_board.get_findings(MediaAnalyzerWorker.AGENT_NAME)
 
     def _recent_conversation(self, max_turns: int = 6, max_chars: int = 600) -> str:
         """Render the last few user turns as plain text for the webcam analyzer.

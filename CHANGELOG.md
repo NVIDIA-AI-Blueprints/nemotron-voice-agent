@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Browser UI with several workers.** The browser UI now works with multiple server workers on both WebRTC and WebSocket.
-- **Vision Assistant Subagents.** A cascaded multi-agent vision example (`vision-assistant-subagents`) supporting live webcam vision, uploaded image/audio/video analysis, and reasoning escalation across Cloud, Server, and Single GPU (including Jetson Thor). Defaults to Nemotron 3.5 Bolt E4B and enables vision support for Nemotron 3.5 Bolt 74B, Nemotron 3.5 Super VL, and Nemotron 3 Nano Omni.
+- **Vision Assistant Subagents.** A cascaded multi-agent vision example (`vision-assistant-subagents`) supporting live webcam vision, uploaded image/audio/video analysis, and reasoning escalation across Cloud, Server, and Single GPU (including Jetson Thor). Defaults to Nemotron 3.5 Bolt E4B, enables vision support for Nemotron 3.5 Bolt 74B, Nemotron 3.5 Super VL, and Nemotron 3 Nano Omni, adds optional **Text Decisions** (`nemotron-decision-8b`) on Single GPU for faster turn routing, and enables optional **Audio Decisions** (`dialog-dcn-1`) on Server and Single GPU for streaming turn detection and voice emotion adaptation.
 - **Generic Assistant audio decisions.** The Server and Single GPU recipes now include Audio Decision model turn detection and voice emotion detection, plus inline tool-call indicators in the conversation panel.
 - **Speech pause check-in for Frontend/Backend Live.** Backend work continues while speech is paused. Set `frontend.cascade.speech.pause_check_in_seconds` to change the 20 s check-in delay or to `null` to disable the check-in.
 
