@@ -111,6 +111,12 @@ With `UVICORN_WORKERS > 1` the browser UI works on both transports. `POST /api/s
 
 Across several replicas or hosts, set the same `SESSION_TICKET_SECRET` on every replica so they can redeem each other's tickets. With one host, the server generates the key before it starts the workers. A config too large to fit a ticket (about 6,000 characters once encrypted) is rejected with HTTP 413. A ticket is valid for 120 seconds and can start a session on any worker within that time, so a leaked ticket can still start a session until it expires. Each start gets its own session id, so redeeming a ticket twice does not share state between the two sessions. The WebRTC connection lives in the worker that accepted it. With several workers, a renegotiation such as an ICE restart can reach a different worker and fail with HTTP 400, and the client must then start a new session.
 
+### Balance Sessions Across Workers
+
+With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the worker that wakes first takes the next connection. A few workers can end up with most sessions, and their event loops fall behind. The server balances sessions itself. A worker takes a new connection only while it holds no more sessions than any other live worker, and it takes them one at a time, so a burst of clients also spreads evenly and the load then grows evenly.
+
+You do not configure this. It is active whenever `UVICORN_WORKERS > 1` on a platform with file locks, and it runs the server on the standard asyncio event loop instead of uvloop. If the asyncio internals that it relies on are missing, the worker logs a warning and accepts connections without balancing.
+
 ## Transport Selection
 
 Pipecat registers a separate endpoint for each transport.

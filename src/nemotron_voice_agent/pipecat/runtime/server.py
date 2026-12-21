@@ -88,6 +88,11 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     set_service_context,
 )
 from nemotron_voice_agent.pipecat.runtime.webcam_frame_store import webcam_client_config
+from nemotron_voice_agent.pipecat.runtime.worker_balance import (
+    BalanceMiddleware,
+    balancing_enabled,
+    start_balancer,
+)
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     PIPELINE_AUDIO_IN_SAMPLE_RATE,
     PIPELINE_AUDIO_OUT_SAMPLE_RATE,
@@ -162,6 +167,7 @@ def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) 
         port=args.port,
         workers=workers,
         factory=True,
+        loop="asyncio" if balancing_enabled(workers) else "auto",
         **ssl_kwargs,
     )
 
@@ -735,13 +741,21 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
     )
 
     handler = SmallWebRTCRequestHandler(host=host)
+    workers = parse_env_int("UVICORN_WORKERS", 1, min_value=1)
+    balancing = balancing_enabled(workers)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.worker_balancer = await start_balancer(workers) if balancing else None
         yield
+        if app.state.worker_balancer is not None:
+            await app.state.worker_balancer.stop()
         await handler.close()
 
     app = FastAPI(lifespan=lifespan)
+    app.state.worker_balancer = None
+    if balancing:
+        app.add_middleware(BalanceMiddleware, balancer_ref=lambda: app.state.worker_balancer)
 
     app.add_middleware(
         CORSMiddleware,
