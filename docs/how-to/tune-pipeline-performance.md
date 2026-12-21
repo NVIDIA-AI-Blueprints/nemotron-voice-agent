@@ -117,6 +117,10 @@ With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the wor
 
 You do not configure this. It is active whenever `UVICORN_WORKERS > 1` on a platform with file locks, and it runs the server on the standard asyncio event loop instead of uvloop. If the asyncio internals that it relies on are missing, the worker logs a warning and accepts connections without balancing.
 
+### Connection Setup Cost
+
+Setup work that is the same for every session does not run on a worker's event loop while other sessions are active. The Generic and Multilingual Assistants build their Silero voice activity detection (VAD) parameters on a worker thread. The server parses YAML catalogs once and reuses them until the file changes. Each worker imports the selected example's pipeline when it starts instead of on the first client. WebSocket per-message compression is off, because raw PCM does not compress.
+
 ### Default Thread Pool
 
 The Generic and Multilingual Assistants hold one thread of the event loop's default thread pool for each active streaming automatic speech recognition (ASR) session. The readiness checks that run before a WebSocket is accepted use the same pool. The standard pool has 32 threads, so a worker that holds 32 sessions cannot start the next readiness check and refuses the client with `Health check timed out` although every model is healthy. Each worker therefore runs with a 512-thread pool, so the pool never limits the number of sessions. Threads start only when needed.

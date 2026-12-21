@@ -157,7 +157,7 @@ def _parse_min_int(value: str, minimum: int = 1) -> int:
 
 def _run_single_worker(args: argparse.Namespace, app: FastAPI, ssl_kwargs: dict) -> None:
     """Run uvicorn with a pre-built app instance."""
-    uvicorn.run(app, host=args.host, port=args.port, **ssl_kwargs)
+    uvicorn.run(app, host=args.host, port=args.port, ws_per_message_deflate=False, **ssl_kwargs)
 
 
 def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) -> None:
@@ -170,6 +170,7 @@ def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) 
         workers=workers,
         factory=True,
         loop="asyncio" if balancing_enabled(workers) else "auto",
+        ws_per_message_deflate=False,
         **ssl_kwargs,
     )
 
@@ -750,6 +751,10 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
     async def lifespan(app: FastAPI):
         executor = ThreadPoolExecutor(max_workers=_DEFAULT_EXECUTOR_THREADS, thread_name_prefix="nva-default")
         asyncio.get_running_loop().set_default_executor(executor)
+        try:
+            await asyncio.to_thread(examples_registry.resolve_bot, selected_example)
+        except Exception as exc:
+            logger.warning(f"Could not import the {fallback_example_key} pipeline at start: {exc}")
         app.state.worker_balancer = await start_balancer(workers) if balancing else None
         yield
         if app.state.worker_balancer is not None:

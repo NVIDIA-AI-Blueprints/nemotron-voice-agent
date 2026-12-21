@@ -357,12 +357,13 @@ async def bot(runner_args: RunnerArguments) -> None:
     context = LLMContext(messages)
     preserve_prompt_messages = len(messages)
 
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=_build_multilingual_user_aggregator_params(
-            welcome_enabled, vad_only=transcribe_asr, vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5)
-        ),
+    user_params = await asyncio.to_thread(
+        _build_multilingual_user_aggregator_params,
+        welcome_enabled,
+        vad_only=transcribe_asr,
+        vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5),
     )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
     logger.info(
         f"Chat history summarization enabled: recent_turns={CHAT_HISTORY_RECENT_TURNS}, "
         f"preserve_prompt_messages={preserve_prompt_messages}"

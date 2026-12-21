@@ -395,7 +395,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     if audio_turn_analyzer is not None:
         vad_stop = asr_entry.get("vad_stop_secs", 0.5) if transcribe_asr else 0.2
         user_params = LLMUserAggregatorParams(
-            vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=vad_stop)),
+            vad_analyzer=await asyncio.to_thread(SileroVADAnalyzer, params=VADParams(stop_secs=vad_stop)),
             user_mute_strategies=build_user_mute_strategies(welcome_enabled),
             user_turn_strategies=UserTurnStrategies(
                 start=[VADUserTurnStartStrategy()],
@@ -404,7 +404,8 @@ async def bot(runner_args: RunnerArguments) -> None:
             user_turn_stop_timeout=None,
         )
     else:
-        user_params = build_user_aggregator_params(
+        user_params = await asyncio.to_thread(
+            build_user_aggregator_params,
             welcome_enabled,
             vad_only=transcribe_asr,
             vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5),
