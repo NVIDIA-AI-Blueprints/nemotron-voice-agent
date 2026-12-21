@@ -35,7 +35,7 @@ from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.processors.frameworks.rtvi.observer import RTVIFunctionCallReportLevel, RTVIObserverParams
 from pipecat.runner.types import RunnerArguments
 from pipecat.services.nvidia.llm import NvidiaLLMService, NvidiaLLMSettings
-from pipecat.services.nvidia.stt import NvidiaSTTService, NvidiaSTTSettings
+from pipecat.services.nvidia.stt import NvidiaSTTSettings
 from pipecat.services.nvidia.tts import NvidiaTTSService, NvidiaTTSSettings
 from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy, VADUserTurnStartStrategy
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
@@ -75,6 +75,7 @@ from nemotron_voice_agent.pipecat.shared.audio_decision import (
     create_audio_decision_turn_analyzer,
 )
 from nemotron_voice_agent.pipecat.shared.audio_recorder import create_audio_recorder
+from nemotron_voice_agent.pipecat.shared.batched_stt import BatchedNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.nemotron_speech_text_filter import nemotron_speech_text_transform
 from nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm import (
     NvidiaStreamingLLMService,
@@ -216,7 +217,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             ),
         )
     else:
-        stt = NvidiaSTTService(**asr_kwargs, stop_history=320)
+        stt = BatchedNvidiaSTTService(**asr_kwargs, stop_history=320, batch_ms=160)
     logger.info(
         f"ASR: server={asr_server}, ssl={asr_ssl}, function_id={asr_function_id or '(default)'}, "
         f"language={asr_language_code or '(default)'}, punctuation={asr_automatic_punctuation}"

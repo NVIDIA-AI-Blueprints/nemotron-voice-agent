@@ -125,6 +125,23 @@ Setup work that is the same for every session does not run on a worker's event l
 
 The Generic and Multilingual Assistants hold one thread of the event loop's default thread pool for each active streaming automatic speech recognition (ASR) session. The readiness checks that run before a WebSocket is accepted use the same pool. The standard pool has 32 threads, so a worker that holds 32 sessions cannot start the next readiness check and refuses the client with `Health check timed out` although every model is healthy. Each worker therefore runs with a 512-thread pool, so the pool never limits the number of sessions. Threads start only when needed.
 
+### ASR Input Batching
+
+The transport delivers audio in 32 ms frames. When the Generic and Multilingual Assistants use the streaming ASR service, they join five frames into one 160 ms message before they reach it, which cuts the CPU cost of each session. The Transcribe ASR service is not batched. The voice activity detector still reads the original frames, so speech detection timing does not change. The batch length is fixed in each example's `pipeline.py` and has no setting.
+
+## Transport Selection
+
+Pipecat registers a separate endpoint for each transport.
+
+| Transport | Endpoint | Best For |
+|-----------|----------|----------|
+| **WebRTC** | `POST /api/offer` | Direct browser sessions using WebRTC media transport |
+| **WebSocket** | `WS /api/ws` | RTVI testing and integrations that handle audio framing and playback |
+
+For a custom telephony bridge or server-to-server integration, the WebSocket endpoint uses the Pipecat client frame format. It is not a SIP endpoint. WebRTC provides media transport and jitter handling for browser clients. Compare playback gaps and interruption delay on your target client under load rather than assuming one transport always has lower latency.
+
+<a id="choosing-which-transports-are-exposed"></a>
+
 ### Choose Transports for the Browser
 
 Set `pipecat.transports` in [`examples_registry.yaml`](../../examples_registry.yaml) to choose which transports the browser offers. `TRANSPORT_SELECTION` overrides the registry value. The server keeps both endpoints registered for every value.
