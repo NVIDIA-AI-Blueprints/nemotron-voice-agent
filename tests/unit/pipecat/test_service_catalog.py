@@ -957,6 +957,7 @@ class HostRuntimeRewriteTests(unittest.TestCase):
             ("base_url", "http://nemotron-35-super-vl:8000/v1"): "http://localhost:18001/v1",
             ("base_url", "http://nemotron-35-super-vl-vllm:8000/v1"): "http://localhost:18001/v1",
             ("base_url", "http://nemotron-35-bolt-vllm:8000/v1"): "http://localhost:18003/v1",
+            ("base_url", "http://nemotron-35-decision-vllm:8000/v1"): "http://localhost:18006/v1",
             ("server", "magpie-multilingual-tts-service:50051"): "localhost:50151",
             ("server", "parakeet-ctc-asr:50052"): "localhost:50352",
             ("server", "http://nemotron-transcribe:9000/v1"): "http://localhost:9002/v1",

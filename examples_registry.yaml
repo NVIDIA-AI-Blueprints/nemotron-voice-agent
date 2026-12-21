@@ -80,7 +80,10 @@ pipecat:
         llm: [nemotron-bolt-4b, nemotron-bolt-74b, nemotron-omni-nvfp4, nemotron-super]
         asr: [nemotron-asr-streaming-english]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
-      capabilities: [attachments, webcam]
+        text-decisions: [nemotron-decision-8b]
+        audio-decisions: [dialog-dcn-1]
+      optional_services: [text-decisions, audio-decisions]
+      capabilities: [attachments, webcam, audio_turns]
       defaults:
         prompt: [vision_subagents_assistant]
       bot: nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.pipeline:bot

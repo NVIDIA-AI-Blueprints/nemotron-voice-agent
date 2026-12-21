@@ -27,6 +27,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from loguru import logger
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.runner.types import RunnerArguments
 from pipecat.services.nvidia.stt import NvidiaSTTService, NvidiaSTTSettings
 from pipecat.workers.runner import WorkerRunner
@@ -37,7 +38,7 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
     SpeechTranscriber,
 )
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.speaker import (
-    SpeakerTurnPrompts,
+    SpeakerDecisionConfig,
     SpeakerVisionAgent,
 )
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.thinker import ThinkerWorker
@@ -55,13 +56,44 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     parse_json_dict,
     resolve_prompt,
 )
+from nemotron_voice_agent.pipecat.shared.audio_decision import (
+    AudioDecisionQuestion,
+    AudioDecisionUpdate,
+    audio_decision_message,
+    create_audio_decision_turn_analyzer,
+)
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import create_transport as _create_transport
 from nemotron_voice_agent.pipecat.shared.subagents import SubagentRegistry, load_subagent_registry
+from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
 load_dotenv(override=True)
 
 _SUBAGENTS_YAML = Path(__file__).resolve().parent / "subagents.yaml"
 _FRAGMENT_PATTERN = re.compile(r"\{\{(\w+)\}\}")
+AUDIO_DECISION_QUESTIONS = (
+    AudioDecisionQuestion(
+        id="emotion",
+        text="How does the user sound?",
+        options={
+            "frustrated": "Frustrated, annoyed, impatient, or angry.",
+            "happy": "Happy, pleased, or cheerful.",
+            "neutral": "Neutral and calm.",
+            "confused": "Confused, lost, or unsure what is going on.",
+        },
+    ),
+)
+AUDIO_EMOTION_MIN_CONFIDENCE = 0.55
+AUDIO_EMOTION_GUIDANCE = (
+    "VOICE EMOTION ADAPTATION: Occasionally a user message ends with a private bracketed note "
+    "describing their vocal tone (frustrated, confused, or happy). Only when that note is present, "
+    "adapt your tone and response style (if there is no note, reply normally):\n"
+    "- frustrated: Respond calmly and empathetically first, apologize briefly for any friction, avoid sounding "
+    "defensive or robotic, and immediately offer concrete suggestions or next steps.\n"
+    "- confused: Reassure them warmly and clarify simply in plain everyday words.\n"
+    "- happy: Match their warmth with genuinely upbeat, celebratory energy while helping.\n"
+    "Never echo, repeat, or mention the bracketed tone note in your reply, never say you detected their "
+    "emotion, and never say 'you sound happy/frustrated/confused'."
+)
 
 
 def subagent_registry() -> SubagentRegistry:
@@ -113,11 +145,51 @@ def _agent_prompt_content(catalog: dict, agent_name: str, prompt_name: str) -> s
     return _expand_fragments(content.strip(), catalog) if isinstance(content, str) else ""
 
 
-def _speaker_turn_prompts(catalog: dict) -> SpeakerTurnPrompts:
-    """Load the Speaker's per-turn instructions from the prompt catalog."""
-    return SpeakerTurnPrompts(
-        envelope_contract=_agent_prompt_content(catalog, "SpeakerAgent", "envelope_contract"),
-        visual_reminder=_agent_prompt_content(catalog, "SpeakerAgent", "visual_reminder"),
+def _speaker_decision_config(catalog: dict, body: dict) -> SpeakerDecisionConfig | None:
+    """Build ``SpeakerDecisionConfig`` when the optional ``text-decisions`` slot is active."""
+    base_url = str(body.get("text_decisions_url") or "").strip()
+    model_id = str(body.get("text_decisions_model_id") or "").strip()
+    if not (base_url and model_id):
+        return None
+    raw_threshold = body.get("text_decisions_threshold")
+    try:
+        min_confidence = (
+            max(0.0, min(1.0, float(raw_threshold)))
+            if raw_threshold not in (None, "") and not isinstance(raw_threshold, bool)
+            else 0.5
+        )
+    except (TypeError, ValueError):
+        min_confidence = 0.5
+    return SpeakerDecisionConfig(
+        client=TextDecisionClient(base_url=base_url, model_id=model_id),
+        turn_action_instructions=_agent_prompt_content(catalog, "SpeakerAgent", "decision_turn_instructions"),
+        turn_action_criteria={
+            action: _agent_prompt_content(catalog, "SpeakerAgent", f"decision_turn_{action}")
+            for action in ("respond", "think", "analyze_attachment", "capture_highres", "clarify")
+        },
+        media_action_instructions=_agent_prompt_content(catalog, "SpeakerAgent", "decision_media_instructions"),
+        media_action_criteria={
+            action: _agent_prompt_content(catalog, "SpeakerAgent", f"decision_media_{action}")
+            for action in ("none", "new", "rerun")
+        },
+        action_directives={
+            key: _agent_prompt_content(catalog, "SpeakerAgent", f"directive_{key}")
+            for key in ("think", "analyze_attachment", "capture_highres", "clarify", "missing_upload")
+        },
+        live_camera_instructions=_agent_prompt_content(catalog, "SpeakerAgent", "decision_live_camera_instructions"),
+        live_camera_criteria={
+            choice: _agent_prompt_content(catalog, "SpeakerAgent", f"decision_live_camera_{choice}")
+            for choice in ("yes", "no")
+        },
+        missing_upload_instructions=_agent_prompt_content(
+            catalog, "SpeakerAgent", "decision_missing_upload_instructions"
+        ),
+        missing_upload_criteria={
+            choice: _agent_prompt_content(catalog, "SpeakerAgent", f"decision_missing_upload_{choice}")
+            for choice in ("yes", "no")
+        },
+        camera_off_directive=_agent_prompt_content(catalog, "SpeakerAgent", "directive_camera_off"),
+        min_confidence=min_confidence,
     )
 
 
@@ -168,9 +240,15 @@ async def bot(runner_args: RunnerArguments) -> None:
         body.get("prompt_key", ""),
     )
     base_system_content = _expand_fragments(base_system_content, prompt_catalog)
+    decision_config = _speaker_decision_config(prompt_catalog, body)
+    audio_decisions_enabled = (
+        bool(str(body.get("audio_decisions_url") or "").strip()) and body.get("audio_turn_detection") == "true"
+    )
     logger.info(
         f"Starting Vision Assistant Subagents pipeline "
-        f"(prompt={prompt_key}, agents=transport,speaker,media,webcam,thinker)"
+        f"(prompt={prompt_key}, text_decisions={'on' if decision_config else 'off'}, "
+        f"audio_decisions={'on' if audio_decisions_enabled else 'off'}, "
+        f"agents=transport,speaker,media,webcam,thinker)"
     )
 
     default_llm = load_service_entry("llm", "")
@@ -189,6 +267,8 @@ async def bot(runner_args: RunnerArguments) -> None:
     system_content = base_system_content
     if system_prompt_override:
         system_content = f"{base_system_content}\n\n{system_prompt_override}".strip()
+    if audio_decisions_enabled:
+        system_content = f"{system_content}\n\n{AUDIO_EMOTION_GUIDANCE}".strip()
     registry = subagent_registry()
     context = LLMContext([{"role": "system", "content": system_content}])
 
@@ -208,6 +288,53 @@ async def bot(runner_args: RunnerArguments) -> None:
     stt, transcriber = _create_asr(body)
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+    audio_turn_analyzer = None
+    audio_turn_settings: dict = {}
+    transport_agent_ref: list[VisionTransportAgent] = []
+    if audio_decisions_enabled:
+        audio_decisions_url = str(body.get("audio_decisions_url") or "").strip()
+        audio_decisions_backend = str(body.get("audio_decisions_backend") or "").strip()
+
+        async def on_audio_decision_update(update: AudioDecisionUpdate) -> None:
+            if transport_agent_ref:
+                transport_agent_ref[0].record_voice_emotion(update)
+                await transport_agent_ref[0].queue_frame(RTVIServerMessageFrame(data=audio_decision_message(update)))
+
+        analyzer_kwargs: dict = {
+            "base_url": audio_decisions_url,
+            "context": context,
+            "extra_questions": AUDIO_DECISION_QUESTIONS,
+            "on_update": on_audio_decision_update,
+        }
+        raw_fallback = body.get("audio_turn_fallback_secs")
+        if raw_fallback not in (None, ""):
+            raw_fb = str(raw_fallback).strip().lower()
+            analyzer_kwargs["silence_fallback_secs"] = None if raw_fb == "off" else float(raw_fb)
+        if body.get("audio_turn_threshold") not in (None, ""):
+            analyzer_kwargs["threshold"] = float(body["audio_turn_threshold"])
+        if body.get("audio_turn_history_messages") not in (None, ""):
+            analyzer_kwargs["history_messages"] = int(body["audio_turn_history_messages"])
+
+        audio_turn_analyzer = create_audio_decision_turn_analyzer(audio_decisions_backend, **analyzer_kwargs)
+        audio_turn_settings = {
+            "threshold": analyzer_kwargs.get("threshold"),
+            "fallback_secs": analyzer_kwargs.get("silence_fallback_secs"),
+        }
+        logger.info(
+            f"Vision Assistant Subagents audio decisions enabled: backend={audio_decisions_backend}, "
+            f"url={audio_decisions_url}, threshold={audio_turn_settings['threshold']}, "
+            f"silence_fallback={audio_turn_settings['fallback_secs']}s"
+        )
+
+    raw_emotion_min = body.get("audio_emotion_min_confidence")
+    try:
+        audio_emotion_min_confidence = (
+            max(0.0, min(1.0, float(raw_emotion_min)))
+            if raw_emotion_min not in (None, "") and not isinstance(raw_emotion_min, bool)
+            else AUDIO_EMOTION_MIN_CONFIDENCE
+        )
+    except (TypeError, ValueError):
+        audio_emotion_min_confidence = AUDIO_EMOTION_MIN_CONFIDENCE
     transport_agent = VisionTransportAgent(
         bus=runner.bus,
         transport=transport,
@@ -224,6 +351,9 @@ async def bot(runner_args: RunnerArguments) -> None:
         runner_args=runner_args,
         session_id=session_id,
         subagent_registry=registry,
+        audio_turn_analyzer=audio_turn_analyzer,
+        audio_turn_settings=audio_turn_settings,
+        audio_emotion_min_confidence=audio_emotion_min_confidence,
         proactive_directives={
             key: _agent_prompt_content(prompt_catalog, "TransportAgent", key)
             for key in (
@@ -234,13 +364,13 @@ async def bot(runner_args: RunnerArguments) -> None:
             )
         },
     )
+    transport_agent_ref.append(transport_agent)
     speaker_agent = SpeakerVisionAgent(
         context=context,
         api_key=api_key,
         base_url=base_url,
         model_id=model_id,
         extra_params=extra_params,
-        turn_prompts=_speaker_turn_prompts(prompt_catalog),
         media_analysis_prompt_handler=transport_agent.queue_media_analysis_prompt,
         uploaded_attachment_available=transport_agent.has_uploaded_attachment,
         attachment_pending=transport_agent.is_attachment_pending,
@@ -248,7 +378,14 @@ async def bot(runner_args: RunnerArguments) -> None:
         highres_capture_handler=transport_agent.queue_highres_capture,
         visual_status_provider=transport_agent.current_visual_status,
         camera_on_provider=transport_agent.is_camera_on,
+        media_findings_provider=transport_agent.current_media_findings,
         user_turn_handler=transport_agent.on_user_turn_heard,
+        decision_config=decision_config,
+        fallback_envelope_contract=_agent_prompt_content(prompt_catalog, "SpeakerAgent", "fallback_envelope_contract"),
+        fallback_missing_upload_response=_agent_prompt_content(
+            prompt_catalog, "SpeakerAgent", "fallback_missing_upload"
+        ),
+        voice_emotion_provider=transport_agent.consume_voice_emotion if audio_decisions_enabled else None,
     )
     media_analyzer_agent = MediaAnalyzerWorker(
         api_key=api_key,

@@ -7,6 +7,8 @@ services:
     profiles:
       - generic-assistant/server
       - generic-assistant/single-gpu
+      - vision-assistant-subagents/server
+      - vision-assistant-subagents/single-gpu
     build:
       context: ./dialog-dcn
       dockerfile: Dockerfile

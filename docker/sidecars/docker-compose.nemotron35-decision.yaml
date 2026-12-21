@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Nemotron 3.5 Decision 8B (NVFP4) sidecar for fast /v1/systemone turn-action routing.
+services:
+  nemotron-35-decision-vllm:
+    profiles:
+      - vision-assistant-subagents/single-gpu
+      - nemotron-35-decision-single-gpu
+    # Pinned to a multi-arch (amd64 + arm64) nightly containing /v1/systemone until the next versioned release.
+    image: vllm/vllm-openai:nightly-b94097132064dde40977bb3fd8d4dc211c30f623
+    pull_policy: if_not_present
+    shm_size: 4GB
+    env_file:
+      - ../../.env
+    environment:
+      - FLASHINFER_DISABLE_VERSION_CHECK=1
+    ports:
+      - "18006:8000"
+    volumes:
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+      - ${HOME}/.cache/flashinfer:/root/.cache/flashinfer
+      - llm_cache:/root/.cache/vllm
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        gpu_name="$$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)"
+        compute_cap="$$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1)"
+        device_model=""
+        dmi_product=""
+        [[ -r /proc/device-tree/model ]] && device_model="$$(tr -d '\0' </proc/device-tree/model)"
+        [[ -r /sys/class/dmi/id/product_name ]] && dmi_product="$$(tr -d '\0' </sys/class/dmi/id/product_name)"
+        compute_major="$${compute_cap%%.*}"
+        compute_minor="$${compute_cap#*.}"
+        extra_args=()
+
+        if [[ "$${gpu_name}" == *"NVIDIA GB10"* || "$${dmi_product}" == *"DGX_Spark"* ]]; then
+          echo "Decision 8B recipe: DGX Spark / NVFP4"
+        elif [[ "$${device_model}" == *"Jetson"* && "$${device_model}" == *"Thor"* ]] ||
+             [[ "$${dmi_product}" == *"Jetson"* && "$${dmi_product}" == *"Thor"* ]]; then
+          echo "Decision 8B recipe: Jetson Thor / NVFP4"
+          export MAX_JOBS=1
+          echo "FlashInfer JIT: MAX_JOBS=1"
+        elif [[ "$${compute_major}" =~ ^[0-9]+$$ ]] && (( compute_major >= 10 )); then
+          echo "Decision 8B recipe: Blackwell workstation / NVFP4"
+        elif [[ "$${compute_major}" == "9" ]] ||
+             [[ "$${compute_major}" == "8" && "$${compute_minor}" =~ ^[0-9]+$$ && "$${compute_minor}" -ge 9 ]]; then
+          echo "Decision 8B recipe: Hopper/Ada workstation / NVFP4 W4A16 via Marlin"
+          extra_args+=(--quantization modelopt_fp4)
+        elif [[ "$${compute_major}" == "8" ]]; then
+          echo "Decision 8B recipe: Ampere workstation / NVFP4 W4A16 via Marlin"
+          extra_args+=(--quantization modelopt_fp4 --linear-backend marlin)
+        else
+          echo "Unsupported GPU for Decision 8B single-GPU (needs SM80+): $${gpu_name:-unknown} $${compute_cap:-unknown}" >&2
+          exit 1
+        fi
+
+        total="$$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ')"
+        if ! [[ "$${total}" =~ ^[0-9]+$$ ]]; then
+          total="$$(awk '/MemTotal/ {printf "%d", $$2/1024}' /proc/meminfo)"
+        fi
+        # Target ~10 GiB (6.7 GiB weights + runtime buffers), clamped to [0.08, 0.25].
+        util="$${DECISION_GPU_MEMORY_UTILIZATION:-$$(awk -v t="$${total}" 'BEGIN { u=10240/t; if (u<0.08) u=0.08; if (u>0.25) u=0.25; printf "%.2f", u }')}"
+        echo "Decision 8B VRAM plan: $${total}MiB total -> --gpu-memory-utilization $${util}"
+
+        exec vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 \
+          --host 0.0.0.0 \
+          --port 8000 \
+          --served-model-name nvidia/nemotron-3.5-decision-8b \
+          --max-model-len 32768 \
+          --max-num-batched-tokens 32768 \
+          --gpu-memory-utilization "$${util}" \
+          --disable-flashinfer-autotune \
+          "$${extra_args[@]}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 600s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  llm_cache:

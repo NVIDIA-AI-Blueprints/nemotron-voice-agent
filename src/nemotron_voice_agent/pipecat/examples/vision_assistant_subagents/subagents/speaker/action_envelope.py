@@ -1,40 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Speaker's per-turn action envelope: its vocabulary and normalization.
-
-Each Speaker turn is one JSON object declaring exactly one owned action. This
-module knows the envelope's shape and how to reduce a model's output to a
-structurally safe one; deciding what to do with the result belongs to the agent.
-"""
+"""Speaker turn-action vocabulary and deterministic session guardrails."""
 
 from __future__ import annotations
 
-import re
-from collections.abc import Mapping
+import json
 from typing import Any
 
 TURN_ACTIONS = frozenset({"respond", "think", "analyze_attachment", "capture_highres", "clarify"})
 MEDIA_ACTIONS = frozenset({"none", "new", "rerun"})
-INPUT_SOURCES = frozenset({"none", "live_webcam", "uploaded_attachment"})
-MEDIA_FIELD_PREFIXES = ("- selected_input_source:", "- media_analysis_action:", "- media_analysis_prompt:")
-
-ACTION_FALLBACK_RESPONSE = "Let me think that through carefully."
-MISSING_UPLOAD_RESPONSE = "Please upload or attach the file first, then I can take a look."
-
-
-def lean_contract(full_instruction: str) -> str:
-    """Derive the lean contract by dropping the media-routing field lines."""
-    lines = [line for line in full_instruction.splitlines() if not line.strip().startswith(MEDIA_FIELD_PREFIXES)]
-    return "\n".join(lines)
-
-
-def clean_spoken_response_artifacts(text: str) -> str:
-    """Remove worker-only prompt fragments if the model leaks them into speech."""
-    cleaned = text.strip()
-    cleaned = cleaned.replace("Answer only with the final user-facing result.", "")
-    cleaned = cleaned.replace("Answer only with the final user-facing result", "")
-    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _one_of(value: Any, allowed: frozenset[str], default: str) -> str:
@@ -53,96 +28,67 @@ def normalize_turn_action(value: Any) -> str:
     return _one_of(value, TURN_ACTIONS, "")
 
 
-def normalize_selected_input_source(value: Any) -> str:
-    """Coerce an input source to a known value, defaulting to ``none``."""
-    return _one_of(value, INPUT_SOURCES, "none")
+def apply_decision_guardrails(
+    raw_action: Any,
+    raw_media_action: Any,
+    *,
+    camera_on: bool,
+    upload_available: bool,
+    upload_pending: bool,
+) -> tuple[str, str, bool]:
+    """Validate and enforce deterministic session guardrails on a text-decision result.
+
+    Returns ``(turn_action, media_analysis_action, missing_upload)``.
+    """
+    action = normalize_turn_action(raw_action) or "respond"
+    media_action = normalize_media_analysis_action(raw_media_action)
+    if action == "analyze_attachment" and not upload_available:
+        return "clarify", "none", True
+    if action == "capture_highres" and not camera_on:
+        return "respond", "none", False
+    if action == "analyze_attachment":
+        if upload_pending:
+            media_action = "new"
+        elif media_action not in {"new", "rerun"}:
+            media_action = "rerun"
+        return action, media_action, False
+    return action, "none", False
 
 
-def normalize_action_envelope(
-    raw_payload: Mapping[str, Any],
+def parse_fallback_envelope(
+    raw_text: str,
     *,
     transcript: str,
-    response: str,
-) -> tuple[dict[str, Any], str]:
-    """Normalize turn ownership from turn_action, the single source of intent.
+    camera_on: bool,
+    upload_available: bool,
+    upload_pending: bool,
+    missing_upload_response: str = "",
+) -> tuple[str, str, str, str]:
+    """Parse a JSON fallback action envelope when ``text-decisions`` is unavailable.
 
-    Missing intent is inferred from the argument fields, and an action carrying another
-    action's arguments is resolved by one bounded Thinker fallback.
+    Returns ``(spoken_response, turn_action, media_analysis_action, query)``.
     """
-    payload = dict(raw_payload)
-    payload.pop("needs_thinking", None)
-    payload.pop("request_highres_capture", None)
-    action = normalize_turn_action(payload.get("turn_action"))
-    source = normalize_selected_input_source(payload.get("selected_input_source"))
-    media_action = normalize_media_analysis_action(payload.get("media_analysis_action"))
-    media_prompt = str(payload.get("media_analysis_prompt", "")).strip()
-    highres_query = str(payload.get("highres_query", "")).strip()
-    media_requested = source == "uploaded_attachment" or media_action in {"new", "rerun"} or bool(media_prompt)
-    capture_requested = bool(highres_query)
+    try:
+        payload = json.loads(raw_text)
+    except (json.JSONDecodeError, TypeError):
+        payload = None
+    if not isinstance(payload, dict):
+        return raw_text.strip(), "respond", "none", transcript
 
-    inferred: list[str] = []
-    if media_requested:
-        inferred.append("analyze_attachment")
-    if capture_requested:
-        inferred.append("capture_highres")
-
-    recovery = ""
-    if not action:
-        if len(inferred) == 1:
-            action = inferred[0]
-            recovery = f"inferred {action} from argument fields"
-        elif not inferred and response:
-            action = "respond"
-            recovery = "inferred respond from response-only envelope"
-        else:
-            return _thinking_fallback_payload(payload), "missing or invalid turn_action with ambiguous ownership"
-
-    conflicts = set(inferred) - {action}
-    if conflicts:
-        return _thinking_fallback_payload(payload), (
-            f"turn_action {action} contradicted arguments for {', '.join(sorted(conflicts))}"
-        )
-
-    if action != "capture_highres" and not response.strip():
-        return _thinking_fallback_payload(payload), f"turn_action {action} is missing its spoken response"
-
-    if action in {"respond", "clarify", "think"}:
-        payload.update(
-            selected_input_source="none",
-            media_analysis_action="none",
-            media_analysis_prompt="",
-            highres_query="",
-        )
-    elif action == "analyze_attachment":
-        payload.update(
-            selected_input_source="uploaded_attachment",
-            media_analysis_action=media_action if media_action in {"new", "rerun"} else "new",
-            media_analysis_prompt=media_prompt or transcript,
-            highres_query="",
-        )
-    elif action == "capture_highres":
-        query = highres_query or transcript
-        if not query:
-            return _thinking_fallback_payload(payload), "high-resolution capture is missing a query"
-        payload.update(
-            selected_input_source="none",
-            media_analysis_action="none",
-            media_analysis_prompt="",
-            highres_query=query,
-        )
-
-    payload["turn_action"] = action
-    return payload, recovery
-
-
-def _thinking_fallback_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    normalized = dict(payload)
-    normalized.update(
-        turn_action="think",
-        highres_query="",
-        selected_input_source="none",
-        media_analysis_action="none",
-        media_analysis_prompt="",
-        _action_fallback=True,
+    spoken = str(payload.get("response") or "").strip()
+    action, media_action, missing_upload = apply_decision_guardrails(
+        payload.get("turn_action"),
+        payload.get("media_analysis_action"),
+        camera_on=camera_on,
+        upload_available=upload_available,
+        upload_pending=upload_pending,
     )
-    return normalized
+    if missing_upload:
+        return missing_upload_response or spoken, "clarify", "none", transcript
+    if action == "analyze_attachment":
+        query = str(payload.get("media_analysis_prompt") or "").strip() or transcript
+    elif action == "capture_highres":
+        query = str(payload.get("highres_query") or "").strip() or transcript
+    else:
+        query = transcript
+    return spoken, action, media_action, query

@@ -42,7 +42,7 @@ from nemotron_voice_agent.core.settings import (
 PROMPTS_FILENAME = "prompts.yaml"
 TOOLS_FILENAME = "tools.yaml"
 SERVICE_RECIPES: tuple[str, ...] = ("auto", "cloud", *SELF_HOSTED_RECIPES)
-SERVICE_CATEGORIES: tuple[str, ...] = ("llm", "asr", "tts", "audio-decisions")
+SERVICE_CATEGORIES: tuple[str, ...] = ("llm", "asr", "tts", "audio-decisions", "text-decisions")
 ExampleServiceConfig = Mapping[str, Any]
 
 
@@ -271,6 +271,7 @@ _HOST_RUNTIME_PORT_OVERRIDES: dict[tuple[str, int], int] = {
     ("nemotron-35-bolt-e4b-vllm", 8000): 18004,
     ("nvidia-llm-vllm", 8000): 18000,
     ("dynamo-frontend", 8000): 18005,
+    ("nemotron-35-decision-vllm", 8000): 18006,
     ("dialog-dcn", 8610): 8610,
     **{
         (service, ports.grpc): ports.host_grpc
@@ -661,8 +662,20 @@ _CATALOG_HYDRATION: tuple[tuple[str, str, dict[str, str], str, str], ...] = (
             "threshold": "audio_turn_threshold",
             "silence_fallback_secs": "audio_turn_fallback_secs",
             "history_messages": "audio_turn_history_messages",
+            "emotion_min_confidence": "audio_emotion_min_confidence",
         },
         "audio_decisions_settings",
+        "",
+    ),
+    (
+        "text_decisions_id",
+        "text-decisions",
+        {
+            "base_url": "text_decisions_url",
+            "model_id": "text_decisions_model_id",
+            "threshold": "text_decisions_threshold",
+        },
+        "text_decisions_settings",
         "",
     ),
 )

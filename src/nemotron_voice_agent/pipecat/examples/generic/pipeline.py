@@ -353,7 +353,16 @@ async def bot(runner_args: RunnerArguments) -> None:
     preserve_prompt_messages = len(messages)
 
     if audio_decisions_enabled:
-        emotion_injector = EmotionContextInjector(min_confidence=AUDIO_EMOTION_MIN_CONFIDENCE)
+        raw_emotion_min = body.get("audio_emotion_min_confidence")
+        try:
+            emotion_min_confidence = (
+                max(0.0, min(1.0, float(raw_emotion_min)))
+                if raw_emotion_min not in (None, "") and not isinstance(raw_emotion_min, bool)
+                else AUDIO_EMOTION_MIN_CONFIDENCE
+            )
+        except (TypeError, ValueError):
+            emotion_min_confidence = AUDIO_EMOTION_MIN_CONFIDENCE
+        emotion_injector = EmotionContextInjector(min_confidence=emotion_min_confidence)
 
         async def on_audio_decision_update(update: AudioDecisionUpdate) -> None:
             emotion_injector.update(update)
