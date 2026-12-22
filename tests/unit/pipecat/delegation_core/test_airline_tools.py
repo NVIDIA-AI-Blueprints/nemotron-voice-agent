@@ -89,6 +89,7 @@ class AirlineToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(preview["change"]["no_charge_because_cancelled"])
         done = await self.run_tool("modify_existing_booking", confirmed=True, **move)
         self.assertEqual((done["status"], done["booking"]["flight_number"]), ("confirmed", "DA305"))
+        self.assertEqual(done["booking"]["total"], listed["bookings"][0]["total"])  # still what was paid
         self.assertTrue(
             await self.fails("modify_existing_booking", confirmed=True, **(move | {"flight_number": "DA301"}))
         )
@@ -96,9 +97,11 @@ class AirlineToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_change_applies_only_after_its_preview_played_alone_and_the_caller_answered(self):
         alone = []
 
-        async def cancel(turn, confirmed, *played):
+        async def cancel(turn, confirmed, *played, prior=frozenset()):
             heard = tuple(PlayedResult("task", f"r{sequence}", sequence, "") for sequence in played)
-            context = ToolCallContext("task", turn, heard, require_individual_playback=lambda: alone.append(turn))
+            context = ToolCallContext(
+                "task", turn, heard, prior, require_individual_playback=lambda: alone.append(turn)
+            )
             arguments = json.dumps({"booking_id": "K7Q2ZP", "confirmed": confirmed})
             result = await self.tools.execute_with_context(f"{turn}{confirmed}", "cancel_booking", arguments, context)
             return json.loads(result)["status"]
@@ -108,8 +111,9 @@ class AirlineToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(bare)["status"], "needs_confirmation")  # no host evidence, no change
         self.assertEqual(await cancel(10, False), "needs_confirmation")
         self.assertEqual(await cancel(10, True, 5), "needs_confirmation")  # the caller has not answered yet
-        self.assertEqual(await cancel(20, True), "needs_confirmation")  # the preview never played
-        self.assertEqual((await cancel(30, True, 25), alone), ("confirmed", [10, 10, 20]))
+        self.assertEqual(await cancel(20, True, prior={"r25"}), "needs_confirmation")  # the preview never played
+        self.assertEqual(await cancel(30, True, 25), "needs_confirmation")  # r25 was published before the preview
+        self.assertEqual((await cancel(40, True, 35), alone), ("confirmed", [10, 10, 20, 30]))
         dated = {
             tool["name"]: tool["parameters"]["properties"]["date"]
             for tool in self.tools.tools()

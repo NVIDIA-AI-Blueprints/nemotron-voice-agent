@@ -52,7 +52,7 @@ class AirlineTools:
                 start["date"] = (today() + timedelta(days=start.pop("day_offset"))).isoformat()
                 self.bookings[booking["booking_id"]] = start
         self.next_code, self.context = 1001, None
-        self.previewed: dict[str, tuple[int, str]] = {}  # each previewed change: its caller turn and task
+        self.previewed: dict[str, tuple[int, str, frozenset[str]]] = {}  # turn, task, what was already published
 
     @classmethod
     def from_settings(cls, block: Mapping[str, Any]) -> AirlineTools:
@@ -193,7 +193,8 @@ class AirlineTools:
     def _brief(self, booking: Mapping[str, Any]) -> dict[str, Any]:
         view = self._view(FLIGHTS[booking["flight"]], date.fromisoformat(booking["date"]), booking["cabin"])
         keys = ("booking_id", "cabin", "passengers", "seat", "meal", "cancelled")
-        return {**view, **{k: booking[k] for k in keys}, "total": view["fare"] * len(booking["passengers"])}
+        total = booking.get("paid", view["fare"] * len(booking["passengers"]))  # what was paid, after any changes
+        return {**view, **{k: booking[k] for k in keys}, "total": total}
 
     def get_existing_bookings(self, args):
         """Return the signed-in caller's bookings with their flights' status."""
@@ -211,12 +212,15 @@ class AirlineTools:
             args.get("confirmed") is True
             and shown
             and turn is not None
-            and any(r.task_id == shown[1] and shown[0] < r.sequence < turn for r in context.played_results)
+            and any(
+                r.task_id == shown[1] and r.item_id not in shown[2] and shown[0] < r.sequence < turn
+                for r in context.played_results
+            )
         ):
             del self.previewed[key]
             return {"status": "confirmed", **apply()}
         if turn is not None:
-            self.previewed[key] = (turn, context.task_id)
+            self.previewed[key] = (turn, context.task_id, context.prior_publications)
         if getattr(context, "require_individual_playback", None):
             context.require_individual_playback()  # play the preview on its own and wait for the reply
         return {"status": "needs_confirmation", "change": change}
@@ -273,7 +277,9 @@ class AirlineTools:
         }
 
         def apply():
-            booking.update(flight=flight["number"], date=day.isoformat(), seat=None)
+            booking.update(
+                flight=flight["number"], date=day.isoformat(), seat=None, paid=old["total"] + change["fare_difference"]
+            )
             return {"booking": self._brief(booking), "fare_difference": change["fare_difference"]}
 
         return self._commit(args, change, apply)
@@ -331,7 +337,7 @@ class AirlineTools:
         }
 
         def apply():
-            booking["cabin"] = cabin
+            booking.update(cabin=cabin, paid=self._brief(booking)["total"] + change["fare_difference"])
             return {"booking": self._brief(booking), "fare_difference": change["fare_difference"]}
 
         return self._commit(args, change, apply)
