@@ -111,6 +111,24 @@ With `UVICORN_WORKERS > 1` the browser UI works on both transports. `POST /api/s
 
 Across several replicas or hosts, set the same `SESSION_TICKET_SECRET` on every replica so they can redeem each other's tickets. With one host, the server generates the key before it starts the workers. A config too large to fit a ticket (about 6,000 characters once encrypted) is rejected with HTTP 413. A ticket is valid for 120 seconds and can start a session on any worker within that time, so a leaked ticket can still start a session until it expires. Each start gets its own session id, so redeeming a ticket twice does not share state between the two sessions. The WebRTC connection lives in the worker that accepted it. With several workers, a renegotiation such as an ICE restart can reach a different worker and fail with HTTP 400, and the client must then start a new session.
 
+### Balance Sessions Across Workers
+
+With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the worker that wakes first takes the next connection. A few workers can end up with most sessions, and their event loops fall behind. The server balances sessions itself. A worker takes a new connection only while it holds no more sessions than any other live worker, and it takes them one at a time, so a burst of clients also spreads evenly and the load then grows evenly.
+
+You do not configure this. It is active whenever `UVICORN_WORKERS > 1` on a platform with file locks, and it runs the server on the standard asyncio event loop instead of uvloop. If the asyncio internals that it relies on are missing, the worker logs a warning and accepts connections without balancing.
+
+### Connection Setup Cost
+
+Setup work that is the same for every session does not run on a worker's event loop while other sessions are active. The Generic and Multilingual Assistants build their Silero voice activity detection (VAD) parameters on a worker thread. The server parses YAML catalogs once and reuses them until the file changes. Each worker imports the selected example's pipeline when it starts instead of on the first client. WebSocket per-message compression is off, because raw PCM does not compress.
+
+### Default Thread Pool
+
+The Generic and Multilingual Assistants hold one thread of the event loop's default thread pool for each active streaming automatic speech recognition (ASR) session. The readiness checks that run before a WebSocket is accepted use the same pool. The standard pool has 32 threads, so a worker that holds 32 sessions cannot start the next readiness check and refuses the client with `Health check timed out` although every model is healthy. Each worker therefore runs with a 512-thread pool, so the pool never limits the number of sessions. Threads start only when needed.
+
+### ASR Input Batching
+
+The transport delivers audio in 32 ms frames. When the Generic and Multilingual Assistants use the streaming ASR service, they join five frames into one 160 ms message before they reach it, which cuts the CPU cost of each session. The Transcribe ASR service is not batched. The voice activity detector still reads the original frames, so speech detection timing does not change. The batch length is fixed in each example's `pipeline.py` and has no setting.
+
 ## Transport Selection
 
 Pipecat registers a separate endpoint for each transport.

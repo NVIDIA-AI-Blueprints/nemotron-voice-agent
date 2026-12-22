@@ -47,6 +47,7 @@ import inspect
 import os
 import secrets
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +89,11 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     set_service_context,
 )
 from nemotron_voice_agent.pipecat.runtime.webcam_frame_store import webcam_client_config
+from nemotron_voice_agent.pipecat.runtime.worker_balance import (
+    BalanceMiddleware,
+    balancing_enabled,
+    start_balancer,
+)
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     PIPELINE_AUDIO_IN_SAMPLE_RATE,
     PIPELINE_AUDIO_OUT_SAMPLE_RATE,
@@ -102,6 +108,7 @@ from nemotron_voice_agent.pipecat.shared.speaker import speaker_diarization_requ
 from nemotron_voice_agent.pipecat.shared.subagents import load_subagent_registry
 
 CLIENT_DIST = REPO_ROOT / "clients" / "pipecat" / "dist"
+_DEFAULT_EXECUTOR_THREADS = 512
 _CONNECT_PREWARM_TIMEOUT_SECS = parse_env_int("CONNECT_PREWARM_TIMEOUT_SECS", 45)
 _STATUS_PROBE_TIMEOUT_SECS = 2
 _seen_service_targets: set[str] = set()
@@ -150,7 +157,7 @@ def _parse_min_int(value: str, minimum: int = 1) -> int:
 
 def _run_single_worker(args: argparse.Namespace, app: FastAPI, ssl_kwargs: dict) -> None:
     """Run uvicorn with a pre-built app instance."""
-    uvicorn.run(app, host=args.host, port=args.port, **ssl_kwargs)
+    uvicorn.run(app, host=args.host, port=args.port, ws_per_message_deflate=False, **ssl_kwargs)
 
 
 def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) -> None:
@@ -162,6 +169,8 @@ def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) 
         port=args.port,
         workers=workers,
         factory=True,
+        loop="asyncio" if balancing_enabled(workers) else "auto",
+        ws_per_message_deflate=False,
         **ssl_kwargs,
     )
 
@@ -735,13 +744,28 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
     )
 
     handler = SmallWebRTCRequestHandler(host=host)
+    workers = parse_env_int("UVICORN_WORKERS", 1, min_value=1)
+    balancing = balancing_enabled(workers)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        executor = ThreadPoolExecutor(max_workers=_DEFAULT_EXECUTOR_THREADS, thread_name_prefix="nva-default")
+        asyncio.get_running_loop().set_default_executor(executor)
+        try:
+            await asyncio.to_thread(examples_registry.resolve_bot, selected_example)
+        except Exception as exc:
+            logger.warning(f"Could not import the {fallback_example_key} pipeline at start: {exc}")
+        app.state.worker_balancer = await start_balancer(workers) if balancing else None
         yield
+        if app.state.worker_balancer is not None:
+            await app.state.worker_balancer.stop()
         await handler.close()
+        executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(lifespan=lifespan)
+    app.state.worker_balancer = None
+    if balancing:
+        app.add_middleware(BalanceMiddleware, balancer_ref=lambda: app.state.worker_balancer)
 
     app.add_middleware(
         CORSMiddleware,
