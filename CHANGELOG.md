@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pipecat upgraded to 1.18.0.** Updated server (`pipecat-ai==1.18.0`, RTVI `2.4.0`) and `@pipecat-ai/*` client packages, migrating speaker diarization, G.711 codecs, word-TTS sequencing, and audio-level events to the 1.18 APIs.
 - **Updated NIM container images.** Updated Chatterbox TTS Multilingual to `1.1.1`, Nemotron ASR Streaming to `1.5.0`, Parakeet 1.1B CTC English ASR to `1.6.4`, Nemotron 3.5 Lightning NIM to `2.1.7`, Nemotron 3.5 Super VL NIM to `2.1.7`, and Nemotron 3 Nano Omni NIM to `2.1.7`. Consolidated Magpie TTS Zeroshot into `docker-compose.magpie-tts.yaml` using the `magpie-tts-multilingual:1.11.0` container image.
 - **Shared session secret.** Replicas behind one load balancer must set the same `SESSION_TICKET_SECRET`.
+- **Frontend/Backend Live browser example.** The UI bot is now Demo Air, a made-up airline assistant for flight search, status, bookings, and changes. The Bluebird Cafe assistant is still available (see `examples_registry.yaml`).
 - **Frontend/Backend Live Writer prompts.** The Writer returns a plain-text reply using conversation history, pending work, and ready results.
 
 ### Fixed

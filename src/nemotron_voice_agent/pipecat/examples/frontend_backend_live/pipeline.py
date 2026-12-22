@@ -169,7 +169,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     logger.info(f"Backend: adapter={core_settings.backend.adapter}, model={endpoints(None).model}")
     turn_end = SmartTurn(cascade.speech)
     stt = build_stt(body, catalog.service("asr"))
-    tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel == "cafe")
+    tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel in ("cafe", "airline"))
 
     talker_entry = catalog.entry(cascade.slot, selected)
     system_prompt = body.get("system_prompt", "") or talker_entry.get("system_prompt", "")

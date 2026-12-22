@@ -24,6 +24,9 @@ from starlette.websockets import WebSocketDisconnect
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 import nemotron_voice_agent.pipecat.runtime.server as server
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools.airline.schemas import (
+    AIRLINE_TOOLS,
+)
 from nemotron_voice_agent.pipecat.runtime.utils import clear_service_context, set_active_services
 
 # A single-gpu catalog whose first backend entry for Frontend/Backend Live (thinker-llm: super, then lightning) is down.
@@ -140,14 +143,14 @@ class ServerRouteTests(unittest.TestCase):
     def test_tools_catalog_includes_configured_browser_backend_tools(self) -> None:
         selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
         with patch.object(examples_registry, "_SELECTION", selection), TestClient(server.create_app()) as client:
-            cafe = client.get("/api/tools", params={"pipeline_mode": "frontend-backend-live"})
+            ui_bot = client.get("/api/tools", params={"pipeline_mode": "frontend-backend-live"})
             generic = client.get("/api/tools", params={"pipeline_mode": "generic-assistant"})
 
-        self.assertEqual(cafe.status_code, 200)
-        tools = {tool["name"]: tool for tool in cafe.json()}
-        self.assertEqual(set(tools), {"get_menu", "manage_cart", "place_order"})
+        self.assertEqual(ui_bot.status_code, 200)
+        tools = {tool["name"]: tool for tool in ui_bot.json()}
+        self.assertEqual(set(tools), {tool["name"] for tool in AIRLINE_TOOLS})
         self.assertEqual({tool["scope"] for tool in tools.values()}, {"backend"})
-        self.assertEqual(tools["place_order"]["parameters"]["properties"]["confirmed"]["type"], "boolean")
+        self.assertEqual(tools["cancel_booking"]["parameters"]["properties"]["confirmed"]["type"], "boolean")
         self.assertEqual(generic.status_code, 200)
         self.assertTrue(any(tool["name"] == "calculate_bmi" for tool in generic.json()))
         self.assertTrue(all("scope" not in tool for tool in generic.json()))

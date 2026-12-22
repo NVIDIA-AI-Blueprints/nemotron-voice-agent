@@ -118,8 +118,9 @@ pipecat:
             synthesis_mode: per_sentence
           magpie-zeroshot-tts:
             synthesis_mode: per_sentence
+      agent_prompt_keys: [cafe]
       defaults:
-        prompt: [cafe]
+        prompt: [airline]
       bot: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:bot
       ui_backend_tools: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:ui_backend_tools
       ui_prompt_layout: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:ui_prompt_layout
@@ -140,16 +141,18 @@ pipecat:
               command: [hermes, acp]
               pass_env: [PATH, LANG, LC_ALL, TZ, HERMES_HOME]
               runtime_label: hermes
+        # The UI bot's domain. For the cafe, set defaults.prompt to [cafe], agent_prompt_keys to [airline], and
+        # channel, prompt and tools to cafe.
         ui_bot:
-          channel: cafe
+          channel: airline
           core:
             delegation:
               result_format: speak_display
             backend:
               adapter: llm
-              prompt: cafe
+              prompt: airline
               tools:
-                cafe: {}
+                airline: {}
       live:
         factory: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:create_frontend_adapter
         describe: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:describe
