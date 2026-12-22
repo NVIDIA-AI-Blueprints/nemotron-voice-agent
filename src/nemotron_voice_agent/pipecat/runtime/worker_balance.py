@@ -49,8 +49,9 @@ except ImportError:
 CHECK_INTERVAL_S = 0.010
 ACCEPT_BACKLOG_INDEX = 4
 PENDING_EXPIRY_S = 3.0
+HEARTBEAT_STALE_S = 0.5
 
-_SLOT = struct.Struct("ii")
+_SLOT = struct.Struct("iid")
 _EMPTY_PID = 0
 
 
@@ -75,7 +76,6 @@ class SlotTable:
             self._map = mmap.mmap(fd, slots * _SLOT.size)
         finally:
             os.close(fd)
-        self._cells = memoryview(self._map).cast("i")
         self.index: int | None = None
         self._live_slots: list[int] = []
         self._live_checked = 0.0
@@ -118,28 +118,39 @@ class SlotTable:
             return True
 
     def publish(self, count: int) -> None:
-        """Write this worker's session count."""
+        """Write this worker's session count and a heartbeat, so a stalled event loop stops refreshing it."""
         if self.index is None:
             raise RuntimeError("worker slot is not claimed")
-        _SLOT.pack_into(self._map, self.index * _SLOT.size, os.getpid(), max(count, 0))
+        _SLOT.pack_into(self._map, self.index * _SLOT.size, os.getpid(), max(count, 0), time.monotonic())
 
     def counts(self) -> list[int]:
-        """Return the session counts of every live worker, this one included."""
+        """Return the session counts of live workers, this one included.
+
+        A worker whose heartbeat is older than ``HEARTBEAT_STALE_S`` is left out, so one stalled event loop
+        cannot hold every other worker back from accepting. The monotonic clock is shared by all processes.
+        """
         now = time.monotonic()
         if now - self._live_checked > 1.0:
             self._live_checked = now
-            pids = self._cells[0::2]
-            self._live_slots = [i for i, pid in enumerate(pids) if pid != _EMPTY_PID and _pid_alive(pid)]
-        pids = self._cells[0::2]
-        counts = self._cells[1::2]
-        return [counts[i] for i in self._live_slots if pids[i] != _EMPTY_PID]
+            self._live_slots = [
+                i for i, (pid, _, _) in enumerate(self._slots()) if pid != _EMPTY_PID and _pid_alive(pid)
+            ]
+        slots = self._slots()
+        return [
+            slots[i][1]
+            for i in self._live_slots
+            if slots[i][0] != _EMPTY_PID and (i == self.index or now - slots[i][2] <= HEARTBEAT_STALE_S)
+        ]
+
+    def _slots(self) -> list[tuple[int, int, float]]:
+        return list(_SLOT.iter_unpack(self._map))
 
     def release(self) -> None:
         """Give the slot back when the worker stops."""
         if self.index is None:
             return
         with self._claim_lock():
-            _SLOT.pack_into(self._map, self.index * _SLOT.size, _EMPTY_PID, 0)
+            _SLOT.pack_into(self._map, self.index * _SLOT.size, _EMPTY_PID, 0, 0.0)
             lock = self.directory / f"slot-{self.index}"
             with contextlib.suppress(OSError, ValueError):
                 if int(lock.read_text() or 0) == os.getpid():

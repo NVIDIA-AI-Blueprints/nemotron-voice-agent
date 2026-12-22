@@ -118,6 +118,20 @@ class SlotTableTests(unittest.TestCase):
 
         self.assertEqual(mine.counts(), [2])
 
+    def test_peer_that_stops_publishing_is_left_out(self) -> None:
+        group = Path(self.dir.name) / "group"
+        mine, peer = balance.SlotTable(group, 4), balance.SlotTable(group, 4)
+        mine.claim()
+        with patch.object(balance.os, "getpid", return_value=os.getppid()):
+            peer.claim()
+            peer.publish(0)
+        mine.publish(5)
+        self.assertCountEqual(mine.counts(), [5, 0])
+
+        with patch.object(balance.time, "monotonic", return_value=time.monotonic() + balance.HEARTBEAT_STALE_S + 0.1):
+            self.assertEqual(mine.counts(), [5])
+            self.assertTrue(balance.should_accept(5, mine.counts()))
+
     def test_release_leaves_a_slot_another_worker_now_owns(self) -> None:
         table = self.table(1)
         index = table.claim()

@@ -113,7 +113,7 @@ Across several replicas or hosts, set the same `SESSION_TICKET_SECRET` on every 
 
 ### Balance Sessions Across Workers
 
-With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the worker that wakes first takes the next connection. A few workers can end up with most sessions, and their event loops fall behind. The server balances sessions itself. A worker takes a new connection only while it holds no more sessions than any other live worker, and it takes them one at a time, so a burst of clients also spreads evenly and the load then grows evenly.
+With `UVICORN_WORKERS > 1`, all workers wait on one listening socket and the worker that wakes first takes the next connection. A few workers can end up with most sessions, and their event loops fall behind. The server balances sessions itself. A worker takes a new connection only while it holds no more sessions than any other live worker, and it takes them one at a time, so a burst of clients also spreads evenly and the load then grows evenly. Each worker publishes a heartbeat with its count, and a worker that has not refreshed it for half a second is ignored, so one stalled worker does not stop the others from accepting.
 
 You do not configure this. It is active whenever `UVICORN_WORKERS > 1` on a platform with file locks, and it runs the server on the standard asyncio event loop instead of uvloop. If the asyncio internals that it relies on are missing, the worker logs a warning and accepts connections without balancing.
 
