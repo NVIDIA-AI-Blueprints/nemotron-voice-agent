@@ -93,7 +93,7 @@ For WebSocket, check the Hermes log for `configured working directory does not e
 
 The Hermes v2026.9.24 ACP server can report an executor failure as `end_turn`. If Hermes has already streamed reply text with a `messageId`, Live can treat that partial text as a completed answer. For production, use a build that reports failures and cancellations as distinct protocol outcomes. In staging, simulate a model runtime failure after reply streaming begins and verify that Live reports failure without presenting the partial reply as complete. [Hermes failure handling](https://github.com/NousResearch/hermes-agent/blob/v2026.9.24/acp_adapter/server.py#L783-L796)
 
-`core.backend.harness.max_running` defaults to 3 workers per call. The Hermes adapter defaults to 4 concurrent turns per process, including turns waiting for a tool result. Set `max_running: 1` for a single worker. Keep `max_running` within `turns_per_process`. Refer to [harness settings](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/backend/harness/settings.py) for timeouts and other defaults.
+`core.backend.harness.max_running` defaults to 3 workers per call. The Hermes adapter defaults to 4 concurrent turns per process, including turns waiting for a tool result. Set `max_running: 1` for a single worker. Keep `max_running` within `turns_per_process`. Refer to [harness settings](../../src/nemotron_voice_agent/core/delegation/backend/harness/settings.py) for timeouts and other defaults.
 
 If a stop reaches `stop_timeout_seconds` while a native session is opening, Live reports the stop as unconfirmed. The harness holds the reserved runtime slot through session startup and cleanup.
 
@@ -103,10 +103,10 @@ The repository UI bot uses its own `ui_bot.core` settings. To use the harness th
 
 Set `core.backend.harness.agent: acp` and supply its `command` for stdio or its `url` for WebSocket. The plain ACP adapter includes instructions in the first prompt. Your agent needs to accept an HTTP MCP server and its authorization header in `session/new`, list its tools before the first prompt, and use its own model credentials. Core declines ACP permission requests. Configure the agent to call the bridge without prompting for permission.
 
-An agent with custom instruction files, tool events, or terminal outcomes can subclass [`AcpAgent`](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/backend/harness/acp/agent.py). Register it in [`AGENTS`](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/backend/harness/acp/agents.py) and select it through `core.backend.harness.agent`.
+An agent with custom instruction files, tool events, or terminal outcomes can subclass [`AcpAgent`](../../src/nemotron_voice_agent/core/delegation/backend/harness/acp/agent.py). Register it in [`AGENTS`](../../src/nemotron_voice_agent/core/delegation/backend/harness/acp/agents.py) and select it through `core.backend.harness.agent`.
 
 ## Limits
 
 - The harness runs the model and request settings configured in the deployed agent. Set output limits and reasoning settings there. Live bridges app function tools.
 - Stock Hermes can load its own native tools. Core uses the configured backend large language model (LLM) for control-only and read-only verification turns when the agent cannot enforce the required tool restrictions. Check `backend.restricted_execution` in `GET /v1/live/info`.
-- For corrected input, the ACP adapters let tool calls already in flight settle, cancel the old prompt if it is still active, and send the correction. They reuse a session when safe. For routing and result handling, refer to the [Delegation Core](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/README.md).
+- For corrected input, the ACP adapters let tool calls already in flight settle, cancel the old prompt if it is still active, and send the correction. They reuse a session when safe. For routing and result handling, refer to the [Delegation Core](../../src/nemotron_voice_agent/core/delegation/README.md).

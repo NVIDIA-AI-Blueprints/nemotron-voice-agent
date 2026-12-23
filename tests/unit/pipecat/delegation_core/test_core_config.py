@@ -9,12 +9,12 @@ import copy
 import json
 import unittest
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import port
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.control import (
+from nemotron_voice_agent.core.delegation.backend import port
+from nemotron_voice_agent.core.delegation.backend.control import (
     ControlVocabulary,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
-from nemotron_voice_agent.pipecat.shared.strict_settings import placed
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.strict_settings import placed
 from tests.unit.pipecat.core_helpers import CORE_TEXTS
 from tests.unit.pipecat.delegation_core.helpers import TEXTS
 

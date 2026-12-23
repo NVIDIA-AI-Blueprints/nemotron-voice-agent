@@ -5,7 +5,7 @@
 
 import pytest
 
-from nemotron_voice_agent.pipecat.shared.json_parsing import extract_json_object, terminal_json_object
+from nemotron_voice_agent.core.json_parsing import extract_json_object, terminal_json_object
 
 
 def test_extracts_first_object_before_trailing_object() -> None:

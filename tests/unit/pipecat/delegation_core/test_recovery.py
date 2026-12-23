@@ -8,9 +8,9 @@
 import json
 import unittest
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import app_output_steps, log_trace
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.recovery import ShapeHints
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
+from nemotron_voice_agent.core.delegation.app import app_output_steps, log_trace
+from nemotron_voice_agent.core.delegation.backend.recovery import ShapeHints
+from nemotron_voice_agent.core.delegation.config import CoreSettings
 from tests.unit.pipecat.core_helpers import CORE_TEXTS, core_block
 
 # The step is off in the shipped settings; a deployment turns it on with its block. Its block (with the hint's words

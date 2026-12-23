@@ -7,7 +7,7 @@
 
 import asyncio
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     Cancel,
     Start,
     Steer,

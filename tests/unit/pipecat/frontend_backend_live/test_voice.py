@@ -24,13 +24,13 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator
 
+from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment import export_attachment, restore_attachment
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import MemoryConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services import build_tts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import RESPONSE_FORMATS
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import RESULT, message_tokens
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT
 from tests.unit.pipecat.core_helpers import _timeout, chunk, tool_fragment
 from tests.unit.pipecat.frontend_helpers import (
     CONFIG,

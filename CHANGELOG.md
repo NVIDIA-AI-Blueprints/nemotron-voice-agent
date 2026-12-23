@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Frontend/Backend Live on LiveKit.** Connect over WebSocket or WebRTC, or try the delegated café in the LiveKit browser UI. The Server recipe uses Nemotron 3.5 Super VL, and the Single GPU recipe uses Nemotron 3.5 Lightning.
+
 ### Changed
 
 - **Steadier sessions under heavy load.** A multi-worker server spreads new sessions evenly across its workers, including bursts of simultaneous connections. A worker full of sessions no longer refuses new clients with a health-check timeout, and new sessions no longer pause the ones already running. The Generic and Multilingual Assistants also use less CPU per session.

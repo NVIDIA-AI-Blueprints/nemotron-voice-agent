@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,28 +21,28 @@ from pipecat.transports.smallwebrtc.connection import IceServer
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 from nemotron_voice_agent.core.catalog import NVCF_LLM_BASE_URL
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory, pipeline
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ExampleConfig
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.control import (
+from nemotron_voice_agent.core.delegation.app import build_core
+from nemotron_voice_agent.core.delegation.backend.control import (
     ControlVocabulary,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     base as providers,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import (
+from nemotron_voice_agent.core.delegation.config import (
     BackendChoice,
     CoreSettings,
     DelegationSettings,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask, compose
+from nemotron_voice_agent.core.delegation.im.input import BackendTask, compose
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
+from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory, pipeline
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ExampleConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import (
     ExampleCatalog,
     resolve_endpoint,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError, SessionConfig
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, EXAMPLE_SETTINGS, FakeChat, chunk, core_block
 from tests.unit.pipecat.frontend_helpers import (
     CATALOG,
@@ -130,7 +131,7 @@ class BuildCoreTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.formats = {"plain": Recorder}
         results = module(
-            "nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results",
+            "nemotron_voice_agent.core.delegation.im.results",
             RESULT_FORMATS=self.formats,
         )
         self.enterContext(patch.dict(sys.modules, results))
@@ -181,7 +182,7 @@ class BuildCoreTests(unittest.IsolatedAsyncioTestCase):
 
     def test_tool_sources_are_named_and_fresh_for_each_session(self):
         tables = module(
-            "nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools",
+            "nemotron_voice_agent.core.delegation.backend.tools",
             TOOL_SOURCES={"cafe": Recorder},
         )
         with patch.dict(sys.modules, tables):
@@ -305,7 +306,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             for delegation in (None, {"type": "responses", "responses": {"model": "org/back"}}):
                 config = SessionConfig.model_validate({"model": "live-1", "delegation": delegation})
                 parts = await factory.create_frontend_adapter(config, "websocket", None)
-                self.assertEqual(parts.frontend.args, (config, "websocket", None, state.settings, CATALOG))
+                self.assertEqual(parts.frontend.args[:-1], (config, "websocket", None, state.settings, CATALOG))
                 self.assertEqual(parts, factory.SessionParts(frontend=parts.frontend))
         self.assertEqual(state.readiness.checks, 2)
 
@@ -315,9 +316,30 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(factory, "root", return_value=state):
             parts = await factory.create_frontend_adapter(SESSION, "webrtc", [turn, {"urls": ["stun:s:3478"]}])
         self.addAsyncCleanup(parts.connection.close_after_drain)
-        self.assertEqual(parts.frontend.args, (SESSION, "webrtc", parts.connection, state.settings, CATALOG))
+        self.assertEqual(parts.frontend.args[:-1], (SESSION, "webrtc", parts.connection, state.settings, CATALOG))
         servers = [IceServer(urls=turn["urls"], username="user", credential="secret"), IceServer(urls=["stun:s:3478"])]
         self.assertEqual(parts.connection.connection.ice_servers, servers)
+
+    async def test_new_live_sessions_read_the_current_prompt_file(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "prompts.yaml"
+        catalog = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
+        groups = catalog["agent_prompts"]
+        groups["Talker"]["generic"]["content"] = "First Talker policy."
+        groups["Cascade"]["writer_rules"]["content"] = "First Writer policy."
+        path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+        with (
+            patch.dict(os.environ, {"PROMPT_FILE_PATH": str(path)}),
+            patch.object(factory, "root", return_value=stub_root()),
+        ):
+            first = await factory.create_frontend_adapter(SESSION, "websocket", None)
+            groups["Talker"]["generic"]["content"] = "Edited Talker policy."
+            groups["Cascade"]["writer_rules"]["content"] = "Edited Writer policy."
+            path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+            second = await factory.create_frontend_adapter(SESSION, "websocket", None)
+        for parts, version in ((first, "First"), (second, "Edited")):
+            prompts = parts.frontend.args[-1]
+            self.assertEqual(prompts.text("Talker", "generic"), f"{version} Talker policy.")
+            self.assertEqual(prompts.cascade.writer_rules, f"{version} Writer policy.")
 
     async def test_a_service_still_starting_refuses_the_session(self):
         state = stub_root(readiness=StubReadiness(down=("asr",)))
@@ -493,14 +515,15 @@ class DefaultPromptTests(RootCase, unittest.IsolatedAsyncioTestCase):
 
     def ui_bot_core(self):
         """Build the UI bot's delegation core as ``pipeline.py`` does."""
-        state, prompts = pipeline.bot_root(), load_prompts()
+        state = pipeline.bot_root()
+        prompts = pipeline.example_prompts()
         instructions = factory.ui_bot_instructions(prompts, prompts.text("Channel", state.channel))
         endpoints = factory.endpoint_lookup(state.catalog, state.core.backend.slot)
         defaults = factory.backend_defaults(state.core, endpoints, instructions)
         return build_core(state.core, endpoints=endpoints, defaults=defaults)
 
     async def test_no_instructions_get_the_generic_or_the_cafe_prompt(self):
-        groups = yaml.safe_load(Path(factory.__file__).with_name("prompts.yaml").read_text(encoding="utf-8"))
+        groups = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
         groups = groups["agent_prompts"]
         channel, core = groups["Channel"]["cafe"]["content"].strip(), groups["Core"]
         notes = (core["texts.caller_note"]["content"], core["texts.voice_note"]["content"])
@@ -511,3 +534,41 @@ class DefaultPromptTests(RootCase, unittest.IsolatedAsyncioTestCase):
         ui_bot = await self.system_message(self.ui_bot_core, '{"speak":"Done.","display":null}')
         cafe = f"{groups['Backend']['cafe']['content'].strip()}\n\n{channel}"
         self.assertEqual(ui_bot, compose(cafe, *notes, core["texts.result_formats.speak_display"]["content"]))
+
+    async def test_the_registry_catalog_reaches_the_frontend_and_backend(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+
+        def catalog(name):
+            entries = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
+            entries["cafe"]["content"] = f"{name} browser prompt."
+            groups = entries["agent_prompts"]
+            groups["Talker"]["generic"]["content"] = f"{name} live prompt."
+            groups["Core"]["texts.caller_note"]["content"] = f"{name} caller note."
+            for preset in ("cafe", "generic"):
+                groups["Backend"][preset]["content"] = f"{name} {preset} worker."
+            path = folder / f"{name}.yaml"
+            path.write_text(yaml.safe_dump(entries), encoding="utf-8")
+            return path
+
+        registry, override = catalog("Registry"), catalog("Override")
+        self.enterContext(
+            patch.dict(examples_registry.EXAMPLES[factory.EXAMPLE_KEY], {"prompt_catalog": str(registry)})
+        )
+        for name, path in (("Registry", ""), ("Override", str(override))):
+            with (
+                self.subTest(name=name),
+                patch.dict(os.environ, {"PROMPT_FILE_PATH": path}),
+                patch.object(StubSettings, "parse", wraps=StubSettings.parse) as parse,
+            ):
+                for cached in (factory.root, factory.delegation_core, pipeline.bot_root):
+                    cached.cache_clear()
+                live, ui = factory.root(), pipeline.example_prompts()
+                self.assertIs(parse.call_args.kwargs["prompts"], live.prompts)
+                self.assertEqual(live.prompts.text("Talker", "generic"), f"{name} live prompt.")
+                self.assertEqual(live.core.texts.caller_note, f"{name} caller note.")
+                self.assertEqual(ui.entries["cafe"]["content"], f"{name} browser prompt.")
+                self.assertIn(f"{name} generic worker.", await self.system_message(factory.delegation_core))
+                self.assertIn(
+                    f"{name} cafe worker.",
+                    await self.system_message(self.ui_bot_core, '{"speak":"Done.","display":null}'),
+                )

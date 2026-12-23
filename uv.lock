@@ -1035,8 +1035,8 @@ name = "httpcore2"
 version = "2.13.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "h11" },
-    { name = "truststore" },
+    { name = "h11", marker = "sys_platform != 'emscripten'" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/15/8c/e925b1c92018abb3a1863ce1549d76d2381e334d21d65d4ac8f65dabd78a/httpcore2-2.13.0.tar.gz", hash = "sha256:2adc8be4fb285fbcd6d894298db3b52c177e74b6674eda3a76bd36be3292a3db", size = 67740, upload-time = "2026-09-14T14:18:04.717Z" }
 wheels = [
@@ -1969,10 +1969,15 @@ harness = [
     { name = "mcp" },
 ]
 livekit = [
+    { name = "aiortc" },
+    { name = "fastapi" },
+    { name = "httpx" },
     { name = "livekit-agents" },
     { name = "livekit-plugins-nvidia" },
     { name = "livekit-plugins-openai" },
     { name = "livekit-plugins-silero" },
+    { name = "uvicorn" },
+    { name = "websockets" },
 ]
 pipecat = [
     { name = "imageio-ffmpeg" },
@@ -2013,10 +2018,15 @@ harness = [
     { name = "mcp", specifier = ">=2.2.0" },
 ]
 livekit = [
+    { name = "aiortc", specifier = ">=1.17.2" },
+    { name = "fastapi", specifier = ">=0.141.1" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "livekit-agents", specifier = ">=1.9.2,<2" },
     { name = "livekit-plugins-nvidia", specifier = ">=1.9.2,<2" },
     { name = "livekit-plugins-openai", specifier = ">=1.9.2,<2" },
     { name = "livekit-plugins-silero", specifier = ">=1.9.2,<2" },
+    { name = "uvicorn", specifier = ">=0.52.0" },
+    { name = "websockets", specifier = ">=14.0" },
 ]
 pipecat = [
     { name = "imageio-ffmpeg", specifier = ">=0.5.1" },

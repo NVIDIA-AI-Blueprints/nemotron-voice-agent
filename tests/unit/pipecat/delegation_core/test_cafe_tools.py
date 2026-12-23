@@ -8,14 +8,14 @@
 import json
 import unittest
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     PlayedResult,
     ToolCallContext,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools.cafe.tools import (
+from nemotron_voice_agent.core.delegation.backend.tools.cafe.tools import (
     CafeTools,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
+from nemotron_voice_agent.core.work_provenance import decode_provenance
 from tests.unit.pipecat.delegation_core.helpers import (
     IMCase,
     ScriptedProvider,

@@ -15,15 +15,15 @@ from unittest import mock
 import anyio
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.events import fanout
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import (
+from nemotron_voice_agent.core.live.events import fanout
+from nemotron_voice_agent.core.live.gateway.websocket import (
     TRY_AGAIN_LATER,
     PrimarySocketView,
     close_dropped,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError, SessionConfig
-from nemotron_voice_agent.pipecat.runtime.gateways.live.session import LiveProtocolSession, lifecycle
-from nemotron_voice_agent.pipecat.runtime.gateways.live.session.audio_input import MAX_AUDIO_CHARS
+from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
+from nemotron_voice_agent.core.live.session import LiveProtocolSession, lifecycle
+from nemotron_voice_agent.core.live.session.audio_input import MAX_AUDIO_CHARS
 from tests.unit.pipecat.live_helpers import ClientSocket, Collector, FakeAdapter, responses_config
 
 CLIENT = SessionConfig(model="live-1", delegation={"type": "client"})
@@ -373,7 +373,7 @@ class AppendTests(SessionCase):
 
     async def test_appends_past_the_limit_in_any_minute_are_refused(self):
         await self.start(max_appends_per_minute=2)
-        with mock.patch("nemotron_voice_agent.pipecat.runtime.gateways.live.session.appends.time") as clock:
+        with mock.patch("nemotron_voice_agent.core.live.session.appends.time") as clock:
             for at, kind, event_id, content in (
                 (0, APPENDS[0], "bad", None),
                 (0, APPENDS[0], "a", ""),

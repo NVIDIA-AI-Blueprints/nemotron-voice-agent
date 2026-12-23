@@ -7,12 +7,12 @@
 
 import unittest
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stream import (
+from nemotron_voice_agent.core.delegation.im.stream import (
     ResponseBook,
     ResponseStream,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import WorkLedger
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
+from nemotron_voice_agent.core.delegation.ledger.records import WorkLedger
+from nemotron_voice_agent.core.work_provenance import (
     Attribution,
     Binding,
     OwnerState,

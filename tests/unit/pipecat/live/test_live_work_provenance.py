@@ -10,16 +10,16 @@ import unittest
 from copy import deepcopy
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import (
+from nemotron_voice_agent.core.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
+from nemotron_voice_agent.core.live.protocol import ProtocolError
+from nemotron_voice_agent.core.live.server_delegation.passthrough import (
     BackendEventRelay,
     ClientRoutes,
     ServerDelegation,
     sanitize_response_event,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention import DUPLICATE, DeliveryMailbox
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.sender import Request
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
+from nemotron_voice_agent.core.live.server_delegation.retention import DUPLICATE, DeliveryMailbox
+from nemotron_voice_agent.core.live.server_delegation.sender import Request
 from tests.unit.pipecat.live_helpers import Stream, response
 
 PRIVATE = "_nva_work"
@@ -183,7 +183,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
 
 class JournalTests(unittest.TestCase):
     def test_status_eviction_compacts_only_an_adjacent_matching_submission(self):
-        retention = "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention"
+        retention = "nemotron_voice_agent.core.live.server_delegation.retention"
         for separated in (False, True):
             with self.subTest(separated=separated), mock.patch(f"{retention}.MAX_ITEMS", 2 + separated):
                 mailbox = DeliveryMailbox()
@@ -200,7 +200,7 @@ class JournalTests(unittest.TestCase):
         completed = tagged(response("response-1", ANSWER))[-1]
         completed[WORK_STATUS_REVISION] = 3
         self.assertNotIn(WORK_STATUS_REVISION, sanitize_response_event(completed))
-        retention = "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention"
+        retention = "nemotron_voice_agent.core.live.server_delegation.retention"
         with mock.patch(f"{retention}.MAX_ITEMS", 1):
             mailbox.record("transport", queued)
             prior_bytes = mailbox.bytes
@@ -232,9 +232,7 @@ class JournalTests(unittest.TestCase):
         size = len(json.dumps(raw, ensure_ascii=False).encode())
         mailbox = DeliveryMailbox()
         with (
-            mock.patch(
-                "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention.MAX_BYTES", size - 1
-            ),
+            mock.patch("nemotron_voice_agent.core.live.server_delegation.retention.MAX_BYTES", size - 1),
             self.assertRaises(ProtocolError),
         ):
             mailbox.record("transport", raw)

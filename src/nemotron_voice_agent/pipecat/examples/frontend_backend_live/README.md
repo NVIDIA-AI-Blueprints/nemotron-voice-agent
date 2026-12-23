@@ -63,7 +63,7 @@ Edit the `config` block of the `pipecat.examples.frontend-backend-live` entry in
 | Block | What It Controls |
 | --- | --- |
 | `frontend.cascade` | Talker model slot, [routing format](#talker-style), and [turn and speech settings](#turns-and-interruptions). Refer to the [frontend settings](config_manager/schema.py). |
-| `core` | Backend adapter, model slot, and delegation behavior. Refer to [Choose a Backend Adapter](#choose-a-backend-adapter) and the [Core settings](delegation_core/config.py). |
+| `core` | Backend adapter, model slot, and delegation behavior. Refer to [Choose a Backend Adapter](#choose-a-backend-adapter) and the [Core settings](../../../core/delegation/config.py). |
 | `ui_bot` | The cafe's channel and overrides for its backend prompt and tools. The shipped `ui_bot.core` selects `llm` for the UI. |
 
 For credentials and backend endpoint APIs, refer to [Configure Services](../../../../../docs/how-to/configure-services.md#frontendbackend-live-backend-endpoints).
@@ -78,7 +78,7 @@ For Live API sessions, set `config.core.backend.adapter` to one of the following
 | `llm-agent` | Runs backend model workers. A conductor routes requests when more than one worker is enabled. | `core.backend.llm-agent.max_running` (3 by default) |
 | `harness` | Runs workers and, for parallel work, a conductor through an Agent Client Protocol (ACP) agent such as Hermes. | `core.backend.harness.max_running` (3 by default) |
 
-Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](delegation_core/README.md).
+Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](../../../core/delegation/README.md).
 
 Set `core.backend.llm-agent.conductor.strict_tool_arguments` to `true` if your Chat Completions endpoint supports strict function arguments and accepts the `submit_decision` schema. The default is `false`.
 
@@ -104,7 +104,7 @@ The frontend can speak a progress update when the backend sends a new progress n
 
 ### Prompts
 
-[`prompts.yaml`](prompts.yaml) contains the `cafe` preset for the UI and the Live defaults under `agent_prompts`. To adapt the UI bot to another domain, update its talker prompt and greeting, `ui_bot.channel`, and the prompt and tools in `ui_bot.core.backend`. For Live prompt overrides, refer to [Frontend/Backend Live Prompt Catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
+The shared [`fbl_prompts.yaml`](../../../core/fbl_prompts.yaml) catalog contains the `cafe` preset for the UI and the Live defaults under `agent_prompts`. To adapt the UI bot to another domain, update its talker prompt and greeting, `ui_bot.channel`, and the prompt and tools in `ui_bot.core.backend`. For Live prompt overrides, refer to [Frontend/Backend Live Prompt Catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
 
 ## Customization
 
@@ -112,6 +112,6 @@ The frontend can speak a progress update when the backend sends a new progress n
 | --- | --- |
 | [`pipeline.py`](pipeline.py) and [`factory.py`](factory.py) | Entry points for the UI bot and Live sessions |
 | [`frontend.py`](frontend.py) | Shared Pipecat pipeline builder |
-| [`delegation_core/`](delegation_core/README.md) | Work routing, tool authorization, and backend adapters |
+| [Delegation Core](../../../core/delegation/README.md) | Work routing, tool authorization, and backend adapters |
 
 For deployment and connection issues, refer to [Frontend/Backend Live Troubleshooting](../../../../../docs/06-troubleshooting.md#frontendbackend-live).

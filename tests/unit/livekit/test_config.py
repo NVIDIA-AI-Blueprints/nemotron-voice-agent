@@ -33,6 +33,7 @@ def test_server_recipe_uses_compose_hostnames():
     cfg = config.load_config("server", env={}, catalog=CATALOG)
     assert not cfg.hosted
     assert cfg.llm_base_url == "http://nvidia-llm:8000/v1"
+    assert cfg.llm_response_format == "json_schema"
     assert cfg.asr_server == "nemotron-asr-streaming-english:50052"
     assert cfg.tts_server == "magpie-multilingual-tts-service:50051"
     assert cfg.asr_model == ""
@@ -198,6 +199,7 @@ def test_a_custom_llm_gets_only_its_own_parameters_and_no_api_key():
     custom = {"base_url": "http://my-llm:8000/v1", "model_id": "my/model", "extra_params": '{"top_k": 5}'}
     cfg = config.load_config("cloud", env=CUSTOM_ON, catalog=CATALOG, choices={"llm": {"custom": custom}})
     assert (cfg.llm_base_url, cfg.llm_model, cfg.llm_extra_body) == ("http://my-llm:8000/v1", "my/model", {"top_k": 5})
+    assert cfg.llm_response_format == "none"
     assert not cfg.slot_hosted("llm") and cfg.slot_hosted("asr")
     assert next(m for m in cfg.models() if m["kind"] == "LLM")["runs"] == config.CUSTOM_RUNTIME
 

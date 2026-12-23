@@ -22,42 +22,42 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live import delegation_core
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.transports import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.transports import (
     STREAM_LIMIT,
     StdioTransport,
     WebSocketTransport,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     NativeCleanup,
     Role,
     RuntimeLaunch,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.runtime import (
+from nemotron_voice_agent.core.delegation.backend.harness.runtime import (
     RuntimeOpener,
     RuntimeProcess,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.settings import (
+from nemotron_voice_agent.core.delegation.backend.harness.settings import (
     HarnessSettings,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.workdir import (
+from nemotron_voice_agent.core.delegation.backend.harness.workdir import (
     MARKER,
     NATIVE_OWNER,
     WorkFolder,
 )
+from nemotron_voice_agent.core.paths import REPO_ROOT
 from tests.unit.pipecat.delegation_core.harness.doubles import AGENT_BLOCKS, PROMPTS, FakeClient, scratch
 
 HOLDER = (
     "import os, sys\n"
     "from pathlib import Path\n"
     "sys.path.insert(0, sys.argv[1])\n"
-    "from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.workdir"
+    "from nemotron_voice_agent.core.delegation.backend.harness.workdir"
     " import WorkFolder\n"
     "print(WorkFolder.make(Path(sys.argv[2])).path, flush=True)\n"
     "sys.stdin.read()\n"
     "os._exit(9)\n"
 )
-SOURCES = Path(delegation_core.__file__).parents[5]
+SOURCES = REPO_ROOT / "src"
 ECHO = (
     "import sys, os\n"
     "sys.stdout.write(os.getcwd() + ' ' + os.environ.get('MARK', '-') + ' ' + os.environ.get('HOME', '-') + '\\n')\n"
@@ -75,9 +75,7 @@ PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER = 36, 37
 def warnings_logged():
     """Collect the warnings the transports log inside the block (their logger is patched)."""
     lines: list[str] = []
-    with mock.patch(
-        "nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.transports.logger"
-    ) as log:
+    with mock.patch("nemotron_voice_agent.core.delegation.backend.harness.acp.transports.logger") as log:
         log.warning.side_effect = lines.append
         yield lines
 

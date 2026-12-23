@@ -14,10 +14,9 @@ from unittest.mock import patch
 
 import yaml
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live import prompts
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
+from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE, load_prompts
 
-PROMPTS_PATH = Path(prompts.__file__).with_name("prompts.yaml")
+PROMPTS_PATH = FBL_PROMPT_FILE
 GROUPS = yaml.safe_load(PROMPTS_PATH.read_text(encoding="utf-8"))["agent_prompts"]
 LOADED = load_prompts()
 

@@ -12,9 +12,10 @@ from typing import Annotated, Any
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint as SharedEndpoint
-from nemotron_voice_agent.pipecat.shared.strict_settings import Seconds, WholeNumber, with_blocks
-from nemotron_voice_agent.pipecat.shared.strict_settings import StrictSettings as StrictModel
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint as SharedEndpoint
+from nemotron_voice_agent.core.fbl_settings import DelegationConfig, MemoryConfig, SpeechHoldConfig
+from nemotron_voice_agent.core.strict_settings import Seconds, WholeNumber, with_blocks
+from nemotron_voice_agent.core.strict_settings import StrictSettings as StrictModel
 
 Name = Annotated[str, Field(strict=True, min_length=1)]
 
@@ -46,27 +47,7 @@ class ReliabilityConfig(StrictModel):
     talker_attempt_timeout_seconds: Seconds = 10.0
 
 
-class DelegationConfig(StrictModel):
-    """What the voice does around its delegations: the app wait and spoken progress."""
-
-    # The app-wait line after this long; null: none. Below the core's deadline, so it comes before the work fails.
-    app_wait_seconds: Seconds | None = 50.0
-    # A progress line may come after this long of silent work, a next one after a step ended or a note; null: none.
-    progress_after_seconds: Seconds | None = 8.0
-    # The progress lines offered for one delegation.
-    progress_max_per_delegation: WholeNumber = 3
-
-
-class MemoryConfig(StrictModel):
-    """The talker's memory."""
-
-    # The talker's memory budget.
-    context_tokens: WholeNumber = 16_000
-    # Whole turn groups are dropped once memory passes this share of the budget.
-    compact_at: Annotated[float, Field(strict=True, gt=0, le=1)] = 0.8
-
-
-class SpeechConfig(StrictModel):
+class SpeechConfig(SpeechHoldConfig):
     """Caller turn timing and pauses in assistant speech."""
 
     # Speech this long marks the caller as speaking.
@@ -77,8 +58,6 @@ class SpeechConfig(StrictModel):
     turn_silence_seconds: Seconds = 1.2
     # The words that start the caller's turn while the bot speaks.
     interrupt_min_words: WholeNumber = 1
-    # Offer one check-in after this long when the caller asks to wait; null: stay silent until the caller returns.
-    pause_check_in_seconds: Seconds | None = 20.0
 
 
 class LiveConfig(StrictModel):

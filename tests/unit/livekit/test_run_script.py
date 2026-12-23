@@ -16,7 +16,15 @@ SCRIPT = Path(__file__).resolve().parents[3] / "src/nemotron_voice_agent/livekit
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
 
 # Settings that an operator may export. They would change the defaults that these tests assert.
-OPERATOR_VARIABLES = {"NVIDIA_API_KEY", "HF_TOKEN", "DRY_RUN", "ENV_FILE", "LOCAL_UI_PORT", "WAIT_INTERVAL"}
+OPERATOR_VARIABLES = {
+    "NVIDIA_API_KEY",
+    "HF_TOKEN",
+    "LLM_SERVICE",
+    "DRY_RUN",
+    "ENV_FILE",
+    "LOCAL_UI_PORT",
+    "WAIT_INTERVAL",
+}
 
 
 def clean_env():
@@ -36,6 +44,8 @@ def run(args, tmp_path, env_text="NVIDIA_API_KEY=nvapi-test\nHF_TOKEN=hf_test\n"
 
 
 SIP_PROFILE = "generic-assistant-livekit/sip"
+SUPER_PROFILE = "generic-assistant-livekit/super"
+SUPER_SIDECAR = "livekit-nemotron-35-super-vl"
 
 
 def profiles_of(command):
@@ -148,23 +158,28 @@ case "$args" in
     [ -n "$FAKE_LOG_LINE" ] && echo "$FAKE_LOG_LINE"
     [ "${FAKE_REGISTERED:-1}" = 1 ] && echo '{"message": "registered worker"}' ;;
   *"config --services"*) echo "${FAKE_SERVICES:-livekit-nvidia-llm-vllm}" | tr ' ' '\n' ;;
+  *"config --environment"*) echo "LIVEKIT_FRONTEND_BACKEND=$LIVEKIT_FRONTEND_BACKEND" ;;
   *"docker port "* | "port "*) echo "${FAKE_REDIS_PORT-127.0.0.1:6379}" ;;
   *"config --images"*) echo "livekit/sip:v1.23.0" ;;
   *"image inspect"*) echo arm64 ;;
+  *"ps -a --format"*" nemotron-35-super-vl") [ -n "$FAKE_SHARED_SUPER" ] && echo "$FAKE_SHARED_SUPER" ;;
   *"ps -a --format"*) for svc in $FAKE_LEFT; do echo "$svc"; done ;;
   *"up -d")
-    echo "env LIVEKIT_SIP=$LIVEKIT_SIP" >> "$FAKE_LOG" ;;
+    echo "env LIVEKIT_SIP=$LIVEKIT_SIP" >> "$FAKE_LOG"
+    echo "env LLM_SERVICE=$LLM_SERVICE" >> "$FAKE_LOG" ;;
   *"ps -a -q")
     [ -n "$FAKE_STACK" ] && echo abc123 ;;
   *"ps -a -q "*)
     svc="${args##*ps -a -q }"
     # The optional overlay containers exist only when $FAKE_OVERLAYS lists them.
     case "$svc" in
-      livekit-sip | livekit-redis) case " $FAKE_OVERLAYS " in *" $svc "*) ;; *) exit 0 ;; esac ;; esac
+      livekit-sip | livekit-redis | livekit-nemotron-35-super-vl)
+        case " $FAKE_OVERLAYS " in *" $svc "*) ;; *) exit 0 ;; esac ;;
+    esac
     case " $FAKE_MISSING " in *" $svc "*) ;; *) echo "id-$svc" ;; esac ;;
   *"ps -q "*)
-    for svc in $FAKE_RUNNING; do
-      case "$args" in *"ps -q $svc"*) echo "id-$svc" ;; esac
+    for svc in ${args##*ps -q }; do
+      case " $FAKE_RUNNING " in *" $svc "*) echo "id-$svc" ;; esac
     done ;;
   *"ps -q"*) echo abc123 ;;
   *"inspect"*)
@@ -395,13 +410,12 @@ def test_up_without_env_file_explains_the_fix(tmp_path):
 def test_down_without_profile_stops_all_three(tmp_path):
     result = run(["down"], tmp_path)
     assert result.returncode == 0
-    # Each command names its recipe plus both overlays, so a stopped stack leaves no SIP or Redis container.
-    assert [profiles_of(c)[0] for c in commands(result)] == [
-        "generic-assistant-livekit",
-        "generic-assistant-livekit/server",
-        "generic-assistant-livekit/single-gpu",
+    assert [profiles_of(c) for c in commands(result)] == [
+        ["generic-assistant-livekit", SIP_PROFILE],
+        ["generic-assistant-livekit/server", SIP_PROFILE, SUPER_PROFILE],
+        ["generic-assistant-livekit/single-gpu", SIP_PROFILE],
     ]
-    assert all(c.endswith(" down") and profiles_of(c)[1:] == [SIP_PROFILE] for c in commands(result))
+    assert all(c.endswith(" down") for c in commands(result))
 
 
 def test_clean_removes_only_the_livekit_volumes_and_keeps_the_image_by_default(tmp_path):
@@ -409,7 +423,7 @@ def test_clean_removes_only_the_livekit_volumes_and_keeps_the_image_by_default(t
     assert result.returncode == 0
     command, volumes = commands(result)
     assert command.endswith(" down")
-    assert profiles_of(command) == ["generic-assistant-livekit/server", SIP_PROFILE]
+    assert profiles_of(command) == ["generic-assistant-livekit/server", SIP_PROFILE, SUPER_PROFILE]
     assert volumes == "+ docker volume rm nemotron-voice-agent_livekit_state nemotron-voice-agent_livekit_redis"
     assert "docker image rm" not in result.stderr
 
@@ -443,6 +457,7 @@ def test_clean_names_the_unknown_option(tmp_path):
     [
         (["single-gpu", "llm"], "livekit-nvidia-llm-vllm"),
         (["server", "llm"], "livekit-nvidia-llm"),
+        (["server", "super"], SUPER_SIDECAR),
         (["server", "agent"], "livekit-agent-server"),
         (["single-gpu", "asr"], "livekit-nemo-speech-asr"),
         (["single-gpu", "tts"], "livekit-nemo-speech"),
@@ -464,7 +479,7 @@ def test_logs_reject_services_the_cloud_profile_lacks(tmp_path):
 def test_ps_without_profile_lists_all_three(tmp_path):
     (command,) = commands(run(["ps"], tmp_path))
     recipes = ["generic-assistant-livekit", "generic-assistant-livekit/server", "generic-assistant-livekit/single-gpu"]
-    assert sorted(profiles_of(command)) == sorted([*recipes, SIP_PROFILE])
+    assert sorted(profiles_of(command)) == sorted([*recipes, SIP_PROFILE, SUPER_PROFILE])
 
 
 def test_unknown_command_prints_usage(tmp_path):
@@ -495,6 +510,24 @@ def test_up_with_nothing_running_stops_nothing(tmp_path):
     result, calls = run_real(tmp_path, ["up", "cloud", "--no-wait"])
     assert result.returncode == 0, result.stderr
     assert downs(calls) == []
+
+
+@pytest.mark.parametrize("llm", ["", "nemotron-lightning"])
+def test_server_cafe_starts_only_its_super_overlay_without_setting_a_global_model(tmp_path, llm):
+    result, calls = run_real(tmp_path, ["up", "server", "--no-wait"], LIVEKIT_FRONTEND_BACKEND="1", LLM_SERVICE=llm)
+    assert result.returncode == 0, result.stderr
+    assert profiles_of(up_command(calls)) == ["generic-assistant-livekit/server", SUPER_PROFILE]
+    assert f"env LLM_SERVICE={llm}" in calls
+
+
+def test_down_includes_its_orphaned_sidecar_and_only_reports_the_shared_sidecar(tmp_path):
+    result, calls = run_real(tmp_path, ["down", "server"], running=SUPER_SIDECAR, FAKE_SHARED_SUPER="shared-nim")
+    assert result.returncode == 0, result.stderr
+    assert [profiles_of(c) for c in downs(calls)] == [
+        ["generic-assistant-livekit/server", SIP_PROFILE, SUPER_PROFILE],
+    ]
+    assert "shared Super VL container is still present under its own profile: shared-nim" in result.stderr
+    assert "No containers of this example remain" not in result.stderr
 
 
 @pytest.mark.parametrize("version", ["2.20.5", "2.23.9", "2.24.0", "2.24.3", "1.29.2"])

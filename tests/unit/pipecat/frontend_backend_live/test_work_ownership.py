@@ -9,8 +9,9 @@ import unittest
 from copy import deepcopy
 from dataclasses import replace
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
+from nemotron_voice_agent.core.delegation_contract import WORK_PROVENANCE_KEY
+from nemotron_voice_agent.core.fbl_ownership import WorkOwnership
+from nemotron_voice_agent.core.work_provenance import (
     Attribution,
     Binding,
     BranchSources,
@@ -21,7 +22,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     decode_provenance,
     encode_provenance,
 )
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY
 from tests.unit.pipecat.frontend_backend_live.test_delegations import (
     Reading,
     completed,

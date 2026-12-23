@@ -12,10 +12,10 @@ from typing import TYPE_CHECKING, Protocol
 from loguru import logger
 
 if TYPE_CHECKING:
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import DisplaySink
+    from nemotron_voice_agent.core.delegation_contract import DelegationPort
+    from nemotron_voice_agent.core.fbl_display import DisplaySink
+    from nemotron_voice_agent.core.fbl_worknote import WorkNote
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import HeardLog
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import WorkNote
-    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 
 class CallerFloor(Protocol):

@@ -9,6 +9,13 @@ import json
 import unittest
 from dataclasses import replace
 
+from nemotron_voice_agent.core.fbl_decision import TalkerDecision
+from nemotron_voice_agent.core.fbl_delegations import ReadyResult
+from nemotron_voice_agent.core.work_provenance import (
+    Attribution,
+    Binding,
+    BranchSources,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_ITEMS,
@@ -16,15 +23,8 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment impo
     restore_attachment,
     resume_presentation,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations import ReadyResult
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import TalkerDecision
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
-    Attribution,
-    Binding,
-    BranchSources,
-)
 from tests.unit.pipecat.frontend_backend_live.test_delegations import mcp_call, message
 from tests.unit.pipecat.frontend_backend_live.test_work_ownership import response_opened, snapshot, tagged
 from tests.unit.pipecat.frontend_helpers import CallHarness, decision

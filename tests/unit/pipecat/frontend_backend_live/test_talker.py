@@ -24,19 +24,18 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.nvidia.llm import NvidiaLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import (
+from nemotron_voice_agent.core.fbl_decision import (
     CallSpec,
     TalkerDecision,
     decision_from_output_text,
 )
+from nemotron_voice_agent.core.fbl_requests import Layout, Request
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     RESPONSE_FORMATS,
     RESPONSE_KEY,
     WRITER_SPEC,
     WRITER_TEXT,
-    Layout,
-    Request,
     TalkerCall,
     TalkerChat,
     TalkerTools,
@@ -469,6 +468,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
             "broken arguments": (tool_call("delegate", '{"lead_in": "Let'), "invalid_decision", []),
             "an unknown tool": (tool_call("lookup_order", '{"order": "BB-42"}'), "invalid_decision", []),
             "no text and no call": ([chunk(finish="stop")], "empty_output", []),
+            "a filtered plain reply": ([chunk("I can help."), chunk(finish="content_filter")], "incomplete_output", []),
         }.items():
             with self.subTest(case):
                 service, decided, down, _ = await run_tools(reply, settle=0.1)

@@ -5,7 +5,7 @@
 
 import json
 
-from nemotron_voice_agent.livekit.examples.generic_assistant.voices import (
+from nemotron_voice_agent.livekit.shared.voices import (
     choose_voice,
     parse_set_voice,
     parse_voices,

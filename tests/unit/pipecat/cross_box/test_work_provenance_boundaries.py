@@ -14,30 +14,30 @@ from types import SimpleNamespace
 import httpx
 from openai import AsyncOpenAI
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.local import LocalResponsesClient
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.service import ResponsesService
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.adapters import ADAPTERS
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import (
+from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
+from nemotron_voice_agent.core.delegation.api.service import ResponsesService
+from nemotron_voice_agent.core.delegation.app import build_core
+from nemotron_voice_agent.core.delegation.backend.adapters import ADAPTERS
+from nemotron_voice_agent.core.delegation.backend.llm import (
     LlmSettings,
     LlmSource,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     ChatCompletionsBackend,
     OpenAIResponsesBackend,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import OwnerState, decode_provenance
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import (
-    BackendEventRelay,
-    sanitize_response_event,
-)
-from nemotron_voice_agent.pipecat.shared.delegation_contract import (
+from nemotron_voice_agent.core.delegation.im.input import BackendTask
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation_contract import (
     WORK_STATUS_EVENT,
     WORK_STATUS_REVISION,
     ModelEndpoint,
 )
+from nemotron_voice_agent.core.live.server_delegation.passthrough import (
+    BackendEventRelay,
+    sanitize_response_event,
+)
+from nemotron_voice_agent.core.work_provenance import OwnerState, decode_provenance
 from tests.unit.pipecat.core_helpers import chunk, tool_fragment
 from tests.unit.pipecat.delegation_core.helpers import (
     CORE_SETTINGS,
@@ -182,7 +182,7 @@ def receipt_voice(**options):
 
 class PublicBoundaryTests(IMCase):
     async def test_superseded_held_final_closes_its_canonical_source_without_false_failure(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+        from nemotron_voice_agent.core.delegation.backend.port import (
             CompleteDecision,
             Start,
             Steer,
@@ -303,12 +303,12 @@ class PublicBoundaryTests(IMCase):
             await asyncio.gather(*pumps, return_exceptions=True)
 
     async def settlement_replay(self, *, forwarded):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
+        from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
+        from nemotron_voice_agent.core.work_provenance import (
             Attribution,
             Binding,
             OwnerSettlement,
         )
-        from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation
         from tests.unit.pipecat.frontend_backend_live.test_delegations import (
             Reading,
             failed,
@@ -387,7 +387,7 @@ class PublicBoundaryTests(IMCase):
         self.assertFalse(request.calls)
 
     def test_replay_preingestion_does_not_disguise_a_fresh_canonical_request_as_a_duplicate_frame(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution, Binding
+        from nemotron_voice_agent.core.work_provenance import Attribution, Binding
         from tests.unit.pipecat.frontend_backend_live.test_delegations import (
             Reading,
             completed,

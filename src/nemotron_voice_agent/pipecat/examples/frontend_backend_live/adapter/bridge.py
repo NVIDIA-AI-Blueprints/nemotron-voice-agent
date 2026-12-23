@@ -29,8 +29,8 @@ from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.live.ports import SessionPort
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.serializer import LiveFrameSerializer
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import SessionPort
 
 BYTES_PER_SAMPLE = 2
 SILENCE_PACKET_SECONDS = 0.1

@@ -6,12 +6,12 @@
 
 import unittest
 
+from nemotron_voice_agent.core.delegation.config import CoreSettings
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
     ExampleConfig,
     LiveConfig,
     SpeechConfig,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
 from tests.unit.pipecat.core_helpers import CORE_TEXTS, EXAMPLE_SETTINGS
 
 

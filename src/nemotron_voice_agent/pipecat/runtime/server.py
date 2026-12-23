@@ -268,7 +268,7 @@ def _sanitize_session_config(data: dict, fallback_example_key: str = "") -> dict
             isinstance(key, str) and isinstance(value, str) and value.strip() for key, value in overrides.items()
         ):
             raise ValueError("prompt_overrides must map prompt keys to non-empty text")
-    prompt = load_prompt_catalog(examples_registry.example_module_file(example)).get(config.get("prompt_key", ""), {})
+    prompt = load_prompt_catalog(examples_registry.example_prompt_source(example)).get(config.get("prompt_key", ""), {})
     multi_speaker_prompt = isinstance(prompt, dict) and prompt.get("multi_speaker_support") is True
     diarization_disabled = not speaker_diarization_requested(config)
     if multi_speaker_prompt and (
@@ -705,8 +705,8 @@ def _mount_live(app: FastAPI) -> None:
     Raises:
         ValueError: ``UVICORN_WORKERS`` is not a whole number of at least 1.
     """
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveSettings
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.mount import mount_live
+    from nemotron_voice_agent.core.live.gateway import LiveSettings
+    from nemotron_voice_agent.core.live.mount import mount_live
 
     example = examples_registry.live_example()
     if example is None or not _live_served():
@@ -977,8 +977,10 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
             await _ensure_services_ready_for_connection(config, example)
 
         def _resolve_server_tools(config: dict) -> list[str]:
-            _, module_file = _example_with_module_file(str(config.get("pipeline_mode", "")) or fallback_example_key)
-            prompt = load_prompt_catalog(module_file).get(str(config.get("prompt_key", "")), {})
+            example = examples_registry.find(str(config.get("pipeline_mode", "")) or fallback_example_key)
+            prompt = load_prompt_catalog(examples_registry.example_prompt_source(example)).get(
+                str(config.get("prompt_key", "")), {}
+            )
             if not isinstance(prompt, dict):
                 return []
             raw_tools = prompt.get("tools_available")
@@ -1029,8 +1031,7 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
     ):
         example_key = pipeline_mode or fallback_example_key
         example = _bind_example_context_by_key(example_key)
-        _, module_file = _example_with_module_file(example_key)
-        catalog = load_prompt_catalog(module_file)
+        catalog = load_prompt_catalog(examples_registry.example_prompt_source(example))
         diarization_supported = _asr_supports_diarization({"asr_id": asr_id})
         speaker_labels_supported = "speaker_labels" in set(example.get("capabilities") or [])
         registry_default_key = examples_registry.prompt_default_key(example_key)

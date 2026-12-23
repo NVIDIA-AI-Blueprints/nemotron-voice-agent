@@ -25,7 +25,7 @@ from nemotron_voice_agent.core.catalog import (
     nvcf_entry,
     strip_nvcf,
 )
-from nemotron_voice_agent.core.paths import REPO_ROOT, services_path
+from nemotron_voice_agent.core.paths import REPO_ROOT, prompt_path, services_path
 from nemotron_voice_agent.core.service_status import (
     LOCAL_SERVICE_HOSTS,
     parse_endpoint,
@@ -121,13 +121,14 @@ def _effective_services() -> dict[str, tuple[str, ...]] | None:
 
 
 def resolve_prompt_catalog_path(module_file: str | Path) -> Path:
-    """Return the prompts.yaml path beside an example module (``PROMPT_FILE_PATH`` env overrides)."""
-    override = os.getenv("PROMPT_FILE_PATH", "").strip()
-    return Path(override) if override else Path(module_file).resolve().parent / PROMPTS_FILENAME
+    """Return an explicit YAML catalog or the prompts.yaml beside an example module."""
+    source = Path(module_file)
+    default = source if source.suffix in (".yaml", ".yml") else source.resolve().parent / PROMPTS_FILENAME
+    return prompt_path(default)
 
 
 def load_prompt_catalog(module_file: str | Path) -> dict:
-    """Load the prompt catalog beside an example module."""
+    """Load an explicit YAML catalog or the catalog beside an example module."""
     return load_yaml_file(resolve_prompt_catalog_path(module_file))
 
 
@@ -160,7 +161,7 @@ def resolve_tools_available(module_file: str | Path, prompt_key: str) -> list[st
     return [name for name in raw if isinstance(name, str)]
 
 
-def default_prompt_key(catalog: dict) -> str | None:
+def default_prompt_key(catalog: Mapping) -> str | None:
     """First entry marked ``default: true``, else first valid entry, else ``None``."""
     first_valid = None
     for key, value in catalog.items():
@@ -177,16 +178,20 @@ def resolve_prompt(
     module_file: str | Path,
     prompt_content: str = "",
     prompt_key: str = "",
+    *,
+    catalog: Mapping | None = None,
 ) -> tuple[str, str]:
     """Resolve ``(key, content)`` from the client body or the example's prompt catalog.
 
     Priority: client-provided content > ``prompt_key`` > ``PROMPT_SELECTOR`` env > catalog default.
+    Pass either the catalog path or the module with a sibling ``prompts.yaml``. A supplied catalog is already loaded.
     """
     if prompt_content:
         return prompt_key or "custom", prompt_content
 
-    catalog_path = resolve_prompt_catalog_path(module_file)
-    catalog = load_yaml_file(catalog_path)
+    catalog_path = Path(module_file) if catalog is not None else resolve_prompt_catalog_path(module_file)
+    if catalog is None:
+        catalog = load_yaml_file(catalog_path)
     fallback = default_prompt_key(catalog)
     if fallback is None:
         raise KeyError(f"No prompts with content in {catalog_path}")

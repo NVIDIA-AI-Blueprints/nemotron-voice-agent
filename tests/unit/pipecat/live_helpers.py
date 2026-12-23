@@ -10,8 +10,8 @@ import json
 
 from starlette.websockets import WebSocketState
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import SessionParts
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
+from nemotron_voice_agent.core.live.ports import SessionParts
+from nemotron_voice_agent.core.live.protocol import SessionConfig
 
 
 def response(response_id, *items, end="response.completed"):

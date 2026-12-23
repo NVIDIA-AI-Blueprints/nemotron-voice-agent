@@ -216,7 +216,7 @@ npx skills add .
 | Explanation | [Best Practices](docs/05-best-practices.md) | Production latency, UX, and scaling guidance |
 | How-to | [Troubleshooting](docs/06-troubleshooting.md) | Startup & deployment known issues |
 | How-to | [Realtime Gateway](docs/how-to/use-realtime-gateway.md) | OpenAI Realtime–compatible `WS /v1/realtime`: how it works and how to connect |
-| How-to | [Live Gateway](docs/how-to/use-live-gateway.md) | The Frontend/Backend Live example's `/v1/live` session API: routes, delegation modes, and settings |
+| How-to | [Live Gateway](docs/how-to/use-live-gateway.md) | The `/v1/live` session API on Pipecat and LiveKit, including routes, delegation modes, and settings |
 | Tutorial | [Generic Assistant on LiveKit](src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md) | Deploy and configure the LiveKit example |
 | How-to | [Phone Calls (SIP)](src/nemotron_voice_agent/livekit/examples/generic_assistant/SIP.md) | Connect a phone number to the LiveKit example over SIP |
 

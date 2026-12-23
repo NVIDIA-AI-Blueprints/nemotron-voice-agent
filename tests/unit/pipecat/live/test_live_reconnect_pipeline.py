@@ -10,13 +10,13 @@ import base64
 import unittest
 from unittest.mock import patch
 
+from nemotron_voice_agent.core.live.gateway import LiveGateway, LiveSettings
+from nemotron_voice_agent.core.live.gateway.websocket import run_primary_websocket
+from nemotron_voice_agent.core.live.protocol import ProtocolError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import (
     LIVE_AUDIO_IN_RATE,
     CascadeAdapter,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveGateway, LiveSettings
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import run_primary_websocket
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError
 from nemotron_voice_agent.pipecat.shared import audio_recorder
 from tests.unit.pipecat.cascade_helpers import FakeTTS, cascade_parts
 from tests.unit.pipecat.frontend_helpers import ScriptedChat, decision, wait_until, writer_reply

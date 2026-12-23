@@ -14,28 +14,28 @@ from unittest import mock
 import httpx
 from openai import APIConnectionError, APIError, BadRequestError, InternalServerError, RateLimitError
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import port
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.conductors import SteerOpenWork
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import (
+from nemotron_voice_agent.core.delegation.backend import port
+from nemotron_voice_agent.core.delegation.backend.conductors import SteerOpenWork
+from nemotron_voice_agent.core.delegation.backend.llm import (
     LlmSettings,
     LlmSource,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm.run import RoundFailedError
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.llm.run import RoundFailedError
+from nemotron_voice_agent.core.delegation.backend.providers import (
     BrokenStreamError,
     ChatCompletionsBackend,
     OpenAIResponsesBackend,
     retry,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers.retry import (
+from nemotron_voice_agent.core.delegation.backend.providers.retry import (
     StreamErrorEvent,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools import (
+from nemotron_voice_agent.core.delegation.backend.tools import (
     TOOL_SOURCES,
     CafeTools,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.delegation.im.results import SpeakDisplay
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import Sleep
 from tests.unit.pipecat.delegation_core.helpers import (
     FAST,

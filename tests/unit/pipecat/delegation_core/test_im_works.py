@@ -11,8 +11,8 @@ import json
 import time
 from itertools import pairwise, product
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.conductors import SteerOpenWork
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.conductors import SteerOpenWork
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerMessage,
     Cancel,
     CompleteDecision,
@@ -25,19 +25,20 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     UncorrectedDecision,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import items_size
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.run import (
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.im.conversation import items_size
+from nemotron_voice_agent.core.delegation.im.run import (
     RECORD_STEPS,
     RECORD_TEXT_CHARS,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+from nemotron_voice_agent.core.delegation.im.session import DelegationError
+from nemotron_voice_agent.core.delegation.items import (
     WorkerData,
     input_item,
     message_text,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import MAX_KEPT_CLOSED
-from tests.unit.pipecat.core_helpers import load
+from nemotron_voice_agent.core.delegation.ledger.records import MAX_KEPT_CLOSED
+from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, load
 from tests.unit.pipecat.delegation_core.helpers import (
     MARK,
     MENU,
@@ -1095,6 +1096,47 @@ class StopTests(IMCase):
                 self.assertEqual([task.stop.state for task in im.ledger.works["W1"].tasks], [outcome, outcome])
                 self.assertEqual([run.stops for run in adapter.runs], [1, 1])
 
+    async def test_cancel_preserves_scope_without_publishing_worker_briefs(self):
+        conductor = planned(
+            split("Menu", "Hours", "Check prices using lookup_order. Keep diagnostic reference SAMPLE-22."),
+            Cancel(("D2",), (WorkTarget("W1"),)),
+        )
+        adapter = ScriptedAdapter(
+            [answer("Here is the menu.")],
+            [answer("Open at eight.")],
+            [wait(asyncio.Event())],
+            conductor=conductor,
+            max_running=3,
+        )
+        im = self.session(adapter)
+        first = im.admit(ask("Check the menu, hours, and prices."), delegation_id="D1")
+        await self.until(
+            lambda: len(adapter.runs) == 3 and all(task.ended for task in im.ledger.works["W1"].tasks[:2]),
+            "menu and hours finish while prices remain active",
+        )
+        stop = await self.request(im, "Cancel all those tasks.", "D2", timeout=2)
+
+        self.assertEqual(answers(stop), [TEXTS.stop_confirmed_line])
+        (receipt,) = [control.receipt for control in im.ledger.controls.values() if control.kind == "Cancel"]
+        self.assertEqual(receipt["outcome"], "stopped")
+        self.assertEqual(receipt["task_ids"], ["W1.3"])
+        self.assertEqual(receipt["already_ended"], ["W1.1", "W1.2"])
+        self.assertEqual([run.stops for run in adapter.runs], [0, 0, 1])
+        self.assertCountEqual(answers(await read(first)), ["Here is the menu.", "Open at eight."])
+
+    async def test_cancel_uses_the_configured_confirmation(self):
+        confirmation = "J’ai arrêté la recherche en cours. Vérifiez vos commandes avant de réessayer."
+        catalog = {**CORE_TEXTS, "texts.stop_confirmed_line": confirmation}
+        configured = CoreSettings.parse(CORE_BLOCK, catalog).texts
+        conductor = planned(split("Menu"), Cancel(("D2",), (), scope="all"))
+        adapter = ScriptedAdapter([wait(asyncio.Event())], conductor=conductor)
+        im = self.session(adapter, texts=configured)
+
+        _, stop = await self.admit_each(im, "Vérifiez le menu.", "Annulez cette recherche.")
+
+        self.assertEqual(answers(await read_all(stop)), [confirmation])
+        self.assertEqual([run.stops for run in adapter.runs], [1])
+
     async def test_handover_preserves_an_unconfirmed_stop_on_the_older_request(self):
         steer_boundary, publish = asyncio.Event(), asyncio.Event()
         im, adapter = self.scripted_session(
@@ -1189,7 +1231,10 @@ class StopTests(IMCase):
         im, _, second = await self.cancelled_while_waiting(then, client_tool_timeout_seconds=0.1)
         self.assertEqual(im.works["W1"].deferred, ["D2"])
         taker = await read_all(second.stream, timeout=2)
-        assert (texts(taker), taker[-1]["type"]) == ([TEXTS.stop_confirmed_line, "Food."], "response.completed")
+        assert (texts(taker), taker[-1]["type"]) == (
+            [TEXTS.stop_confirmed_line, "Food."],
+            "response.completed",
+        )
         self.assertEqual((im.ledger.works["W1"].state, im.ledger.delegations["D1"].state), ("answered", "handed_over"))
 
     async def test_a_whole_stop_hands_the_work_to_the_landed_request(self):

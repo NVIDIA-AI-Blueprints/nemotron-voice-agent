@@ -1,17 +1,86 @@
 # Use the Live Gateway
 
-The [Frontend/Backend Live example](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md) serves voice sessions at `/v1/live` over WebSocket and WebRTC using GPT-Live event shapes. [GPT-Live documentation](https://developers.openai.com/api/docs/guides/live)
+The Live gateway serves voice sessions at `/v1/live` over WebSocket and WebRTC using GPT-Live event shapes. Choose the [Pipecat Frontend/Backend Live example](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md) or the standalone LiveKit gateway. [GPT-Live documentation](https://developers.openai.com/api/docs/guides/live)
 
 ## When the Routes Are Served
+
+### Pipecat
 
 The Live routes require a single example selection and one Uvicorn worker. `EXAMPLE_SELECTION=all` does not serve these routes. The repository browser UI does not need the Live gateway.
 
 1. Set `LIVE_API_TOKEN` in `.env`. For token-free use on a trusted network only, leave it unset and set `LIVE_ENABLED=true`. `LIVE_ENABLED=false` disables the routes even if a token is set.
 2. Start a `frontend-backend-live` [deployment profile](../01-getting-started.md#docker-based-deployment) with its default `EXAMPLE_SELECTION=frontend-backend-live` and one worker (`UVICORN_WORKERS=1`). If the profile is already running, rerun its `up -d` command to apply environment changes.
 
+### LiveKit
+
+Set `LIVE_API_TOKEN` and the credentials for your model services in `.env`. For NVIDIA Cloud, set `SERVICE_RECIPE=cloud` and `NVIDIA_API_KEY`. For Server or Single GPU, first [configure local models](#run-with-local-models).
+
+The standalone gateway starts one Uvicorn worker. Keep `UVICORN_WORKERS` unset or set it to `1` to serve the Live routes. Run the following command from the repository root.
+
+```bash
+uv run --env-file .env --no-default-groups --group livekit \
+  nva-livekit-gateway --host 127.0.0.1 --port 7861
+```
+
+Use `http://127.0.0.1:7861` for HTTP requests and `ws://127.0.0.1:7861` for WebSocket connections. To enable TLS, pass `--ssl-certfile` and `--ssl-keyfile`.
+
+The Cloud and Server recipes default to Nemotron 3.5 Super VL for both model roles. The Single GPU recipe defaults to Nemotron 3.5 Lightning. Reasoning is off for the frontend Talker and Writer and on for the backend Worker.
+
+Set `LLM_SERVICE=nemotron-lightning` to use Lightning for the frontend on NVIDIA Cloud. For Responses delegation, set the required `session.delegation.responses.model` field to a model ID from `backend_models` in `GET /v1/live/info`. The list comes from the configured backend slot and the active recipe. Start the service for the model you select when using local models.
+
+Configure the backend under `livekit.examples.frontend-backend-live.core` in [`examples_registry.yaml`](../../examples_registry.yaml). To use a custom service catalog, set `SERVICES_PATH` to its path and keep `settings.yaml` beside it.
+
+The Talker requests strict JSON Schema from catalog models by default. To request a JSON decision through the prompt alone, set `response_format: none` on the frontend LLM entry in `services.yaml`. Custom LiveKit LLM endpoints use the prompt alone by default.
+
+#### Run with Local Models
+
+Run these commands from the repository root. Follow the [LiveKit prerequisites](../../src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#prerequisites) for your recipe, then start its model services.
+
+- For Server, set `SERVICE_RECIPE=server` in `.env` and [log in to the NGC registry](../01-getting-started.md#log-in-to-the-ngc-registry). The following command starts the two language models and the speech services.
+
+  ```bash
+  docker compose --profile generic-assistant-livekit/server --profile generic-assistant-livekit/super \
+    up -d livekit-nvidia-llm livekit-nemotron-35-super-vl livekit-nemotron-asr livekit-magpie-tts
+  ```
+
+- For Single GPU, set `SERVICE_RECIPE=single-gpu` in `.env`. Run the following commands to download the speech weights and start the model services.
+
+  ```bash
+  bash scripts/download-nemo-speech-models.sh
+  docker compose --profile generic-assistant-livekit/single-gpu \
+    up -d livekit-nvidia-llm-vllm livekit-nemo-speech-asr livekit-nemo-speech
+  ```
+
+The host-run gateway connects through the ports published by Compose. Make a separate copy of the service catalog and its settings with the following commands.
+
+```bash
+mkdir -p "$HOME/.config/nva-live"
+cp -i services.yaml settings.yaml "$HOME/.config/nva-live/"
+```
+
+The following table lists the fields to update for your recipe in the copied `services.yaml`.
+
+| Recipe | Catalog Field | Endpoint from the Host |
+| --- | --- | --- |
+| Server | `server.llm.nemotron-super.base_url` | `http://127.0.0.1:18001/v1` |
+| Server | `server.llm.nemotron-lightning.base_url` | `http://127.0.0.1:18000/v1` |
+| Server | `server.asr.nemotron-asr-streaming-english.server` | `127.0.0.1:50152` |
+| Server | `server.tts.magpie-multilingual-tts.server` | `127.0.0.1:50151` |
+| Single GPU | `single-gpu.llm.nemotron-lightning.base_url` | `http://127.0.0.1:18000/v1` |
+| Single GPU | `single-gpu.asr.nemotron-asr-streaming-english.server` | `127.0.0.1:50052` |
+| Single GPU | `single-gpu.tts.magpie-multilingual-tts.server` | `127.0.0.1:50051` |
+
+Set the catalog path with the following command.
+
+```bash
+export SERVICES_PATH="$HOME/.config/nva-live/services.yaml"
+```
+
+After the model services are ready, run the [gateway command](#livekit) in the same terminal.
+
 ### Authentication
 
-If you set a token, send `Authorization: Bearer <LIVE_API_TOKEN>` on every request, including WebSocket connections. The gateway checks browser origins against the request host. A token-free deployment accepts an IP address, `localhost`, or a name in [`allowed_hosts`](#server-settings).
+Send `Authorization: Bearer <LIVE_API_TOKEN>` on every request to a gateway configured with a token, including WebSocket connections. The LiveKit gateway requires a token. The gateway checks browser origins against the request host. A token-free Pipecat deployment accepts an IP address, `localhost`, or a name in [`allowed_hosts`](#server-settings).
 
 ## Routes
 
@@ -28,7 +97,7 @@ Use the route that matches your transport or app operation.
 
 ## Connect a Client
 
-Use HTTPS and `wss://` with TLS, or HTTP and `ws://` when `PIPELINE_TLS=false`. The Live gateway is separate from the [Realtime gateway](use-realtime-gateway.md).
+Use HTTPS and `wss://` with TLS. Use HTTP and `ws://` for the standalone LiveKit gateway on loopback or for a Pipecat server with `PIPELINE_TLS=false`. The Live gateway is separate from the [Realtime gateway](use-realtime-gateway.md).
 
 ### Verify the Gateway
 
@@ -42,7 +111,7 @@ Check the gateway before opening a session. A successful info request confirms r
       https://localhost:7860/v1/live/info
     ```
 
-    With the built-in self-signed certificate on your own local instance, add `--insecure`. For a token-free instance, omit the authorization header. Use `http://` only if you disabled TLS. HTTP 200 returns JSON including `backend_models`.
+    With the built-in self-signed certificate on your own local instance, add `--insecure`. For a token-free Pipecat instance, omit the authorization header. For the standalone LiveKit gateway, use `http://127.0.0.1:7861/v1/live/info`. HTTP 200 returns JSON including `backend_models`.
 
 2. Use a model ID from `backend_models` in the client examples below. For a 404 or a token, host, or origin error, refer to [Frontend/Backend Live Troubleshooting](../06-troubleshooting.md#frontendbackend-live).
 
@@ -82,7 +151,7 @@ Create a peer connection with an audio track and an event data channel. Send its
 }
 ```
 
-Apply `transport.sdp` from the HTTP 201 response as the peer's answer. The response also includes `session.id`. Wait for `session.started` on the data channel before sending caller audio. Send JSON events on the data channel and audio on the media track. When the peers need a relay, configure [a TURN server](enable-turn-server.md#live-sessions).
+Apply `transport.sdp` from the HTTP 201 response as the peer's answer. The response also includes `session.id`. Wait for `session.started` on the data channel before sending caller audio. Send JSON events on the data channel and audio on the media track. For a Pipecat deployment that needs a relay, configure [a TURN server](enable-turn-server.md#live-sessions).
 
 ### Connect a Pipecat App
 
@@ -109,7 +178,7 @@ Choose a mode at startup with `session.delegation.type`. Supply `session.instruc
 
 ### Server Delegation
 
-Set `type: responses` and provide `delegation.responses.model`. Put your backend instructions and the function tools your app authorizes for this session in `delegation.responses.instructions` and `delegation.responses.tools`. The server runs the delegated work and forwards its events inside `response.event`. Your app executes its registered functions.
+Set `type: responses` and provide `delegation.responses.model`. Put your backend instructions and the function tools your app authorizes for this session in `delegation.responses.instructions` and `delegation.responses.tools`. The server runs the delegated work and forwards its events inside `response.event`. Your app executes its registered functions. For actions that require approval, verify the caller's confirmation of the exact proposal in the tool before applying the change.
 
 The backend can send multiple caller-facing messages before a response ends. Use `response.completed`, `response.failed`, or `response.incomplete` to tell when it ends. If it ends with app calls to process, follow the continuation procedure below. To choose the adapter or worker limit, refer to [Choose a Backend Adapter](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#choose-a-backend-adapter).
 
@@ -117,11 +186,11 @@ During stateful work, use `caller_message` with `kind: question` and `wait_for_r
 
 If the worker finishes before an interim question is published and still needs the answer, it can use the exact question as the entire spoken part of its final reply. Core keeps the question under the same ID and publishes it once.
 
-Core sends questions and direct replies to control requests as `final_answer` messages. Use `caller_message` with `kind: status` for routine progress. These updates arrive as `commentary`, and the voice pipeline keeps the latest one per task. Worker drafts and harness plans stay private. Stateless Responses requests can also return model `commentary` items.
+Core sends questions and direct replies to control requests as `final_answer` messages. When a direct outcome for the latest delegated caller request is ready, the voice pipeline presents it ahead of older replies waiting to play. Use `caller_message` with `kind: status` for routine progress. These updates arrive as `commentary`, and the voice pipeline keeps the latest one per task. Worker drafts and harness plans stay private. Stateless Responses requests can also return model `commentary` items.
 
 With `core.delegation.result_format: speak_display`, the worker can include an optional `display` field in `caller_message` or use `show` for a screen-only update. In a final result, `speak` is a brief spoken answer with the requested facts and any question the caller needs to answer. Core sends this text as a `final_answer` message. Supporting detail in `display` arrives as the `output` of a completed `mcp_call` named `show`, with the default `server_label` of `delegation_core`.
 
-Use `null` for `display` when the answer has no useful screen detail. Core can retry the formatting of a result once with tools disabled. If formatting fails, Core can recover a plain-text answer or a readable `speak` field. If it cannot recover speech, the response ends with `response.failed`.
+Use `null` for `display` when the answer has no useful screen detail. If draft text surrounds a single complete result, Core can recover its `speak` and `display` fields and leave the draft private. Core can also retry formatting once with tools disabled. If the retry omits or changes the speech, Core can use the original speech with display detail verified against the original answer. Valid original display detail can also survive a retry that omits it. If Core cannot recover speech, the response ends with `response.failed`.
 
 Without new findings, a task can finish with empty `speak` and `null` `display` if it published a still-open question for the current caller input. If both fields are empty and there is no such question, Core can retry the final reply once using the existing caller input and tool results, with tools disabled. For harness workers, both retries use the backend endpoint configured for Live. A client-supplied response format takes precedence.
 
@@ -146,11 +215,11 @@ For each pending function call, send its output with the same `call_id`. The out
 
 Send `{"type": "response.create"}` after returning the complete batch. Shared responses send one tool batch at a time. If you receive `function_call_outputs_required`, return the outstanding results before continuing. The built-in Core uses `delegation.client_tool_timeout_seconds` to limit the wait after a response ends and queues its remaining calls. The default is 60 seconds.
 
-You can also queue a typed user message with `response.item.create` and submit it with `response.create`. With an open tool batch, typed input accompanying the complete batch goes to the job that owns it. Send late tool results as a separate outputs-only batch with their original `call_id` values. The Core can record them as outcome evidence for ended work. Read the [reserved work tool names](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/README.md#build-and-configure-the-core) before naming your own tools.
+You can also queue a typed user message with `response.item.create` and submit it with `response.create`. With an open tool batch, typed input accompanying the complete batch goes to the job that owns it. Send late tool results as a separate outputs-only batch with their original `call_id` values. The Core can record them as outcome evidence for ended work. Read the [reserved work tool names](../../src/nemotron_voice_agent/core/delegation/README.md#build-and-configure-the-core) before naming your own tools.
 
 ### Resume a Dropped WebSocket Call
 
-A custom client can resume the same Responses-mode WebSocket call in server memory. To enable version 1 reconnect, send `reconnect: {"version": 1}` next to `session` in `session.start` and set `session.delegation.reconnect_grace_seconds` to a positive value up to 120 seconds. The default is 0 seconds. With custom prompts, include the [reconnect attachment template](configure-prompts.md#frontendbackend-live-prompt-catalog).
+A custom client can resume the same Responses-mode WebSocket call on Pipecat. To enable version 1 reconnect, send `reconnect: {"version": 1}` next to `session` in `session.start` and set `session.delegation.reconnect_grace_seconds` to a positive value up to 120 seconds. The default is 0 seconds. With custom prompts, include the [reconnect attachment template](configure-prompts.md#frontendbackend-live-prompt-catalog).
 
 1. Save the token and generation from `session.reconnect.ready` after `session.started`. Keep the token private.
 2. Send `response.item.create`, `response.create`, and the instruction, thinking, and commentary appends on the primary socket with a stable `operation_id`. The `session.operation.receipt` reports gateway admission. Resend the same payload with the same ID to retrieve its recorded or unknown status.
@@ -190,6 +259,8 @@ Send an append with a `content` string of up to 500 tokens. Set `delegation_id` 
 | `session.thinking.append` | Adds silent context and clears delayed acknowledgements. |
 | `session.commentary.append` | Gives the frontend something to say when the caller is idle. |
 
+On LiveKit, `session.input_audio.mute` discards queued audio at the gateway input. Send `session.input_audio.unmute` to resume.
+
 ## Settings
 
 ### Session Settings
@@ -202,7 +273,7 @@ The following settings apply to a live call.
 
 ### Server Settings
 
-Set operator limits under `live.settings` in the `pipecat.examples.frontend-backend-live` [registry entry](../../examples_registry.yaml). Restart the server to apply changes.
+Set operator limits in [`examples_registry.yaml`](../../examples_registry.yaml). For Pipecat, use `pipecat.examples.frontend-backend-live.live.settings`. For LiveKit, use `livekit.examples.frontend-backend-live.live`. Restart the gateway to apply changes.
 
 | Key | Default | Purpose |
 | --- | --- | --- |
@@ -213,11 +284,17 @@ Set operator limits under `live.settings` in the `pipecat.examples.frontend-back
 | `ice_urls` | `[]` | Additional ICE server URLs for WebRTC. |
 | `allowed_hosts` | `[]` | Additional host names, without ports, for a token-free deployment. |
 
+The LiveKit frontend accepts three settings under `livekit.examples.frontend-backend-live.frontend.cascade`. Set `memory.context_tokens` for the context budget, `delegation.app_wait_seconds` for the app-wait notice delay, and `speech.pause_check_in_seconds` for the check-in delay while speech is paused. Set either delay to `null` to disable its notice.
+
 ## Errors and Limits
 
 - A speech service or frontend model that is still starting can return `server_error`. Retry after the service is ready.
+- LiveKit reports voice service failures as `info` notices with code `pipeline_error` while the session stays open. If a service failure ends the session, the gateway sends an `error` event and closes with `connection_lost`.
+- If the LiveKit Writer fails, the frontend can read a ready result or resume interrupted wording only when its source delegation includes the latest caller and application input.
+- If a retryable text-to-speech error persists after the SDK's retries on a queued backend reply, the LiveKit gateway keeps the session open for one more synthesis attempt. It resumes using the synchronized playback transcript when available. You can hear a brief overlap at the cut. Permanent errors and failed recovery follow the normal service error path.
 - WebSocket JSON events and WebRTC setup requests are capped at 1 MiB. Bad session settings return a structured error.
-- The frontend and backend keep bounded context. Configure the frontend with `frontend.cascade.memory.context_tokens` and the backend with `core.delegation.context_tokens`. [Tune Pipeline Performance](tune-pipeline-performance.md)
-- With per-sentence synthesis, the gateway records each sentence after synthesis completes and the transport accepts its audio. WebSocket sessions require a successful send on the primary socket. With stitched synthesis, the gateway applies these checks to the full line.
+- The frontend and backend keep bounded context. A handoff prioritizes the latest caller turn and relevant playback when it selects recent history. Set the Pipecat frontend budget with `frontend.cascade.memory.context_tokens` under the example's `config` block. For LiveKit, refer to the frontend budget in [Server Settings](#server-settings). The backend uses `core.delegation.context_tokens`. [Tune Pipeline Performance](tune-pipeline-performance.md)
+- On Pipecat, the gateway records each sentence after synthesis completes and the transport accepts its audio. WebSocket sessions require a successful send on the primary socket. With stitched synthesis, the gateway applies these checks to the full line.
+- LiveKit uses the SDK's playback-synchronized transcript to carry spoken text across interruptions.
 
 For route refusals, backend validation errors, or missing audio, refer to [Frontend/Backend Live Troubleshooting](../06-troubleshooting.md#frontendbackend-live).

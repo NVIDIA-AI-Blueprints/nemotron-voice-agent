@@ -13,6 +13,7 @@ dependencies = [
 [project.scripts]
 nva-pipecat = "nemotron_voice_agent.pipecat.runtime.server:main"
 nva-livekit = "nemotron_voice_agent.livekit.examples.generic_assistant.agent:main"
+nva-livekit-gateway = "nemotron_voice_agent.livekit.examples.frontend_backend_live.gateway:main"
 
 [build-system]
 requires = ["hatchling>=1.27.0"]
@@ -34,6 +35,11 @@ livekit = [
     "livekit-plugins-silero>=1.9.2,<2",
     "livekit-plugins-openai>=1.9.2,<2",
     "livekit-plugins-nvidia>=1.9.2,<2",
+    "aiortc>=1.17.2",
+    "fastapi>=0.141.1",
+    "httpx>=0.28.1",
+    "uvicorn>=0.52.0",
+    "websockets>=14.0",
 ]
 dev = [
     "ruff>=0.15.6",
@@ -59,7 +65,7 @@ benchmark = [
 ]
 # The protocol packages of the Frontend/Backend Live harness backend adapter (`core.backend.adapter: harness`): Hermes
 # over ACP, tools over MCP. Imported only by
-# src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/backend/harness.
+# src/nemotron_voice_agent/core/delegation/backend/harness.
 harness = [
     "agent-client-protocol==0.9.0",
     "mcp>=2.2.0",

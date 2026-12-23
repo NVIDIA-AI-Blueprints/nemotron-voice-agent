@@ -37,11 +37,11 @@ if TYPE_CHECKING:
     from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregatorParams
     from pipecat.processors.frameworks.rtvi.models import SendTextData
 
+    from nemotron_voice_agent.core.delegation_contract import DelegationPort
+    from nemotron_voice_agent.core.fbl_display import DisplaySink
+    from nemotron_voice_agent.core.fbl_prompts import FixedLines, PromptSet
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.display import DisplaySink
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import FixedLines, PromptSet
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import TalkerChat
-    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 # A turn with no words brings no run of its own: a run still due is asked for again after this idle time.
 IDLE_RUN_SECONDS = 0.5

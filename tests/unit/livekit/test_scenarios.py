@@ -26,13 +26,44 @@ def test_registry_and_fallback():
     assert all(c["examples"] and c["description"] and c["name"] for c in sc.scenario_catalog())
 
 
-def test_the_catalog_lists_each_prompt_with_its_tools_and_one_default():
+def test_the_catalog_lists_each_prompt_with_its_tools_and_one_default(monkeypatch):
+    monkeypatch.delenv("LIVEKIT_FRONTEND_BACKEND", raising=False)
     catalog = sc.scenario_catalog()
     assert [c["id"] for c in catalog if c["default"]] == [sc.DEFAULT_SCENARIO]
     for entry in catalog:
         assert entry["content"] == sc.SCENARIOS[entry["id"]].instructions
         assert entry["tools"] == list(tools_by_name(entry["id"]))
     assert set(sc.scenario_tools()) == {name for entry in catalog for name in entry["tools"]}
+
+
+def test_builtin_room_does_not_load_an_enabled_delegated_scenario(monkeypatch):
+    monkeypatch.setenv("LIVEKIT_FRONTEND_BACKEND", "1")
+
+    def unavailable(*_):
+        pytest.fail("Built-in rooms must not load the delegated scenario provider")
+
+    monkeypatch.setattr(sc, "_registered_scenario", unavailable)
+    assert sc.get_scenario("bank").id == "bank"
+    assert sc.get_scenario(None).id == sc.DEFAULT_SCENARIO
+
+
+def test_tool_catalog_loads_delegated_scenario_once(monkeypatch):
+    from nemotron_voice_agent.livekit.examples.generic_assistant import ui_server
+
+    monkeypatch.setenv("LIVEKIT_FRONTEND_BACKEND", "1")
+    load = sc._registered_scenario
+    loaded = []
+
+    def track_load(scenario_id, provider):
+        loaded.append(scenario_id)
+        return load(scenario_id, provider)
+
+    monkeypatch.setattr(sc, "_registered_scenario", track_load)
+
+    tools = {tool["name"] for tool in ui_server.tool_catalog()}
+
+    assert loaded == ["cafe"]
+    assert {"get_menu", *tools_by_name(sc.DEFAULT_SCENARIO)} <= tools
 
 
 def test_a_custom_prompt_has_no_tools_and_the_model_greets():

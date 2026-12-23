@@ -14,21 +14,21 @@ import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import port
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.bridge import (
+from nemotron_voice_agent.core.delegation.backend import port
+from nemotron_voice_agent.core.delegation.backend.harness.bridge import (
     REFUSAL_META,
     McpBridge,
     WorkerDoor,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     AppCall,
     ToolCard,
     ToolCardEnd,
     refused_reply,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.settings import Bridge
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.worker import WorkerRun
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import ForNewerRequest
+from nemotron_voice_agent.core.delegation.backend.harness.settings import Bridge
+from nemotron_voice_agent.core.delegation.backend.harness.worker import WorkerRun
+from nemotron_voice_agent.core.delegation.im.stop import ForNewerRequest
 from tests.unit.pipecat.delegation_core import helpers
 from tests.unit.pipecat.delegation_core.harness.doubles import FakeHost, settings, until
 from tests.unit.pipecat.delegation_core.harness.doubles import FakeTaskContext as NativeTaskContext

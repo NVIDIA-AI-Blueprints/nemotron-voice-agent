@@ -24,7 +24,7 @@ Use these references to compare automatic speech recognition (ASR), large langua
 
 ## Configuration How-To Guides
 
-Unless a row names the Generic Assistant on LiveKit, the guides apply to the Pipecat examples.
+The guides apply to Pipecat by default. The table identifies guides that cover LiveKit.
 
 | Guide | Description |
 |-------|-------------|
@@ -36,7 +36,7 @@ Unless a row names the Generic Assistant on LiveKit, the guides apply to the Pip
 | [Enable a TURN Server](how-to/enable-turn-server.md) | TURN server for remote / cross-network WebRTC access |
 | [Enable the Audio Recorder](how-to/enable-audio-recorder.md) | Record session audio for debugging |
 | [Use the Realtime Gateway](how-to/use-realtime-gateway.md) | Application-facing OpenAI Realtime–compatible `WS /v1/realtime` on the Pipecat app server |
-| [Use the Live Gateway](how-to/use-live-gateway.md) | Application-facing WebRTC and WebSocket sessions at `/v1/live` for Frontend/Backend Live |
+| [Use the Live Gateway](how-to/use-live-gateway.md) | Application-facing WebRTC and WebSocket sessions at `/v1/live` on Pipecat and LiveKit |
 | [Configure Streaming Input](how-to/configure-llm.md#deployment-tuning-parameters) | Pipeline-to-LLM text prefill over the model sidecar's own `/v1/realtime` endpoint, not a client voice connection |
 | [Frontend/Backend Live](../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#configuration) | Choose a backend adapter and configure the talker and UI bot |
 | [Configure Models (Generic Assistant on LiveKit)](../src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#configure-models) | Choose the ASR, LLM, and TTS models of the Generic Assistant on LiveKit per profile |

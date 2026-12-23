@@ -16,6 +16,7 @@ export function fromCatalog(entry: PromptEntry): Prompt {
     tools: entry.tools,
     default: entry.default,
     builtIn: true,
+    llmDefaults: entry.llm_defaults,
   };
 }
 

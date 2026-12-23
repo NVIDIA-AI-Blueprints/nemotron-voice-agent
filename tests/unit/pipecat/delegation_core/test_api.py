@@ -15,25 +15,25 @@ from unittest import mock
 
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.local import LocalResponsesClient
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.service import (
+from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
+from nemotron_voice_agent.core.delegation.api.service import (
     MAX_REQUEST_DEPTH,
     InvalidRequest,
     NotFound,
     ResponsesService,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.adapters import ADAPTERS
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import (
+from nemotron_voice_agent.core.delegation.app import build_core
+from nemotron_voice_agent.core.delegation.backend.adapters import ADAPTERS
+from nemotron_voice_agent.core.delegation.backend.llm import (
     LlmSettings,
     LlmSource,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     ChatCompletionsBackend,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import IMSession
-from nemotron_voice_agent.pipecat.shared.delegation_contract import TERMINALS, ModelEndpoint
+from nemotron_voice_agent.core.delegation.im.input import BackendTask
+from nemotron_voice_agent.core.delegation.im.session import IMSession
+from nemotron_voice_agent.core.delegation_contract import TERMINALS, ModelEndpoint
 from tests.unit.pipecat.core_helpers import FakeChat, Sleep, chunk
 from tests.unit.pipecat.delegation_core.helpers import (
     CORE_SETTINGS,

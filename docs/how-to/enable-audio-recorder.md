@@ -26,7 +26,7 @@ These settings control both frameworks. In 2.4.0, `ENABLE_AUDIO_DUMP` replaces `
 
 3. Run a voice session and end it to flush captured audio to disk.
 
-The shipped examples already create and wire the shared recorder, so the `.env` settings are enough to enable capture for those examples. To add the recorder to a **new custom example**, mirror [`src/nemotron_voice_agent/pipecat/examples/generic/pipeline.py`](../../src/nemotron_voice_agent/pipecat/examples/generic/pipeline.py) with three changes to your `pipeline.py`:
+The shipped Pipecat examples already wire the shared recorder. To add it to a custom Pipecat example, follow the setup in [`src/nemotron_voice_agent/pipecat/examples/generic/pipeline.py`](../../src/nemotron_voice_agent/pipecat/examples/generic/pipeline.py).
 
 1. Import the helper:
 
@@ -77,7 +77,7 @@ audio_dumps/
 | `asr_<id>_session.wav` | Every audio frame that ASR received in the session, at its own sample rate, before turn handling filters any audio. It also holds the microphone audio from before the user speaks. Use it to replay a session against ASR. In the Omni Assistant, it holds the audio that the Omni model received. |
 | `tts_<id>_session.wav` | Every audio frame that TTS sent toward the output in the session, at its own sample rate. |
 
-The ASR and TTS files start together and share one timeline. When a stream pauses for more than 0.2 seconds, the file holds silence for the pause, so the two files line up. The ID is unique per session, so files from concurrent sessions do not collide. The `INFO` log line of the recorder names the session ID. The Frontend/Backend Live example records its live sessions, over WebRTC and WebSocket, each from its start.
+The ASR and TTS files start together and share one timeline. When a stream pauses for more than 0.2 seconds, the file holds silence for the pause, so the two files line up. The ID is unique per session, so files from concurrent sessions do not collide. The `INFO` log line of the recorder names the session ID. The Pipecat Frontend/Backend Live example records WebRTC and WebSocket sessions from session start.
 
 > **Note:** For host-native runs, files are written under the project root by default. For Pipecat Docker Compose runs, files are written to `/app/audio_dumps` inside the app container. The stock `docker/pipecat/docker-compose.yaml` does not mount that directory, so the files are lost when the container is recreated. Copy them to the host after capture:
 >
@@ -107,6 +107,8 @@ The ASR and TTS files start together and share one timeline. When a stream pause
 > ```
 
 ## LiveKit Generic Assistant
+
+Generic Assistant sessions can record the conversation mix and separate ASR and TTS streams. The Frontend/Backend Café saves its conversation mix as `session_<id>.ogg` when the room session ends.
 
 `docker/livekit/docker-compose.yaml` mounts `./audio_dumps` on the agent services, so with the default `AUDIO_DUMP_PATH` the files appear in `./audio_dumps` on the host. Recreate the agent of your profile after you change `.env`, for example:
 

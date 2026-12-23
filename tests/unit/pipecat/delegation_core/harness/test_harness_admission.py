@@ -11,21 +11,21 @@ from types import SimpleNamespace
 
 import httpx
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.bridge import (
+from nemotron_voice_agent.core.delegation.backend.harness.bridge import (
     OPERATION_SCOPE,
     McpBridge,
     Operation,
     WorkerDoor,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     RefusedReply,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.settings import Bridge
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.worker import (
+from nemotron_voice_agent.core.delegation.backend.harness.settings import Bridge
+from nemotron_voice_agent.core.delegation.backend.harness.worker import (
     HarnessTurnError,
     WorkerRun,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import RefusalDetails
+from nemotron_voice_agent.core.delegation.backend.port import RefusalDetails
 from tests.unit.pipecat.delegation_core.harness.doubles import FakeHost, FakeTaskContext, settings, until
 from tests.unit.pipecat.delegation_core.harness.test_harness_bridge import McpClient, Tools
 from tests.unit.pipecat.delegation_core.helpers import TEXTS, read_all

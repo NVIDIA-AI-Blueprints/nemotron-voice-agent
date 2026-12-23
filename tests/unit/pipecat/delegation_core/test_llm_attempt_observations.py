@@ -9,7 +9,7 @@ import asyncio
 from copy import deepcopy
 from unittest import IsolatedAsyncioTestCase
 
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.delegation_core.helpers import (
     ENDPOINT,
     FAST,
@@ -238,7 +238,7 @@ class LogicalAttemptRunTests(IsolatedAsyncioTestCase):
         self.assertEqual(provider.closed, 1)
 
     async def test_chat_translator_model_is_not_labeled_provider_reported(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+        from nemotron_voice_agent.core.delegation.backend.providers import (
             ChatCompletionsBackend,
         )
         from tests.unit.pipecat.core_helpers import FakeChat, chunk
@@ -262,7 +262,7 @@ class LogicalAttemptRunTests(IsolatedAsyncioTestCase):
         self.assertEqual(ended["response_id_source"], "translated_response")
 
     async def test_provider_responses_model_and_partial_usage_are_preserved(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+        from nemotron_voice_agent.core.delegation.backend.providers import (
             OpenAIResponsesBackend,
         )
         from tests.unit.pipecat.delegation_core.test_providers import FakeResponses

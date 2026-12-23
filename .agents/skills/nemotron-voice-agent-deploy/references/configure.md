@@ -14,10 +14,11 @@ Open this file only to change the configuration of a deployed agent. Edit the sm
 
 The `frontend-backend-live` entry also has the following blocks:
 
+- `prompt_catalog`: the default prompt catalog, `src/nemotron_voice_agent/core/fbl_prompts.yaml`.
 - `live`: the Live API hooks `factory`, `describe`, and `core`, and the gateway's limits and lists under `live.settings`, such as `max_sessions` and `allowed_hosts`.
 - `config`: the Live example's own settings. Their defaults live in the example's settings models.
   - `frontend`: the talker and the voice. `frontend.cascade.talker_style` names the style per `llm` services key: `json` by default, or `tools`.
-  - `core`: the delegation core. `core.backend.adapter` is `llm`, `llm-agent`, or `harness`. With `llm-agent` or `harness`, also set `core.delegation.result_format: speak_display`. The harness defaults to `protocol: acp`. Refer to `docs/how-to/connect-an-agent-harness.md`. The core's texts are the `agent_prompts.Core` entries of the example's `prompts.yaml`.
+  - `core`: the delegation core. `core.backend.adapter` is `llm`, `llm-agent`, or `harness`. With `llm-agent` or `harness`, also set `core.delegation.result_format: speak_display`. The harness defaults to `protocol: acp`. Refer to `docs/how-to/connect-an-agent-harness.md`. The Core uses the `agent_prompts.Core` entries in the prompt catalog.
   - `ui_bot`: the UI bot's channel and its core, with `ui_bot.core` merged over `core`.
 
 Example ids map to packages under `src/nemotron_voice_agent/pipecat/examples/`: `generic-assistant` → `generic`, `multilingual-assistant` → `multilingual`, `omni-assistant` → `omni_assistant`, `vision-assistant-subagents` → `vision_assistant_subagents`, `frontend-backend-live` → `frontend_backend_live`.

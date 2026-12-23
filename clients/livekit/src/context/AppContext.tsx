@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useMemo, useState, type ReactNode } from "react";
-import { useClientConfig, useServices, useTools, type ServiceSettingValues, type Slot, type Tool } from "../api";
+import { useClientConfig, useDeployment, useServices, useTools, type ServiceSettingValues, type Slot, type Tool } from "../api";
 import { customFieldSpec } from "../lib/services";
 import type { SessionChoices } from "../lib/session";
 import { AppContext } from "./app-context";
@@ -32,6 +32,7 @@ export interface AppState extends PromptState {
 
 export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   const { data: clientConfig } = useClientConfig();
+  const { data: deployment } = useDeployment();
   const { data: catalog, isLoading: servicesLoading } = useServices();
   const { data: tools = [], isLoading: toolsLoading } = useTools();
   const [locked, setLocked] = useState(false);
@@ -49,7 +50,12 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
   }, [locked]);
 
   const asr = useServiceSlot("asr", catalog?.asr, serviceSettings, customFieldSpec(clientConfig, "asr"), locked);
-  const llm = useServiceSlot("llm", catalog?.llm, serviceSettings, customFieldSpec(clientConfig, "llm"), locked);
+  const llmDefaults = prompts.selectedPrompt?.llmDefaults;
+  const recipe = deployment?.recipe;
+  const llm = useServiceSlot(
+    "llm", catalog?.llm, serviceSettings, customFieldSpec(clientConfig, "llm"), locked,
+    recipe ? llmDefaults?.[recipe] : undefined,
+  );
   const tts = useServiceSlot("tts", catalog?.tts, serviceSettings, customFieldSpec(clientConfig, "tts"), locked);
   const services = useMemo(() => ({ asr, llm, tts }), [asr, llm, tts]);
 
@@ -60,7 +66,7 @@ export function AppProvider({ children }: Readonly<{ children: ReactNode }>) {
     if (slot === "tts") setSelectedVoiceId("");
   }, [locked, services]);
 
-  const ready = clientConfig !== undefined && catalog !== undefined && prompts.promptsLoaded;
+  const ready = clientConfig !== undefined && catalog !== undefined && prompts.promptsLoaded && (!llmDefaults || !!recipe);
 
   const choices = useMemo<SessionChoices>(() => ({
     prompt: prompts.selectedPrompt,

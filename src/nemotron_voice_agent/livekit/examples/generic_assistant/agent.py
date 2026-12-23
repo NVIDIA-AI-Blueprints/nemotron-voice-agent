@@ -17,15 +17,17 @@ from pathlib import Path
 
 from livekit import rtc
 from livekit.agents import NOT_GIVEN, Agent, AgentServer, AgentSession, JobContext, ModelSettings, cli
-from livekit.plugins import nvidia, openai, silero
+from livekit.plugins import silero
 
 from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.core.session_audio import Recording, SessionAudio, write_wav
 from nemotron_voice_agent.livekit.runtime.credentials import apply_to_environ
+from nemotron_voice_agent.livekit.shared.services import build_llm, build_stt, build_tts, discover_voices
+from nemotron_voice_agent.livekit.shared.voices import choose_voice, parse_set_voice, preferred_voice, with_current
 
 from .config import AgentConfig, load_config, service_options
 from .errors import describe_error
-from .scenarios import custom_scenario, get_scenario
+from .scenarios import Scenario, custom_scenario, get_scenario
 from .service_state import (
     SERVICES_FILE,
     StatusProbe,
@@ -38,114 +40,14 @@ from .service_state import (
 from .session import read_choices
 from .state import DEPLOYMENT_FILE, write_json_atomic
 from .tool_wrapper import traced_tool
-from .voices import (
-    choose_voice,
-    fetch_synthesis_params,
-    parse_set_voice,
-    parse_voices,
-    preferred_voice,
-    with_current,
-)
 
 log = logging.getLogger("generic-assistant-livekit")
 
 EVENTS_TOPIC = "agent.events"  # data-channel topic the web UI listens on
 CONTROL_TOPIC = "agent.control"  # data-channel topic the web UI sends commands on
-HOSTED_VOICE_LIST_TIMEOUT_S = 30
-LOCAL_VOICE_LIST_TIMEOUT_S = 5
 
 apply_to_environ()  # LiveKit key and secret from the state volume, unless set in the environment
 server = AgentServer()
-
-
-def api_key(cfg: AgentConfig, slot: str) -> str:
-    """Return the NVIDIA API key for a slot on NVIDIA Cloud. Self-hosted and custom endpoints never get it."""
-    return os.environ["NVIDIA_API_KEY"] if cfg.slot_hosted(slot) else ""
-
-
-def build_stt(cfg: AgentConfig) -> nvidia.STT:
-    """Build the streaming ASR client. Hosted endpoints use TLS, an API key, and low-latency endpointing."""
-    common = dict(
-        model=cfg.asr_model,
-        function_id=cfg.asr_function_id,
-        language_code=cfg.asr_language,
-        punctuate=cfg.asr_punctuate,
-        inference_mode="streaming",
-        server=cfg.asr_server,
-        use_ssl=cfg.slot_hosted("asr"),
-    )
-    if cfg.slot_hosted("asr"):
-        return nvidia.STT(
-            api_key=api_key(cfg, "asr"), endpointing=nvidia.EndpointingConfig(mode="low_latency"), **common
-        )
-    # Endpointing runs in the self-hosted speech service, so the client leaves it unchanged.
-    return nvidia.STT(api_key="", **common)
-
-
-class SwitchableTTS(nvidia.TTS):
-    """The NVIDIA TTS client with a voice that can change during a session.
-
-    The plugin copies its options each time it opens a stream, so a new voice applies from the next reply.
-    """
-
-    def set_voice(self, voice: str) -> None:
-        """Use `voice` for the next synthesis request."""
-        self._opts.voice = voice
-
-
-def discover_voices(cfg: AgentConfig, quiet: bool = False) -> list[dict[str, str]]:
-    """Return the voices the TTS server offers for the session language. Empty when the server cannot be asked.
-
-    A hosted endpoint can be cold, so it gets a longer timeout than a local sidecar.
-    """
-    hosted = cfg.slot_hosted("tts")
-    try:
-        params = fetch_synthesis_params(
-            cfg.tts_server,
-            use_ssl=hosted,
-            api_key=api_key(cfg, "tts"),
-            function_id=cfg.tts_function_id,
-            timeout=HOSTED_VOICE_LIST_TIMEOUT_S if hosted else LOCAL_VOICE_LIST_TIMEOUT_S,
-        )
-        return parse_voices(params, cfg.tts_language)
-    except Exception as exc:
-        (log.debug if quiet else log.warning)("could not list TTS voices: %s", exc)
-        return []
-
-
-def build_tts(cfg: AgentConfig, voice: str | None = None) -> SwitchableTTS:
-    """Build the TTS client. `voice` overrides the catalog default."""
-    tts = SwitchableTTS(
-        server=cfg.tts_server,
-        use_ssl=cfg.slot_hosted("tts"),
-        voice=voice or cfg.tts_voice,
-        function_id=cfg.tts_function_id,
-        language_code=cfg.tts_language,
-        sample_rate=cfg.tts_sample_rate,
-        inference_mode="online",
-        api_key=api_key(cfg, "tts"),
-    )
-    if not cfg.slot_hosted("tts"):
-        # The plugin reads NVIDIA_API_KEY from the environment when api_key is empty, and sends it to any server.
-        tts.nvidia_api_key = None
-    return tts
-
-
-def build_llm(cfg: AgentConfig) -> openai.LLM:
-    """Build the OpenAI-compatible LLM client with the session's settings. Self-hosted servers do not check the key.
-
-    Tool schemas are not strict, so the model can leave optional arguments out instead of filling them with "None".
-    """
-    return openai.LLM(
-        model=cfg.llm_model,
-        base_url=cfg.llm_base_url,
-        api_key=api_key(cfg, "llm") or "local",
-        temperature=cfg.llm_options.get("temperature", NOT_GIVEN),
-        top_p=cfg.llm_options.get("top_p", NOT_GIVEN),
-        max_completion_tokens=cfg.llm_options.get("max_tokens", NOT_GIVEN),
-        extra_body=cfg.llm_extra_body,
-        _strict_tool_schema=False,
-    )
 
 
 def error_kind(source: object) -> str:
@@ -203,12 +105,13 @@ def publish_services(recipe: str, state_dir: Path, status_s: float = 10, voices_
         time.sleep(status_s)
 
 
-def session_config(attributes: dict[str, str]) -> tuple[AgentConfig, str]:
+def session_config(attributes: dict[str, str], scenario: Scenario | None = None) -> tuple[AgentConfig, str]:
     """Return the session's configuration from the token attributes, and an error when a choice could not be used."""
+    defaults = scenario.llm_defaults if scenario else None
     try:
-        return load_config(choices=read_choices(attributes.get("services"))), ""
+        return load_config(choices=read_choices(attributes.get("services")), llm_defaults=defaults), ""
     except ValueError as exc:
-        return load_config(), f"{str(exc).rstrip('.')}. The deployment defaults are used instead."
+        return load_config(llm_defaults=defaults), f"{str(exc).rstrip('.')}. The deployment defaults are used instead."
 
 
 def missing_api_key(cfg: AgentConfig, env: Mapping[str, str] = os.environ) -> list[str]:
@@ -327,9 +230,9 @@ async def entrypoint(ctx: JobContext):
             ctx.shutdown(message)
 
     try:
-        cfg, config_error = session_config(participant.attributes)
         prompt = participant.attributes.get("prompt", "")
         scenario = custom_scenario(prompt) if prompt else get_scenario(participant.attributes.get("scenario"))
+        cfg, config_error = session_config(participant.attributes, scenario)
         # The voice list comes from the file that the worker publishes, so a session never waits on the TTS server.
         published = voices_of(read_service_state(state_dir / SERVICES_FILE), cfg.keys["tts"])
         voices = with_current(published["voices"], cfg.tts_voice) if cfg.tts_voice else published["voices"]
@@ -341,14 +244,25 @@ async def entrypoint(ctx: JobContext):
                 f"NVIDIA_API_KEY is not set, and the {', '.join(missing).upper()} run on NVIDIA Cloud."
             )
             return
-        tts = build_tts(cfg, chosen)
-        session = AgentSession(
-            vad=silero.VAD.load(),
-            stt=build_stt(cfg),
-            llm=build_llm(cfg),
-            tts=tts,
-            max_tool_steps=5,
-        )
+        frontend = None
+        if scenario.prepare_frontend is not None:
+            frontend = await scenario.prepare_frontend(
+                ctx,
+                cfg,
+                instructions=scenario.instructions,
+                voice=chosen,
+                emit=emit,
+            )
+            session, tts = frontend.session, frontend.tts
+        else:
+            tts = build_tts(cfg, chosen)
+            session = AgentSession(
+                vad=silero.VAD.load(),
+                stt=build_stt(cfg),
+                llm=build_llm(cfg),
+                tts=tts,
+                max_tool_steps=5,
+            )
         log.info("%s", describe_session(ctx.room.name, cfg, scenario.name, prompt, chosen))
         # Holds the task that ends the room, so it is not garbage collected.
         ending: set[asyncio.Future] = set()
@@ -369,8 +283,11 @@ async def entrypoint(ctx: JobContext):
 
         @session.on("conversation_item_added")
         def _item(ev):
-            # The reply was cut off because the user spoke over it: a confirmed barge-in.
-            if getattr(ev.item, "role", None) == "assistant" and getattr(ev.item, "interrupted", False):
+            if (
+                getattr(ev.item, "role", None) == "assistant"
+                and getattr(ev.item, "interrupted", False)
+                and (frontend is None or not frontend.interrupted_by_tts(ev.item.id))
+            ):
                 emit("barge_in")
 
         @session.on("error")
@@ -396,27 +313,33 @@ async def entrypoint(ctx: JobContext):
                 session.say(f"Hi, this is my {names[voice]} voice.", add_to_chat_ctx=False)
 
         ctx.room.on("data_received", on_data)  # registered before the session starts, so an early change is not lost
-        agent_options = {
-            "instructions": scenario.instructions,
-            "tools": [traced_tool(fn, emit) for fn in scenario.make_tools()],  # fresh demo state for each session
-        }
         dump_dir = audio_dump_dir()
-        if dump_dir:
-            agent = RecordedAgent(heard=SessionAudio(), spoken=SessionAudio(), **agent_options)
+        record = {"audio": True, "traces": False, "logs": False, "transcript": False} if dump_dir else NOT_GIVEN
+        recorded_agent = None
+        if dump_dir is not None:
 
             async def _save_recording(_reason: str) -> None:
                 source = ctx.session_directory / "audio.ogg"
                 await asyncio.to_thread(save_recording, source, dump_dir, f"session_{ctx.job.id}")
-                recordings = {"asr": agent.heard.finish(), "tts": agent.spoken.finish()}
-                await asyncio.to_thread(save_streams, recordings, dump_dir, ctx.job.id)
+                if recorded_agent is not None:
+                    streams = {"asr": recorded_agent.heard.finish(), "tts": recorded_agent.spoken.finish()}
+                    await asyncio.to_thread(save_streams, streams, dump_dir, ctx.job.id)
 
             ctx.add_shutdown_callback(_save_recording)
-            agent.heard.start()
-            agent.spoken.start()
+        if frontend is not None:
+            await frontend.start(room=ctx.room, record=record)
         else:
-            agent = Agent(**agent_options)
-        record = {"audio": True, "traces": False, "logs": False, "transcript": False} if dump_dir else NOT_GIVEN
-        await session.start(agent=agent, room=ctx.room, record=record)
+            agent_options = {
+                "instructions": scenario.instructions,
+                "tools": [traced_tool(fn, emit) for fn in scenario.make_tools()],
+            }
+            if dump_dir:
+                agent = recorded_agent = RecordedAgent(heard=SessionAudio(), spoken=SessionAudio(), **agent_options)
+                agent.heard.start()
+                agent.spoken.start()
+            else:
+                agent = Agent(**agent_options)
+            await session.start(agent=agent, room=ctx.room, record=record)
         started = True
         emit("session", recipe=cfg.recipe, models=cfg.models(), scenario=scenario.name)
         emit("voices", voices=voices, current=tts._opts.voice)

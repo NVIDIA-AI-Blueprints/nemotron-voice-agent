@@ -8,8 +8,8 @@
 import asyncio
 import json
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import port
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import LlmSettings
+from nemotron_voice_agent.core.delegation.backend import port
+from nemotron_voice_agent.core.delegation.backend.llm import LlmSettings
 from tests.unit.pipecat.delegation_core import helpers
 
 

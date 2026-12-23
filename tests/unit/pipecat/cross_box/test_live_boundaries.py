@@ -16,13 +16,12 @@ from tests.unit.pipecat.core_helpers import HARNESS_GROUP, NO_HARNESS_GROUP
 
 ROOT = Path(__file__).resolve().parents[4]
 EXAMPLE = "nemotron_voice_agent.pipecat.examples.frontend_backend_live"
-CORE, ADAPTER = f"{EXAMPLE}.delegation_core", f"{EXAMPLE}.adapter"
-PROVENANCE = f"{EXAMPLE}.work_provenance"
+CORE, ADAPTER = "nemotron_voice_agent.core.delegation", f"{EXAMPLE}.adapter"
+PROVENANCE = "nemotron_voice_agent.core.work_provenance"
 HARNESS = f"{CORE}.backend.harness"
 ROOTS = (f"{EXAMPLE}.factory", f"{EXAMPLE}.pipeline")
 GATEWAYS = "nemotron_voice_agent.pipecat.runtime.gateways"
-GATEWAY = f"{GATEWAYS}.live"
-EXAMPLES = "nemotron_voice_agent.pipecat.examples"
+GATEWAY = "nemotron_voice_agent.core.live"
 LOAD = """
 import importlib, json, pkgutil, sys
 names, packages = map(json.loads, sys.argv[1:])
@@ -38,9 +37,11 @@ import importlib, pkgutil, sys
 for package in ("acp", "mcp"):
     sys.modules[package] = None  # as if the harness group were not installed
 import {EXAMPLE} as example
-for module in pkgutil.walk_packages(example.__path__, example.__name__ + "."):
-    if module.name != "{HARNESS}" and not module.name.startswith("{HARNESS}."):
-        importlib.import_module(module.name)
+import {CORE} as core
+for package in (example, core):
+    for module in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+        if module.name != "{HARNESS}" and not module.name.startswith("{HARNESS}."):
+            importlib.import_module(module.name)
 from {HARNESS} import HarnessSource
 try:
     HarnessSource.from_settings({{}}, endpoints=None, tools=None, vocabulary=None)
@@ -65,19 +66,17 @@ def modules() -> list[str]:
 
 
 def outside_the_core(name: str) -> bool:
-    """Return whether ``name`` is Pipecat, the gateway, or a module of the example outside its core."""
-    if name.split(".")[0] == "pipecat" or within(name, GATEWAYS):
-        return True
-    return name.startswith(EXAMPLE + ".") and name != PROVENANCE and not within(name, CORE)
+    """Return whether ``name`` belongs to either framework or the gateway."""
+    return name.split(".")[0] in {"pipecat", "livekit"} or any(
+        within(name, prefix) for prefix in ("nemotron_voice_agent.pipecat", "nemotron_voice_agent.livekit", GATEWAY)
+    )
 
 
 def outside_the_gateway(name: str) -> bool:
-    """Return whether ``name`` is Pipecat, another gateway, or an example module."""
-    if name.split(".")[0] == "pipecat":
-        return True
-    if within(name, GATEWAYS):
-        return name != GATEWAYS and not within(name, GATEWAY)
-    return within(name, EXAMPLES)
+    """Return whether ``name`` belongs to either framework or the delegation engine."""
+    return name.split(".")[0] in {"pipecat", "livekit"} or any(
+        within(name, prefix) for prefix in ("nemotron_voice_agent.pipecat", "nemotron_voice_agent.livekit", CORE)
+    )
 
 
 class BoundaryTests(unittest.TestCase):
@@ -103,7 +102,7 @@ class BoundaryTests(unittest.TestCase):
         cascade = [name for name in modules() if not (within(name, CORE) or within(name, ADAPTER) or name in ROOTS)]
         self.assertIn(f"{EXAMPLE}.tool_handlers", cascade)
         loaded = self.loaded_by(cascade)
-        crossing = [name for name in loaded if within(name, GATEWAYS) or within(name, CORE) or within(name, ADAPTER)]
+        crossing = [name for name in loaded if any(within(name, part) for part in (GATEWAYS, GATEWAY, CORE, ADAPTER))]
         self.assertEqual(crossing, [])
 
     def test_the_adapter_loads_no_core_module(self):

@@ -22,6 +22,10 @@ from pipecat.utils.context.llm_context_summarization import LLMContextSummarizat
 import nemotron_voice_agent.pipecat.runtime.config_store as config_store
 import nemotron_voice_agent.pipecat.runtime.utils as utils
 from nemotron_voice_agent.core.catalog import NVCF_GRPC_SERVER, NVCF_LLM_BASE_URL
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation.tables import pick
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.core.live.protocol import SessionConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter import readiness as readiness_module
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import (
     CascadeAdapter,
@@ -31,11 +35,8 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.contract import ServiceStarting
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.readiness import EndpointReadiness
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ModelEndpoint
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.tables import pick
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns import SmartTurn
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     LLM_SERVICES,
     RESPONSE_FORMATS,
@@ -43,7 +44,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     TalkerTools,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Voice
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
 from nemotron_voice_agent.pipecat.runtime.utils import SELF_HOSTED_SOURCE
 from nemotron_voice_agent.pipecat.shared.prewarm import peek_cached_tts_config
 from tests.unit.pipecat.cascade_helpers import LIVE_CONFIG, scripted_talker, transcript_turns
@@ -51,7 +51,7 @@ from tests.unit.pipecat.core_helpers import EXAMPLE_SETTINGS, FakeChat
 from tests.unit.pipecat.frontend_helpers import ENDPOINT, Port
 
 SHIPPED_BLOCK = dict(EXAMPLE_SETTINGS["frontend"]["cascade"])
-HELPERS = {"pick": pick, "message_text": message_text}
+HELPERS = {"pick": pick, "message_text": message_text, "prompts": load_prompts()}
 TALKER_CONFIG = LIVE_CONFIG.model_copy(update={"prompt": "generic"})
 TALKER_SETTINGS = CascadeAdapterSettings(
     live=TALKER_CONFIG,
@@ -163,7 +163,9 @@ class FromConfigTests(unittest.TestCase):
             ) as listing,
         ):
             self.listing = listing
-            adapter = CascadeAdapter.from_config(config or session(), "websocket", None, settings, catalog)
+            adapter = CascadeAdapter.from_config(
+                config or session(), "websocket", None, settings, catalog, HELPERS["prompts"]
+            )
             tts_entry = {"server": "", "voice_id": "", "model": "", **catalog.service("tts")}
             self.listed = peek_cached_tts_config(tts_entry["server"], tts_entry["voice_id"], "", tts_entry["model"])
         return adapter, catalog, stt, tts

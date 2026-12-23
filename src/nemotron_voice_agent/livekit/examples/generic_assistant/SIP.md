@@ -141,7 +141,7 @@ src/nemotron_voice_agent/livekit/examples/generic_assistant/run.sh sip-setup clo
 
 Use your number, and pass each signaling range from step 1.2 as `--allowed-address`. The command creates an inbound trunk for the number and a dispatch rule that opens a new room per call. Without `--allowed-address`, the trunk accepts any source, and the command warns.
 
-`--scenario` is `generic`, `insurance`, `clinic`, or `bank`, and `--voice` selects a TTS voice. To change the use case or the allowed addresses of a number, run the command again with new values. Run it with another number for another line.
+`--scenario` is `generic`, `insurance`, `clinic`, or `bank`. With `LIVEKIT_FRONTEND_BACKEND=1`, use `cafe` for the [Frontend/Backend café](README.md#frontendbackend-café). Set `--voice` to select a TTS voice. To change the use case or the allowed addresses of a number, run the command again with new values. Run it with another number for another line.
 
 ## 5. Test It
 

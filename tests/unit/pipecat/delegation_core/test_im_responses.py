@@ -9,26 +9,26 @@ import asyncio
 import json
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     Start,
     TaskSpec,
     ToolNotExecuted,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import item_size
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.notes import ProgressNotes
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import (
+from nemotron_voice_agent.core.delegation.im.conversation import item_size
+from nemotron_voice_agent.core.delegation.im.notes import ProgressNotes
+from nemotron_voice_agent.core.delegation.im.results import (
     SpeakDisplay,
     recovered_result,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import StopReason
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stream import (
+from nemotron_voice_agent.core.delegation.im.session import DelegationError
+from nemotron_voice_agent.core.delegation.im.stop import StopReason
+from nemotron_voice_agent.core.delegation.im.stream import (
     ResponseBook,
     ResponseStream,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.ledger.records import WorkLedger
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT
+from nemotron_voice_agent.core.delegation.ledger.records import WorkLedger
+from nemotron_voice_agent.core.delegation_contract import WORK_STATUS_EVENT
+from nemotron_voice_agent.core.work_provenance import decode_provenance
 from tests.unit.pipecat.delegation_core.helpers import (
     CORE_SETTINGS,
     DEFAULTS,
@@ -315,21 +315,49 @@ class ResponseTests(IMCase):
         status = '{"status":"done"}'
         speech_pair = json.dumps({"speak": speech, "display": None})
         pair_with_status = f"{speech_pair}\n{status}"
+        draft_notes = "Draft: wait for the caller before placing a new order."
+        wrapped_pair = f"{draft_notes}\n\n{paired}\n\nNo further updates."
+        wrapped_fence = f"{draft_notes}\n\n{fenced}\n\nNo further updates."
+        line_pair = f"{draft_notes}\n{paired}\nNo further updates."
+        line_fence = f"{draft_notes}\n{fenced}\n\nNo further updates."
+        metadata_then_pair = (
+            f'{draft_notes}\n{{"status": "done", "details": [{{"step": "lookup"}}]}}\n{paired}\nNo further updates.'
+        )
+        metadata_then_fence = f"{draft_notes}\n{status}\n{fenced}\nNo further updates."
+        nested_metadata = f'{{"example":\n\n{paired.replace("$4.50", "$45.00")}\n}}'
+        nested_metadata_then_pair = f"{draft_notes}\n{nested_metadata}\n{paired}\nNo further updates."
+        bare_fence = f"{draft_notes}\n```\n{paired}\n```\nNo further updates."
+        other_fence = f"Example:\n```python\n{paired}\n```\nNo further updates."
+        array_example = f"Example:\n[\n{paired}\n]\nNo further updates."
+        pair_with_metadata = f'{paired}\n\nFooter {{"complete": true}}\n\n{status}'
+        pair_with_literal_braces = f"{paired}\nNote: {{reference}}\n\n{status}"
+        pair_with_malformed_metadata = f'{paired}\nNote: {{reference}}\n\n{{"status": invalid}}\n\n{status}'
+        pair_with_unquoted_result = f'{paired}\n\n{{speak: "Other answer."}}\n\n{status}'
+        pair_with_single_quoted_result = f"{paired}\n\n{{'speak': 'Other answer.'}}\n\n{status}"
+        pair_with_duplicate_metadata = f'{paired}\n\n{{"status": "done", "status": "pending"}}'
+        annotated_display = "Pickup counter {east}."
+        annotated_result = json.dumps({"speak": speech, "display": annotated_display})
+        annotated_pair = f"{annotated_result}\n\n{draft_notes}"
+        competing_pair = paired.replace("$4.50", "$45.00")
+        ambiguous_pair = f"{paired}\n{competing_pair}\n\n{draft_notes}"
         broken_pair_with_status = '{"speak":"Incomplete\n' + status
         inline_json_example = f'Example text is {{"speak":"Sample answer"}}.\n{status}'
         footer_as_speech = json.dumps({"speak": status, "display": None})
         missing_display = json.dumps({"speak": speech}).replace(r"\n", "\n")
         invalid_display = json.dumps({"speak": speech, "display": [display]})
+        invented_display = text_round(json.dumps({"speak": speech, "display": speech}))
         display_only = json.dumps({"speak": " ", "display": speech})
         for reply, repair, expected, expected_display in (
             (original, text_round(paired), [speech], [display]),
             (notice, [ConnectionError("provider unavailable")], [notice], []),
             (notice, malformed_text, [notice], []),
-            (original, text_round(paired.replace("$4.50", "$45.00")), [original], []),
+            (original, text_round(paired.replace("$4.50", "$45.00")), [original], [display]),
+            (original, text_round(json.dumps({"speak": "", "display": display})), [original], [display]),
             (original, text_round(paired.replace(display, "Pickup fee $4.50.")), [original], []),
             (missing_display, text_round(json.dumps({"speak": speech, "display": None})), [speech], []),
+            (missing_display, invented_display, [speech], []),
             (missing_display, text_round("Invalid repair."), [speech], []),
-            (invalid_display, text_round(paired.replace("$4.50", "$45.00")), [speech], []),
+            (invalid_display, invented_display, [speech], []),
             (display_only, text_round(json.dumps({"speak": speech, "display": None})), [], []),
             (literal_lines.replace("Your tea", "\x00Your tea"), text_round(paired), [], []),
             (duplicate, text_round(paired), [], []),
@@ -345,6 +373,28 @@ class ResponseTests(IMCase):
             (pair_with_status, [ConnectionError("provider unavailable")], [speech], []),
             (pair_with_status, text_round(speech_pair), [speech], []),
             (pair_with_status, text_round(footer_as_speech), [speech], []),
+            (annotated_pair, text_round(annotated_result), [speech], [annotated_display]),
+            (annotated_pair, text_round(speech_pair), [speech], [annotated_display]),
+            (annotated_pair, [ConnectionError("provider unavailable")], [speech], [annotated_display]),
+            (wrapped_pair, text_round(paired), [speech], [display]),
+            (wrapped_fence, [ConnectionError("provider unavailable")], [speech], [display]),
+            (line_pair, text_round(paired), [speech], [display]),
+            (line_fence, text_round(paired), [speech], [display]),
+            (metadata_then_pair, text_round(paired), [speech], [display]),
+            (metadata_then_fence, [ConnectionError("provider unavailable")], [speech], [display]),
+            (nested_metadata_then_pair, [ConnectionError("provider unavailable")], [speech], [display]),
+            (bare_fence, [ConnectionError("provider unavailable")], [speech], [display]),
+            (other_fence, [ConnectionError("provider unavailable")], [other_fence], []),
+            (array_example, [ConnectionError("provider unavailable")], [array_example], []),
+            (pair_with_metadata, [ConnectionError("provider unavailable")], [speech], [display]),
+            (pair_with_literal_braces, text_round(paired), [speech], [display]),
+            (pair_with_literal_braces, [ConnectionError("provider unavailable")], [speech], [display]),
+            (pair_with_malformed_metadata, text_round(paired), [], []),
+            (pair_with_unquoted_result, text_round(paired), [], []),
+            (pair_with_single_quoted_result, text_round(paired), [], []),
+            (pair_with_duplicate_metadata, text_round(paired), [], []),
+            (ambiguous_pair, text_round(paired), [], []),
+            (f"{draft_notes}\n\n{ambiguous_pair}", text_round(paired), [], []),
             (broken_pair_with_status, [ConnectionError("provider unavailable")], [], []),
             (f"{notice}\n\n{pair_with_status}", [ConnectionError("provider unavailable")], [speech], []),
             (f"{notice}\n\n{broken_pair_with_status}", [ConnectionError("provider unavailable")], [], []),
@@ -356,6 +406,10 @@ class ResponseTests(IMCase):
                 im = self.session(llm_adapter(provider, tools=[tools]), result_format=SPEAK_DISPLAY)
                 events = await self.request(im, "Book my tea.", "D1", timeout=2)
                 self.assertEqual(texts(events), expected)
+                if reply in (wrapped_pair, line_pair, line_fence, metadata_then_pair) or (
+                    reply == pair_with_literal_braces and not isinstance(repair[0], ConnectionError)
+                ):
+                    self.assertIsNone(self.traced("backend.result_repair.finished")[-1]["rejection"])
                 if repair is malformed_text:
                     settled = self.traced("backend.result_repair.finished")[-1]
                     self.assertEqual(settled["rejection"], "unexpected_output")

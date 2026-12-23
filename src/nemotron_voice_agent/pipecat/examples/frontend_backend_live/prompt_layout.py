@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import Layout, PromptPart, RoutingTexts
+from nemotron_voice_agent.core.fbl_requests import Layout, PromptPart, RoutingTexts
 
 if TYPE_CHECKING:
-    from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import PromptSet
+    from nemotron_voice_agent.core.fbl_prompts import PromptSet
 
 EDITABLE_FRONTEND = {
     "Cascade.routing",

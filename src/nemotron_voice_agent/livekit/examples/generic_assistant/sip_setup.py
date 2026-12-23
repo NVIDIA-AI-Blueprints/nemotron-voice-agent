@@ -28,7 +28,7 @@ from nemotron_voice_agent.livekit.runtime.telephony import (
     parse_cidrs,
 )
 
-from .scenarios import USE_CASES, get_scenario
+from .scenarios import available_scenarios
 
 
 def build_requests(number: str, scenario: str, voice: str | None, allowed: list[str]):
@@ -37,12 +37,12 @@ def build_requests(number: str, scenario: str, voice: str | None, allowed: list[
 
     if not E164.match(number):
         raise ValueError(f"{number!r} is not an E.164 number (for example +15551234567)")
-    scenario_id = get_scenario(scenario).id
-    if scenario_id != scenario:
-        raise ValueError(f"unknown use case {scenario!r}; choose from {', '.join(USE_CASES)}")
+    scenarios = available_scenarios()
+    if scenario not in scenarios:
+        raise ValueError(f"unknown use case {scenario!r}; choose from {', '.join(scenarios)}")
     if voice is not None and not VOICE_ID.match(voice):
         raise ValueError(f"{voice!r} is not a valid voice name")
-    attributes = {"scenario": scenario_id, **({"voice": voice} if voice else {})}
+    attributes = {"scenario": scenario, **({"voice": voice} if voice else {})}
     trunk = api.SIPInboundTrunkInfo(
         name=f"inbound-{number}",
         numbers=[number],
@@ -136,7 +136,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     trunk = sub.add_parser("trunk", help="create the inbound trunk and dispatch rule for one number")
     trunk.add_argument("--number", required=True, help="your phone number in E.164 form, e.g. +15551234567")
-    trunk.add_argument("--scenario", default="generic", help=f"use case for this number: {', '.join(USE_CASES)}")
+    trunk.add_argument(
+        "--scenario", default="generic", help=f"use case for this number: {', '.join(available_scenarios())}"
+    )
     trunk.add_argument("--voice", help="TTS voice (default: the agent's default)")
     trunk.add_argument(
         "--allowed-address",

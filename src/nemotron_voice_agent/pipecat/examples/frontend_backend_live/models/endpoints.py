@@ -12,9 +12,9 @@ from typing import Any
 from loguru import logger
 
 from nemotron_voice_agent.core.catalog import NVCF_LLM_BASE_URL
+from nemotron_voice_agent.core.delegation_contract import CHAT_COMPLETIONS
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ModelEndpoint
 from nemotron_voice_agent.pipecat.runtime.utils import listed_services, nvidia_api_key, parse_json_dict
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CHAT_COMPLETIONS
 
 
 def resolve_endpoint(entry: dict, body: dict, *, slot: str) -> ModelEndpoint:

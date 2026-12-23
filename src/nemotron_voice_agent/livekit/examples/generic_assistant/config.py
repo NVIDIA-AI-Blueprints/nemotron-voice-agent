@@ -82,6 +82,7 @@ class AgentConfig:
     asr_punctuate: bool = True
     keys: dict[str, str] = field(default_factory=dict)
     hosted_slots: frozenset[str] = frozenset()
+    llm_response_format: str = "json_schema"
 
     @property
     def hosted(self) -> bool:
@@ -273,6 +274,8 @@ def load_config(
     catalog: Mapping[str, Any] | None = None,
     choices: Mapping[str, Mapping[str, Any]] | None = None,
     profiles: Mapping[str, dict] | None = None,
+    *,
+    llm_defaults: Mapping[str, str] | None = None,
 ) -> AgentConfig:
     """Build the agent configuration.
 
@@ -285,6 +288,7 @@ def load_config(
             entry or `{"custom": {...}}` for a custom endpoint, with optional `settings` values. A slot without a
             choice uses the environment or registry default.
         profiles: Parsed `settings.yaml` profiles. Defaults to the repository file.
+        llm_defaults: Optional recipe-specific LLM defaults for the calling example.
     """
     env = os.environ if env is None else env
     recipe = (recipe or env.get("SERVICE_RECIPE") or "cloud").strip().lower()
@@ -296,6 +300,7 @@ def load_config(
     entries: dict[str, dict[str, Any]] = {}
     params: dict[str, dict[str, Any]] = {}
     hosted_slots = set()
+    preferred_llm = (llm_defaults or {}).get(recipe)
     for slot, default in DEFAULT_SERVICES.items():
         choice = choices.get(slot) or {}
         if "custom" in choice:
@@ -304,6 +309,8 @@ def load_config(
             if custom_on_nvidia_cloud(slot, entry):
                 hosted_slots.add(slot)
         else:
+            if slot == "llm" and preferred_llm in _section(catalog, recipe, slot):
+                default = preferred_llm
             keys[slot] = choice.get("key") or env.get(f"{slot.upper()}_SERVICE") or default
             entry = resolve_entry(catalog, recipe, slot, keys[slot])
             if hosted:
@@ -322,6 +329,7 @@ def load_config(
         llm_base_url=llm.get("base_url") or NVCF_LLM_BASE_URL,
         llm_extra_body=llm_body,
         llm_options=llm_options,
+        llm_response_format=str(llm.get("response_format") or "json_schema") if keys["llm"] else "none",
         asr_name=asr["name"],
         asr_server=asr.get("server") or NVCF_GRPC_SERVER,
         # Catalog servers and NVIDIA Cloud functions pick their own model, and reject the self-hosted NIM names.

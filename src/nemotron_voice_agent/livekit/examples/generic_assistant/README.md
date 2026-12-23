@@ -123,7 +123,7 @@ The following table lists the main files in this example.
 | `scenarios.py` | Use cases, each of which pairs a prompt from `prompts.yaml` with its own tools |
 | `tools.py` | Plain helpers (date, time, and weather) behind the generic assistant's tools |
 | `tool_wrapper.py` | Turns plain functions into LiveKit tools that report their calls to the web UI |
-| `voices.py` | Discovers the TTS voices that a speech server offers, for the voice selector |
+| [`voices.py`](../../shared/voices.py) | Discovers the TTS voices that a speech server offers, for the voice selector |
 | `session.py` | Validates the session choices that the UI sends with the join token |
 | `service_state.py` | Holds the services, their health, and the voices that the agent worker publishes for the UI server |
 | `ui_server.py` | Serves the built web UI, the `/services`, `/prompts`, `/tools`, and `/voices` data, and a LiveKit join token at `POST /token` |
@@ -189,6 +189,25 @@ The **PROMPT** list in the left panel selects the agent's prompt and tools. Choo
 The insurance, clinic, and bank data is fictional and held in memory for one session. Only the weather lookup calls an outside service (Open-Meteo, which needs no key). Each tool call shows in the transcript panel. To add a use case, add an entry to `prompts.yaml`, write its tool functions in `scenarios.py`, and register it in `USE_CASES`. LiveKit builds each tool schema from the type hints and the docstring `Args:` section.
 
 To write your own prompt, select **+** in the **PROMPTS** tab, and enter a key and the prompt content, up to 8000 characters. The browser keeps the prompt in `localStorage`, and the **PROMPT** list offers it under its key. A custom prompt runs without tools. It also has no fixed opening line, so the LLM writes a short greeting that follows your prompt.
+
+### Frontend/Backend Café
+
+Set `LIVEKIT_FRONTEND_BACKEND=1` in `.env` and rerun your profile's `up` command. Choose **Bluebird Cafe** in the **PROMPT** list before connecting. Try asking for the menu or placing an order. For phone calls, [map a number to the `cafe` scenario](SIP.md#4-map-a-number-to-a-use-case).
+
+The browser and SIP share the `cafe` scenario defined under `livekit.examples.generic-assistant.room_scenarios` in [`examples_registry.yaml`](../../../../../examples_registry.yaml). The built-in Café checks the current menu and cart when you ask for them. You can also ask to hear an earlier answer again.
+
+With the Café enabled, `run.sh up server` starts the LiveKit Nemotron 3.5 Super VL NIM on GPUs 1 and 2. GPU 0 hosts the speech services and the Lightning NIM. On Server, Café rooms use Super VL for both model roles by default, and other rooms use the Generic Assistant model default. On Single GPU, the Café defaults to Lightning for both roles. Reasoning is off for the frontend Talker and Writer and on for the backend Worker.
+
+To override the deployment's default model, set `LLM_SERVICE`. A Café room uses it for the backend when the Café backend slot includes that model. The model selected in **SERVICES** for an individual room applies to its frontend.
+
+To start the Café on Server with Docker Compose directly, run the following command.
+
+```bash
+LIVEKIT_FRONTEND_BACKEND=1 docker compose \
+  --profile generic-assistant-livekit/server --profile generic-assistant-livekit/super up -d
+```
+
+To connect an application to `/v1/live` over WebSocket or WebRTC, start the [standalone LiveKit gateway](../../../../../docs/how-to/use-live-gateway.md#livekit).
 
 ## Voice Selection
 
@@ -286,6 +305,7 @@ Check the agent log first with `src/nemotron_voice_agent/livekit/examples/generi
 
 - **Transcripts appear but the agent does not answer (Cloud):** The hosted LLM is probably rate limited. The log shows `429 Too Many Requests`, and the UI shows a warning. Wait a minute, or choose another model, for example `LLM_SERVICE=nemotron-bolt-4b`.
 - **`LLM was busy. Retrying.` in the transcript panel:** A call failed briefly, and LiveKit retried it. The conversation continues. A rate-limited call shows `(rate limited, HTTP 429)` in the note, and an ASR or TTS failure shows `STT` or `TTS` instead of `LLM`.
+- **`TTS request failed. Retrying.` during a delegated reply:** The browser reports a speech service error while LiveKit retries the remaining reply.
 - **The UI shows `No voices available for this TTS server`:** The TTS server has not answered yet. A hosted endpoint can take up to 30 seconds when cold, and a local sidecar answers after it loads its models.
 - **`port is already allocated`:** Another container holds a host port. Refer to [Prerequisites](#prerequisites) and [Cleanup](#cleanup).
 

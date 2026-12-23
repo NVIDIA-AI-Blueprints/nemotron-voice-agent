@@ -18,6 +18,7 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.workers.base_worker import BaseWorker
 
+from nemotron_voice_agent.core.json_parsing import extract_json_object
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.vlm_client import (
     VLMClient,
     image_part,
@@ -27,7 +28,6 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
 )
 from nemotron_voice_agent.pipecat.runtime.attachment_store import Attachment, get_attachment
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_float, parse_env_int
-from nemotron_voice_agent.pipecat.shared.json_parsing import extract_json_object
 
 from .speech_transcript import SpeechTranscriber
 

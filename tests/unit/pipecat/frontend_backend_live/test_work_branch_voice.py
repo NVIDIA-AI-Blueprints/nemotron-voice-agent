@@ -14,10 +14,16 @@ from types import SimpleNamespace
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
+from nemotron_voice_agent.core.fbl_decision import TalkerDecision
+from nemotron_voice_agent.core.fbl_delegations import ReadyResult
+from nemotron_voice_agent.core.fbl_ownership import OwnerView, WorkOwnership
+from nemotron_voice_agent.core.work_provenance import (
+    Attribution,
+    Binding,
+    OwnerState,
+    TaskFact,
+)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import MemoryConfig
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations import ReadyResult
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import TalkerDecision
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import OwnerView, WorkOwnership
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import TalkerCall
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import (
@@ -27,12 +33,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import (
     Routing,
     Voice,
     message_tokens,
-)
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
-    Attribution,
-    Binding,
-    OwnerState,
-    TaskFact,
 )
 from tests.unit.pipecat.frontend_helpers import CONFIG, PROMPTS, Port
 
@@ -724,6 +724,36 @@ class BranchVoiceTests(unittest.TestCase):
         v.owed.remove(held)
         v.dropped(call)
         self.assertEqual([item.said.item_id for item in v.owed], ["original", "fresh", "later"])
+
+    def test_latest_request_outcome_replaces_an_older_draft_before_playback(self):
+        v, _ = voice()
+        v.ready(ReadyResult("D3", "original", "The train leaves at nine."))
+        interrupted = v.delivered(v._take(), "The train leaves at nine.")
+        v.hand(interrupted)
+        v.spoken.started(interrupted.number)
+        v.spoken.played(v.spoken.cut(interrupted.number), "")
+
+        caller = {"role": "user", "content": "Cancel the train search."}
+        v._register(caller, CALLER)
+        v.context.add_message(caller)
+        v.decided[id(caller)] = caller
+        v.input_delivery[id(caller)] = {"state": "accepted", "delegation_id": "D4"}
+        v.worknote.confirm(v.worknote.reserve(caller["content"]), "D4")
+        outcome = ReadyResult("D4", "stop-train", "I stopped checking trains.", source_outcome=True)
+        v.worknote.answered("D4", item_id=outcome.item_id)
+        v.worknote.ended("D4")
+        v.ready(ReadyResult("D5", "museum", "Museum admission is free."))
+
+        earlier = asyncio.run(v.next_call(v.context))
+        self.assertEqual([item.said.item_id for item in earlier.plan.batch], ["original", "museum"])
+        line = earlier.plan.delivered(v, TalkerDecision("speak", "The train leaves at nine. Museum admission is free."))
+        v.ready(outcome)
+
+        self.assertTrue(earlier.plan.moved(v))
+        self.assertEqual(v.hand(line), "")
+        v.call = None
+        self.assertEqual([item.said for item in v._take()], [outcome])
+        self.assertEqual([item.said.item_id for item in v.owed], ["original", "museum"])
 
     def test_shorter_recovery_does_not_free_room_for_more_owed_results(self):
         v, _ = voice()

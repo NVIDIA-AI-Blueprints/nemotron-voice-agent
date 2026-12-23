@@ -22,7 +22,7 @@
 #   run.sh clean [profile] [--image] [-y]    Stop and delete the LiveKit volumes (credentials, SIP records); --image also removes the image
 #   run.sh ps [profile]                      Show container status
 #   run.sh logs <profile> [service]          Follow logs. Services: agent, livekit, ui, init, llm, asr, tts,
-#                                            redis, sip
+#                                            redis, sip, super
 #   run.sh tunnel <user@host>                Run on your laptop: forward the UI and LiveKit ports from the host
 #   run.sh wait <profile> [seconds]          Wait until every container with a healthcheck is healthy (default 3600),
 #                                            printing progress every 15 seconds
@@ -42,7 +42,7 @@ PROJECT="${COMPOSE_PROJECT_NAME:-nemotron-voice-agent}"
 OWN_VOLUMES="livekit_state livekit_redis"
 IMAGE="generic-assistant-livekit:latest"
 PROFILES="cloud server single-gpu"
-OVERLAYS="sip"  # optional add-ons, each with its own Compose profile
+OVERLAYS="sip super"
 DRY_RUN="${DRY_RUN:-0}"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -63,6 +63,7 @@ profile_name() {
 overlay_profile() {
   case "$1" in
     sip) echo "generic-assistant-livekit/sip" ;;
+    super) echo "generic-assistant-livekit/super" ;;
     *) die "unknown overlay '$1'" ;;
   esac
 }
@@ -70,22 +71,28 @@ overlay_profile() {
 overlay_service() {
   case "$1" in
     sip) echo livekit-sip ;;
+    super) echo livekit-nemotron-35-super-vl ;;
   esac
 }
 
 pflags() { # pflags <profile> [overlay...]: the --profile flags for a profile and the given overlays
-  local out o
-  out="--profile $(profile_name "$1")"
+  local name="$1" out o
+  out="--profile $(profile_name "$name")"
   shift
-  for o in "$@"; do out="$out --profile $(overlay_profile "$o")"; done
+  for o in "$@"; do
+    if [ "$o" != super ] || [ "$name" = server ]; then out="$out --profile $(overlay_profile "$o")"; fi
+  done
   echo "$out"
 }
 
 # shellcheck disable=SC2046 # pflags prints words, and the profile names contain no spaces
-detect_overlays() { # detect_overlays <profile>: the overlays that already have a container (running or stopped)
+detect_overlays() { # detect_overlays <profile>: overlays of the deployed profile
   local o
   for o in $OVERLAYS; do
-    if [ -n "$(dc_quiet $(pflags "$1" "$o") ps -a -q "$(overlay_service "$o")" 2>/dev/null || true)" ]; then echo "$o"; fi
+    if [ "$o" = super ] && [ "$1" != server ]; then continue; fi
+    if [ -n "$(dc_quiet $(pflags "$1" "$o") ps -a -q "$(overlay_service "$o")" 2>/dev/null || true)" ]; then
+      echo "$o"
+    fi
   done
 }
 
@@ -121,6 +128,7 @@ service_name() {
         *) die "the cloud profile has no local TTS" ;;
       esac ;;
     redis | sip) echo "livekit-$svc" ;;
+    super) overlay_service super ;;
     *) echo "$svc" ;;
   esac
 }
@@ -131,6 +139,7 @@ overlay_ports() {
   for o in "$@"; do
     case "$o" in
       sip) echo "5060 6379" ;;
+      super) echo "18001" ;;
     esac
   done
 }
@@ -170,6 +179,15 @@ dc_quiet() { # same, but without printing; empty output in a dry run
   docker compose --env-file "$ENV_PATH" -f "$COMPOSE_FILE" "$@"
 }
 
+compose_setting() {
+  if [ "$DRY_RUN" = 1 ] && { [ ! -f "$ENV_PATH" ] || ! command -v docker >/dev/null 2>&1; }; then
+    env_value "$1"
+    return
+  fi
+  DRY_RUN=0 dc_quiet --profile "$(profile_name server)" config --environment |
+    awk -v key="$1=" 'index($0, key) == 1 { print substr($0, length(key) + 1) }'
+}
+
 require_docker() {
   if [ "$DRY_RUN" = 1 ]; then return 0; fi
   command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"
@@ -201,11 +219,14 @@ agent_service() { # the agent service of a profile. It belongs to that profile o
   esac
 }
 
-running_profiles() { # profiles whose agent has a container. The LiveKit server and UI are shared by all profiles
-  local name p
+running_profiles() { # profiles whose agent or model overlay is running
+  local name services=()
   for name in $PROFILES; do
-    p="$(profile_name "$name")"
-    if [ -n "$(dc_quiet --profile "$p" ps -q "$(agent_service "$name")" 2>/dev/null || true)" ]; then echo "$name"; fi
+    services=("$(agent_service "$name")")
+    if [ "$name" = server ]; then services+=("$(overlay_service super)"); fi
+    if [ -n "$(dc_quiet $(pflags "$name" super) ps -q "${services[@]}" 2>/dev/null || true)" ]; then
+      echo "$name"
+    fi
   done
 }
 
@@ -277,7 +298,7 @@ check_overlays() { # check_overlays <overlay...>: fail early on settings the ove
 # shellcheck disable=SC2046 # pflags prints words, and the profile names contain no spaces
 cmd_up() {
   [ $# -ge 1 ] || usage
-  local name="$1" wait=1 p other arg want="" have o
+  local name="$1" wait=1 other arg want="" have o
   shift
   for arg in "$@"; do
     case "$arg" in
@@ -287,13 +308,19 @@ cmd_up() {
       *) die "unknown option '$arg' for up. Options: --sip, --no-wait" ;;
     esac
   done
+  profile_name "$name" >/dev/null
+  require_docker
+  require_env_file
+  if [ "$name" = server ] && [ "$(compose_setting LIVEKIT_FRONTEND_BACKEND)" = 1 ]; then
+    want="$want super"
+    if [ -n "$(dc_quiet --profile nemotron-35-super-vl ps -q nemotron-35-super-vl 2>/dev/null || true)" ]; then
+      die "the shared Super VL container is running under a different profile. Stop its owning deployment before starting LiveKit Server Café."
+    fi
+  fi
   # Normalize to the fixed order, so the requested overlays compare equal to what is running.
   local ordered=""
   for o in $OVERLAYS; do case " $want " in *" $o "*) ordered="$ordered $o" ;; esac; done
   want="${ordered# }"
-  p="$(profile_name "$name")"
-  require_docker
-  require_env_file
   check_keys "$name"
   check_overlays $want
   for other in $(running_profiles); do
@@ -308,7 +335,7 @@ cmd_up() {
     info "The overlays changed (running: ${have:-none}, requested: ${want:-none}). Restarting the $name profile; volumes are kept."
     dc $(pflags "$name" $OVERLAYS) down
   fi
-  if [ -z "$(dc_quiet --profile "$p" ps -q 2>/dev/null || true)" ]; then
+  if [ -z "$(dc_quiet $(pflags "$name" $want) ps -q 2>/dev/null || true)" ]; then
     [ "$name" != single-gpu ] || check_single_gpu
     check_ports "$name" $want
   fi
@@ -347,16 +374,18 @@ overlay_hint() {
 # After down or clean, no container of this example may remain, including the optional SIP and Redis ones.
 warn_leftovers() {
   if [ "$DRY_RUN" = 1 ]; then return 0; fi
-  local left
+  local left shared
   left="$(dc_quiet --profile "$(profile_name cloud)" --profile "$(profile_name server)" \
-    --profile "$(profile_name single-gpu)" --profile "$(overlay_profile sip)" \
+    --profile "$(profile_name single-gpu)" --profile "$(overlay_profile sip)" --profile "$(overlay_profile super)" \
     ps -a --format '{{.Name}}' 2>/dev/null || true)"
+  shared="$(dc_quiet --profile nemotron-35-super-vl ps -a --format '{{.Name}}' nemotron-35-super-vl 2>/dev/null || true)"
   if [ -n "$left" ]; then
     warn "containers of this example are still present:"
     printf '  %s\n' $left >&2
-  else
+  elif [ -z "$shared" ]; then
     info "No containers of this example remain."
   fi
+  if [ -n "$shared" ]; then warn "shared Super VL container is still present under its own profile: $shared"; fi
 }
 
 # shellcheck disable=SC2046 # pflags prints words, and the profile names contain no spaces
@@ -441,8 +470,8 @@ cmd_ps() {
   if [ $# -ge 1 ]; then
     dc $(pflags "$1" $OVERLAYS) ps
   else
-    dc --profile "$(profile_name cloud)" --profile "$(profile_name server)" --profile "$(profile_name single-gpu)" \
-      --profile "$(overlay_profile sip)" ps
+    dc --profile "$(profile_name cloud)" --profile "$(profile_name single-gpu)" \
+      $(pflags server $OVERLAYS) ps
   fi
 }
 
@@ -452,6 +481,9 @@ cmd_logs() {
   require_docker
   local name="$1" svc=""
   if [ $# -ge 2 ]; then svc="$(service_name "$name" "$2")"; fi
+  if [ "$svc" = "$(overlay_service super)" ]; then
+    [ "$name" = server ] || die "the $name profile does not use the local Super VL sidecar"
+  fi
   if [ -n "$svc" ]; then
     dc $(pflags "$name" $OVERLAYS) logs -f --tail 50 "$svc"
   else

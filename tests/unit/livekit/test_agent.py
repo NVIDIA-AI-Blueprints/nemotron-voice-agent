@@ -5,6 +5,8 @@
 
 import asyncio
 import importlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -64,6 +66,30 @@ def test_a_fallback_reason_reads_as_one_sentence_each(agent):
     assert error.endswith(". The deployment defaults are used instead.")
 
 
+@pytest.mark.parametrize(
+    ("recipe", "expected"),
+    [("cloud", "nemotron-lightning"), ("server", "nemotron-super"), ("single-gpu", "nemotron-lightning")],
+)
+def test_the_cafe_model_default_is_room_and_recipe_scoped(agent, monkeypatch, recipe, expected):
+    from nemotron_voice_agent.livekit.examples.generic_assistant.scenarios import scenario_catalog
+
+    monkeypatch.setenv("SERVICE_RECIPE", recipe)
+    monkeypatch.setenv("LIVEKIT_FRONTEND_BACKEND", "1")
+    prompts = {entry["id"]: entry for entry in scenario_catalog()}
+    assert prompts["cafe"]["llm_defaults"] == {"server": "nemotron-super"}
+    assert all("llm_defaults" not in entry for name, entry in prompts.items() if name != "cafe")
+    cafe = agent.get_scenario("cafe")
+    for name in ("generic", "insurance", "clinic", "bank"):
+        assert agent.session_config({}, agent.get_scenario(name))[0].keys["llm"] == "nemotron-lightning"
+    assert agent.session_config({}, cafe)[0].keys["llm"] == expected
+
+    chosen = {"services": '{"llm": {"key": "nemotron-lightning"}}'}
+    assert agent.session_config(chosen, cafe)[0].keys["llm"] == "nemotron-lightning"
+    monkeypatch.setenv("LLM_SERVICE", "nemotron-lightning")
+    assert agent.session_config({}, cafe)[0].keys["llm"] == "nemotron-lightning"
+    assert all("llm_defaults" not in entry for entry in scenario_catalog())
+
+
 def test_cloud_slots_without_an_api_key_are_reported(agent):
     cloud = agent.load_config("cloud")
     assert agent.missing_api_key(cloud, env={"NVIDIA_API_KEY": "  "}) == ["llm", "asr", "tts"]
@@ -80,11 +106,13 @@ def test_the_session_log_line_names_the_choices_but_not_the_prompt_text(agent):
 
 
 def test_only_nvidia_cloud_slots_get_the_api_key(agent, monkeypatch):
+    from nemotron_voice_agent.livekit.shared.services import api_key
+
     monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test")
     custom = {"server": "my-tts:50051"}
     cfg = agent.load_config("cloud", choices={"tts": {"custom": custom}})
-    assert agent.api_key(cfg, "llm") == "nvapi-test"
-    assert agent.api_key(cfg, "tts") == ""
+    assert api_key(cfg, "llm") == "nvapi-test"
+    assert api_key(cfg, "tts") == ""
 
 
 @pytest.mark.parametrize("custom", [{"server": "my-tts:50051"}, {"server": "my-tts:443", "function_id": "f"}])
@@ -122,6 +150,55 @@ def test_the_session_recording_is_copied_out_of_the_job_folder(agent, tmp_path):
     assert target == tmp_path / "dumps" / "session_AJ_1.ogg"
     assert target.read_bytes() == b"OggS"
     assert agent.save_recording(tmp_path / "missing.ogg", tmp_path / "dumps", "session_AJ_2") is None
+
+
+@pytest.mark.parametrize("scenario", ["generic", "cafe"])
+def test_room_exports_the_sdk_recording_when_audio_dump_is_enabled(agent, monkeypatch, tmp_path, scenario):
+    from nemotron_voice_agent.core.live import server_delegation
+    from nemotron_voice_agent.livekit.examples.frontend_backend_live import frontend, room
+
+    monkeypatch.setenv("LIVEKIT_FRONTEND_BACKEND", "1")
+    monkeypatch.setenv("ENABLE_AUDIO_DUMP", "true")
+    monkeypatch.setenv("AUDIO_DUMP_PATH", str(tmp_path / "dumps"))
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "audio.ogg").write_bytes(b"OggS")
+    tts = SimpleNamespace(_opts=SimpleNamespace(voice="John"))
+    session = SimpleNamespace(on=lambda _: lambda callback: callback, say=MagicMock(), start=AsyncMock())
+    fbl = SimpleNamespace(session=session, tts=tts, start=AsyncMock(), aclose=AsyncMock())
+    monkeypatch.setattr(agent, "AgentSession", lambda **_: session)
+    monkeypatch.setattr(agent.silero.VAD, "load", lambda: None)
+    monkeypatch.setattr(agent, "build_stt", lambda _: None)
+    monkeypatch.setattr(agent, "build_llm", lambda _: None)
+    monkeypatch.setattr(agent, "build_tts", lambda *_: tts)
+    monkeypatch.setattr(frontend, "Frontend", lambda *_, **__: fbl)
+    monkeypatch.setattr(room, "create_core", lambda *_, **__: SimpleNamespace(aclose=AsyncMock()))
+    monkeypatch.setattr(
+        server_delegation, "ServerDelegation", lambda _: SimpleNamespace(open=AsyncMock(), close=AsyncMock())
+    )
+    ctx = SimpleNamespace(
+        connect=AsyncMock(),
+        wait_for_participant=AsyncMock(return_value=SimpleNamespace(attributes={"scenario": scenario})),
+        room=SimpleNamespace(
+            name=scenario, local_participant=SimpleNamespace(publish_data=AsyncMock()), on=MagicMock()
+        ),
+        session_directory=job,
+        job=SimpleNamespace(id="AJ_1"),
+        add_shutdown_callback=MagicMock(),
+        shutdown=MagicMock(),
+        delete_room=AsyncMock(),
+    )
+
+    async def run():
+        await agent.entrypoint(ctx)
+        for call in ctx.add_shutdown_callback.call_args_list:
+            await call.args[0]("call ended")
+
+    asyncio.run(run())
+    assert not ctx.delete_room.called
+    start = fbl.start if scenario == "cafe" else session.start
+    assert start.call_args.kwargs["record"]["audio"] is True
+    assert (tmp_path / "dumps" / "session_AJ_1.ogg").read_bytes() == b"OggS"
 
 
 def test_the_recorded_agent_records_what_stt_received_and_tts_produced(agent, monkeypatch):

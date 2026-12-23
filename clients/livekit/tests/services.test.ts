@@ -114,3 +114,12 @@ test("the chosen service is kept while offered, else the server default is used"
   assert.equal(effectiveServiceId("", [entry("a")], []), "a");
   assert.equal(effectiveServiceId("", [], []), "");
 });
+
+test("a scenario service becomes the default only for a slot without an explicit choice", () => {
+  const entries = [entry("global", true), entry("room")];
+  const custom = [{ id: "custom-x", slot: "llm" as const, name: "x", fields: {} }];
+  assert.equal(effectiveServiceId("", entries, custom, "room"), "room");
+  assert.equal(effectiveServiceId("global", entries, custom, "room"), "global");
+  assert.equal(effectiveServiceId("custom-x", entries, custom, "room"), "custom-x");
+  assert.equal(effectiveServiceId("", entries, custom, "missing"), "global");
+});

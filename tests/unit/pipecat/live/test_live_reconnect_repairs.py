@@ -15,12 +15,12 @@ from unittest.mock import patch
 
 import yaml
 
+from nemotron_voice_agent.core.live.protocol import ProtocolError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
     ExampleConfig,
     ModelEndpoint,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError
 from tests.unit.pipecat.core_helpers import EXAMPLE_SETTINGS, PROMPTS
 from tests.unit.pipecat.delegation_core.helpers import ask
 from tests.unit.pipecat.live import test_live_reconnect as fixtures

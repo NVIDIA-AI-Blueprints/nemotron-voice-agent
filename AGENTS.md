@@ -36,9 +36,10 @@ deployment profiles when changing shared behavior.
   Assistant on LiveKit.
 - For the Frontend/Backend Live example, also use the `config` block of its
   `examples_registry.yaml` entry, its `factory.py`, its `frontend.py`, which
-  builds the pipeline for the UI bot and live sessions, the Live gateway in
-  `src/nemotron_voice_agent/pipecat/runtime/gateways/live/`, and the delegation core in
-  `src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/`.
+  builds the Pipecat pipeline for the UI bot and live sessions. The shared Live
+  gateway and delegation engine are in `src/nemotron_voice_agent/core/live/`
+  and `src/nemotron_voice_agent/core/delegation/`. The shared Frontend/Backend
+  Live prompt catalog is `src/nemotron_voice_agent/core/fbl_prompts.yaml`.
 - Use `docker-compose.yml` for Compose profiles. It includes
   `docker/pipecat/docker-compose.yaml` and `docker/livekit/docker-compose.yaml`, and their model
   services include or extend the files in `docker/sidecars/`. These files define service names, container

@@ -11,22 +11,22 @@ from copy import deepcopy
 from dataclasses import asdict
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.local import LocalResponsesClient
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.service import ResponsesService
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
+from nemotron_voice_agent.core.delegation.api.service import ResponsesService
+from nemotron_voice_agent.core.delegation.backend.port import (
     Start,
     Steer,
     TaskSpec,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import (
+from nemotron_voice_agent.core.delegation.im.session import (
     DelegationError,
     IMSession,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import ForNewerRequest
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import BackendConfig, ProtocolError
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation
+from nemotron_voice_agent.core.delegation.im.stop import ForNewerRequest
+from nemotron_voice_agent.core.live.protocol import BackendConfig, ProtocolError
+from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
+from nemotron_voice_agent.core.work_provenance import decode_provenance
 from tests.unit.pipecat.delegation_core.helpers import (
     CORE_SETTINGS,
     DEFAULTS,

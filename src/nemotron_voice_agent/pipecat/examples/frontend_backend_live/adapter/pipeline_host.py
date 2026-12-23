@@ -30,7 +30,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import WEBRTC_AUDIO_OUT_
 if TYPE_CHECKING:
     from pipecat.processors.frame_processor import FrameProcessor
 
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import MediaConnection, SessionPort
+    from nemotron_voice_agent.core.live.ports import MediaConnection, SessionPort
 
 START_TIMEOUT_SECONDS = 30
 # The roots import ``tracing``, which starts OpenTelemetry; the adapter only turns pipeline tracing on.

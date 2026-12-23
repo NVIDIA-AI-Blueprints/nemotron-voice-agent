@@ -10,16 +10,16 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import PromptSet
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, Outcome, transcript_results
-from nemotron_voice_agent.pipecat.shared.delegation_contract import (
+from nemotron_voice_agent.core.delegation_contract import (
     CALLER_CONTEXT,
     CALLER_EXCERPT,
     CALLER_EXCERPT_CHARS,
     CallerContext,
 )
+from nemotron_voice_agent.core.fbl_prompts import PromptSet
+from nemotron_voice_agent.core.fbl_requests import retain_handoff_entries
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, Outcome, transcript_results
 
-MAX_TRANSCRIPT_CHARS = 6000
 _PLAYBACK_LABELS = {
     "handed": "queued",
     "synthesis_failed": "partial",
@@ -234,7 +234,7 @@ class HeardLog:
         recent = [entry for entry in entries if not self._earlier(entry)]
         capped = [entry for entry in recent if not entry.pinned and entry.presentation != "not_heard"]
         # The newest caller and latest presentation receipt remain indivisible, even if together over the soft cap.
-        kept = {
+        required = {
             entry.seq
             for kind in (Heard.CALLER, Heard.AGENT)
             if (entry := next((entry for entry in reversed(capped) if entry.kind is kind), None)) is not None
@@ -244,31 +244,17 @@ class HeardLog:
                 (entry for entry in reversed(capped) if entry.kind is Heard.CONTEXT and entry.presentation == state),
                 None,
             ):
-                kept.add(disposition.seq)
-        if not kept and capped:
-            kept.add(capped[-1].seq)
-        size = sum(len(self._labeled(entry)) + 1 for entry in capped if entry.seq in kept)
-        # Keep the latest result's actual playback before optional context or acknowledgments can crowd it out.
+                required.add(disposition.seq)
+        if not required and capped:
+            required.add(capped[-1].seq)
         result = next((entry for entry in reversed(capped) if entry.result), None)
-        if result is not None and result.seq not in kept:
-            cost = len(self._labeled(result)) + 1
-            if size + cost <= MAX_TRANSCRIPT_CHARS:
-                kept.add(result.seq)
-                size += cost
-        for entry in reversed(capped):
-            if entry.seq in kept:
-                continue
-            cost = len(self._labeled(entry)) + 1
-            if size + cost > MAX_TRANSCRIPT_CHARS:
-                break
-            kept.add(entry.seq)
-            size += cost
-        for entry in reversed(recent):
-            if entry.presentation == "not_heard":
-                cost = len(self._labeled(entry)) + 1
-                if size + cost <= MAX_TRANSCRIPT_CHARS:
-                    kept.add(entry.seq)
-                    size += cost
+        optional = {entry.seq: len(self._labeled(entry)) + 1 for entry in recent if entry.presentation == "not_heard"}
+        kept = retain_handoff_entries(
+            {entry.seq: len(self._labeled(entry)) + 1 for entry in capped},
+            required=required,
+            preferred=result.seq if result is not None else None,
+            optional=optional,
+        )
         lines = []
         context_notes = [*earlier]
         context: CallerContext = {"caller_turns": [], "playback": [], "notes": context_notes}

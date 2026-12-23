@@ -12,6 +12,7 @@ export type AgentEvent = { ts?: number } & (
   | { type: "session"; scenario: string; recipe: string; models: Model[] }
   | { type: "tool_call"; name: string; args: unknown }
   | { type: "tool_result"; name: string; ok: boolean; result: unknown; ms: number }
+  | { type: "display"; content: unknown }
   | { type: "barge_in" }
   | { type: "false_interruption"; resumed: boolean }
   | { type: "voices"; voices: Voice[]; current: string }
@@ -56,6 +57,7 @@ const EVENT_SHAPES: Record<AgentEvent["type"], Shape> = {
   },
   tool_call: { name: isString, args: isAnything },
   tool_result: { name: isString, ok: isBoolean, result: isAnything, ms: isNumber },
+  display: { content: isAnything },
   barge_in: {},
   false_interruption: { resumed: isBoolean },
   voices: { voices: listOf({ id: isString, name: isString }), current: isString },
@@ -103,6 +105,12 @@ export function describeAgentEvent(event: AgentEvent): EventEntry | null {
       };
     case "barge_in":
       return { icon: "✋", text: "Barge-in: you interrupted the agent mid-reply", tone: "notice" };
+    case "display":
+      return {
+        icon: "📋",
+        text: typeof event.content === "string" ? event.content : JSON.stringify(event.content),
+        tone: "info",
+      };
     case "false_interruption":
       return {
         icon: "↩️",

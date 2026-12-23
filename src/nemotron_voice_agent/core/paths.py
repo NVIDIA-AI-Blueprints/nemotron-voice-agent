@@ -22,3 +22,8 @@ def services_path() -> Path:
 def registry_path() -> Path:
     """Return `examples_registry.yaml` from the repository root."""
     return REPO_ROOT / "examples_registry.yaml"
+
+
+def prompt_path(default: Path) -> Path:
+    """Return the prompt catalog from `PROMPT_FILE_PATH`, or the supplied catalog path."""
+    return _override("PROMPT_FILE_PATH", default)

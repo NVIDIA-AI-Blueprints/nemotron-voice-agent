@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import hashlib
 import hmac
 import itertools
@@ -27,7 +26,7 @@ from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.livekit.runtime.credentials import DEFAULT_STATE_DIR, apply_to_environ
 
 from .config import CUSTOM_FIELDS, CUSTOM_REQUIRED, custom_endpoints_enabled
-from .scenarios import scenario_catalog, scenario_tools
+from .scenarios import available_scenarios, scenario_catalog, scenario_tools
 from .service_state import SERVICES_FILE, read_service_state, voices_of
 from .session import session_attributes
 from .state import DEPLOYMENT_FILE, read_json
@@ -202,21 +201,25 @@ def phone_info() -> dict:
 PROTECTED = {"/services", "/prompts", "/tools", "/voices", "/deployment", "/phone", "/token"}
 
 
-@functools.cache
 def tool_catalog() -> list[dict]:
-    """Return every use-case tool with the JSON schema that LiveKit sends to the LLM, for the Tools tab."""
+    """Return the JSON schemas for tools in the enabled scenarios."""
     from livekit.agents import llm
 
-    schemas = [
-        llm.utils.build_strict_openai_schema(llm.function_tool(fn))["function"] for fn in scenario_tools().values()
-    ]
+    scenarios = available_scenarios().values()
+    schemas = {
+        name: llm.utils.build_strict_openai_schema(llm.function_tool(fn))["function"]
+        for name, fn in scenario_tools(scenarios).items()
+    }
+    for scenario in scenarios:
+        if scenario.delegated_tools is not None:
+            schemas.update((schema["name"], schema) for schema in scenario.delegated_tools())
     return [
         {
             "name": schema["name"],
             "description": schema.get("description", "").strip(),
             "parameters": schema["parameters"],
         }
-        for schema in schemas
+        for schema in schemas.values()
     ]
 
 

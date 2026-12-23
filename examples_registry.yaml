@@ -92,7 +92,7 @@ pipecat:
       label: Frontend Backend Live
       services:
         llm: [nemotron-lightning]
-        thinker-llm: [nemotron-super, nemotron-lightning]
+        thinker-llm: &fbl_thinker_models [nemotron-super, nemotron-lightning]
         asr: [nemotron-asr-streaming-english, parakeet-ctc]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
       categories:
@@ -103,7 +103,7 @@ pipecat:
             temperature: 0.0
             max_tokens: 512
             enable_thinking: false
-        thinker-llm:
+        thinker-llm: &fbl_thinker_settings
           nemotron-super:
             temperature: 0.0
             max_tokens: 4096
@@ -121,6 +121,7 @@ pipecat:
       defaults:
         prompt: [cafe]
       bot: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:bot
+      prompt_catalog: src/nemotron_voice_agent/core/fbl_prompts.yaml
       ui_backend_tools: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:ui_backend_tools
       ui_prompt_layout: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:ui_prompt_layout
       config:
@@ -130,8 +131,8 @@ pipecat:
             slot: llm
             talker_style:
               nemotron-lightning: json
-        core:
-          backend:
+        core: &fbl_core
+          backend: &fbl_backend
             adapter: llm
             slot: thinker-llm
             prompt: generic
@@ -173,3 +174,27 @@ livekit:
         llm: [nemotron-lightning, nemotron-super, nemotron-bolt-74b, nemotron-bolt-4b]
         asr: [nemotron-asr-streaming-english, parakeet-ctc, parakeet-rnnt]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
+      room_scenarios:
+        cafe:
+          enabled_env: LIVEKIT_FRONTEND_BACKEND
+          provider: nemotron_voice_agent.livekit.examples.frontend_backend_live.room:cafe_scenario
+    frontend-backend-live:
+      label: Frontend Backend Live
+      services:
+        thinker-llm: *fbl_thinker_models
+      llm_defaults:
+        cloud: nemotron-super
+        server: nemotron-super
+        single-gpu: nemotron-lightning
+      settings:
+        thinker-llm: *fbl_thinker_settings
+      core: *fbl_core
+      cafe_core:
+        <<: *fbl_core
+        delegation:
+          result_format: speak_display
+        backend:
+          <<: *fbl_backend
+          prompt: cafe
+          tools:
+            cafe: {}

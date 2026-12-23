@@ -14,26 +14,26 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import DelegationCore
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness import (
+from nemotron_voice_agent.core.delegation.app import DelegationCore
+from nemotron_voice_agent.core.delegation.backend.harness import (
     adapter as adapter_module,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness import (
+from nemotron_voice_agent.core.delegation.backend.harness import (
     runtime as runtime_module,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.bridge import Door
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.bridge import Door
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     NativeCleanup,
     Role,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.runtime import (
+from nemotron_voice_agent.core.delegation.backend.harness.runtime import (
     RuntimeOpener,
     RuntimeProcess,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.source import (
+from nemotron_voice_agent.core.delegation.backend.harness.source import (
     HarnessSource,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.workdir import (
+from nemotron_voice_agent.core.delegation.backend.harness.workdir import (
     NATIVE_OWNER,
     WorkFolder,
 )

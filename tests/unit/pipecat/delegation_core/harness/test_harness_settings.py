@@ -12,29 +12,29 @@ from pathlib import Path
 
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.conductors import SteerOpenWork
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness import (
+from nemotron_voice_agent.core.delegation.backend.conductors import SteerOpenWork
+from nemotron_voice_agent.core.delegation.backend.harness import (
     HarnessAdapter,
     HarnessConductor,
     HarnessSettings,
     HarnessSource,
     WorkerRun,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp import (
     AcpAgent,
     AcpProtocol,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.hermes import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.hermes import (
     HermesAgent,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.transports import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.transports import (
     StdioTransport,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.permissions import (
+from nemotron_voice_agent.core.delegation.backend.harness.permissions import (
     Reject,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.delegation.im.results import SpeakDisplay
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.delegation_core.harness.doubles import (
     AGENT_BLOCKS,
     PROMPTS,
@@ -348,7 +348,7 @@ class RestrictedExecutionTests(IMCase):
         _, adapter = self.harness(provider, tools)
         task = FakeTaskContext(declared=(), model=ENDPOINT.model)
         task.business_access = "read_only"
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.access import (
+        from nemotron_voice_agent.core.delegation.im.access import (
             read_only_sources,
         )
 

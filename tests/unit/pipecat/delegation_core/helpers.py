@@ -18,15 +18,15 @@ from unittest import mock
 
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.conductors import SteerOpenWork
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.control import (
+from nemotron_voice_agent.core.delegation.backend.conductors import SteerOpenWork
+from nemotron_voice_agent.core.delegation.backend.control import (
     ControlVocabulary,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import (
+from nemotron_voice_agent.core.delegation.backend.llm import (
     LlmSettings,
     LlmSource,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     BoundaryInput,
     Cancel,
     CompleteDecision,
@@ -37,16 +37,16 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     WorkSummary,
     message_phase,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     Backend,
     ProviderLimits,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import IMSession
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stream import ResponseWriter
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.shared.delegation_contract import TERMINALS, ModelEndpoint
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.im.input import BackendTask
+from nemotron_voice_agent.core.delegation.im.session import IMSession
+from nemotron_voice_agent.core.delegation.im.stream import ResponseWriter
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation_contract import TERMINALS, ModelEndpoint
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, Sleep, normalized
 
 CORE_SETTINGS = CoreSettings.parse(CORE_BLOCK, CORE_TEXTS)

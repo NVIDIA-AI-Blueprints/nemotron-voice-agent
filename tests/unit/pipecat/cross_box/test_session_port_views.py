@@ -18,21 +18,21 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
+from nemotron_voice_agent.core.delegation.im.input import (
+    BackendTask,
+    settings_for,
+)
+from nemotron_voice_agent.core.live.gateway.websocket import PrimarySocketView
+from nemotron_voice_agent.core.live.protocol import SessionConfig
+from nemotron_voice_agent.core.live.server_delegation.passthrough import request_settings
+from nemotron_voice_agent.core.live.session import LiveProtocolSession
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.bridge import (
     LiveEventObserver,
     LiveWebSocketSilence,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.pipeline_host import WebSocketEdges
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.serializer import LiveFrameSerializer
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import (
-    BackendTask,
-    settings_for,
-)
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import AudioWriteGap
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import PrimarySocketView
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import request_settings
-from nemotron_voice_agent.pipecat.runtime.gateways.live.session import LiveProtocolSession
 from tests.unit.pipecat.frontend_helpers import FakeSocket
 from tests.unit.pipecat.live_helpers import ClientSocket, Collector, FakeAdapter, responses_config
 

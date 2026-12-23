@@ -9,7 +9,7 @@ import asyncio
 import json
 from unittest.mock import patch
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerLine,
     CallerMessage,
     Cancel,
@@ -21,21 +21,21 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskUpdate,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers.translation import (
+from nemotron_voice_agent.core.delegation.backend.providers.translation import (
     responses_items_to_messages,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.conversation import (
+from nemotron_voice_agent.core.delegation.im.conversation import (
     item_size,
     items_size,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import ForNewerRequest
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.task_conversation import (
+from nemotron_voice_agent.core.delegation.im.results import SpeakDisplay
+from nemotron_voice_agent.core.delegation.im.session import DelegationError
+from nemotron_voice_agent.core.delegation.im.stop import ForNewerRequest
+from nemotron_voice_agent.core.delegation.im.task_conversation import (
     TaskConversation,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.tools import Invocation
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import RoutedInput
+from nemotron_voice_agent.core.delegation.im.tools import Invocation
+from nemotron_voice_agent.core.delegation.items import RoutedInput
 from tests.unit.pipecat.delegation_core.helpers import (
     QUESTION,
     IMCase,
@@ -88,10 +88,10 @@ class QuestionLifecycleTests(IMCase):
         self.assertEqual(TaskConversation._reply_evidence([raw, scopes[-1]], {"D2"}), {"D2": []})
 
     async def test_pending_reply_is_reported_and_only_resolves_after_application(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend import (
+        from nemotron_voice_agent.core.delegation.backend import (
             conductor_context,
         )
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.render import (
+        from nemotron_voice_agent.core.delegation.backend.harness.render import (
             Renderer,
         )
         from tests.unit.pipecat.delegation_core.harness.doubles import settings

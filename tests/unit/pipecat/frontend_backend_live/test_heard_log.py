@@ -9,10 +9,10 @@ import asyncio
 import json
 import unittest
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import MAX_TRANSCRIPT_CHARS, Heard, HeardLog
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import TranscriptText, load_prompts
+from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT, CALLER_EXCERPT, MAX_TRANSCRIPT_CHARS
+from nemotron_voice_agent.core.fbl_prompts import TranscriptText, load_prompts
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard, HeardLog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT, CALLER_EXCERPT
 
 PROMPTS = load_prompts().cascade
 WORDS = PROMPTS.transcript
