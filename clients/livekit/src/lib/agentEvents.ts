@@ -8,10 +8,33 @@ export const EVENTS_TOPIC = "agent.events";
 /** Data-channel topic of the commands that this page sends to the agent. */
 export const CONTROL_TOPIC = "agent.control";
 
+export interface TaskWorker {
+  id: string;
+  label: string;
+  status: string;
+}
+
+export interface TaskResult {
+  id: string;
+  kind: "display" | "answer";
+  text: string;
+}
+
+export interface TaskUpdate {
+  type: "task_update";
+  task_id: string;
+  request?: string;
+  status?: string;
+  progress?: string;
+  worker?: TaskWorker;
+  result?: TaskResult;
+}
+
 export type AgentEvent = { ts?: number } & (
   | { type: "session"; scenario: string; recipe: string; models: Model[] }
   | { type: "tool_call"; name: string; args: unknown }
   | { type: "tool_result"; name: string; ok: boolean; result: unknown; ms: number }
+  | TaskUpdate
   | { type: "barge_in" }
   | { type: "false_interruption"; resumed: boolean }
   | { type: "voices"; voices: Voice[]; current: string }
@@ -56,6 +79,18 @@ const EVENT_SHAPES: Record<AgentEvent["type"], Shape> = {
   },
   tool_call: { name: isString, args: isAnything },
   tool_result: { name: isString, ok: isBoolean, result: isAnything, ms: isNumber },
+  task_update: {
+    task_id: (value) => typeof value === "string" && value.length > 0,
+    request: optional(isString),
+    status: optional(isString),
+    progress: optional(isString),
+    worker: optional((value) => hasShape(value, { id: isString, label: isString, status: isString })),
+    result: optional((value) => hasShape(value, {
+      id: isString,
+      kind: (kind) => kind === "display" || kind === "answer",
+      text: isString,
+    })),
+  },
   barge_in: {},
   false_interruption: { resumed: isBoolean },
   voices: { voices: listOf({ id: isString, name: isString }), current: isString },

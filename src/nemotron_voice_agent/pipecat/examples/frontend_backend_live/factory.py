@@ -13,43 +13,44 @@ from functools import cache, wraps
 from typing import TYPE_CHECKING, Any
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
+from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
+from nemotron_voice_agent.core.delegation.api.service import ResponsesService
+from nemotron_voice_agent.core.delegation.app import (
+    DelegationCore,
+    build_core,
+    tool_sources,
+)
+from nemotron_voice_agent.core.delegation.backend.port import EndpointLookup
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.im.input import BackendTask
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation.tables import pick
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint as CoreEndpoint
+from nemotron_voice_agent.core.fbl_prompts import (
+    Prompts,
+    catalog_hint,
+    load_prompts,
+)
+from nemotron_voice_agent.core.live.ports import SessionParts
+from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.contract import ServiceStarting
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
     ExampleConfig,
     ModelEndpoint,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.local import LocalResponsesClient
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.service import ResponsesService
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import (
-    DelegationCore,
-    build_core,
-    tool_sources,
-)
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import EndpointLookup
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.tables import pick
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import (
-    Prompts,
-    catalog_hint,
-    load_prompts,
-)
 
 # Imported for its setup: it loads .env and, with ENABLE_TRACING on, starts OpenTelemetry.
 from nemotron_voice_agent.pipecat.runtime import tracing  # noqa: F401
-from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import SessionParts
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError, SessionConfig
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint as CoreEndpoint
+from nemotron_voice_agent.pipecat.runtime.utils import resolve_prompt_catalog_path
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.live.ports import MediaConnection
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.contract import (
         AdapterSettings,
         FrontendAdapterClass,
         ServiceReadiness,
     )
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import MediaConnection
 
 EXAMPLE_KEY = "frontend-backend-live"
 
@@ -83,6 +84,7 @@ class Root:
     settings: AdapterSettings
     readiness: ServiceReadiness
     catalog: ExampleCatalog
+    prompts: Prompts
 
 
 def example_config() -> ExampleConfig:
@@ -90,9 +92,15 @@ def example_config() -> ExampleConfig:
     return ExampleConfig.model_validate(examples_registry.example_config(EXAMPLE_KEY))
 
 
-def core_settings(data: Mapping[str, Any]) -> CoreSettings:
+def example_prompts() -> Prompts:
+    """Load the catalog selected for this example by the registry and environment."""
+    example = examples_registry.find(EXAMPLE_KEY, ignore_lock=True)
+    return load_prompts(resolve_prompt_catalog_path(examples_registry.example_prompt_source(example)))
+
+
+def core_settings(data: Mapping[str, Any], prompts: Prompts | None = None) -> CoreSettings:
     """Return the core's settings from ``data``, with the core's texts from the example's prompt file."""
-    prompts = load_prompts()
+    prompts = prompts if prompts is not None else example_prompts()
     try:
         return CoreSettings.parse(data, prompts.core)
     except ValueError as error:
@@ -150,12 +158,13 @@ def with_display_label(block: Mapping[str, Any], core: CoreSettings) -> dict[str
 def root() -> Root:
     """Read the settings and the catalog and settle the frontend adapter, once; it blocks, so callers use a thread."""
     config = example_config()
-    core = core_settings(config.core)
+    prompts = example_prompts()
+    core = core_settings(config.core, prompts)
     catalog = ExampleCatalog.read()
     adapter = pick(frontend_adapters(), config.frontend.adapter, "frontend adapter")
     block = with_display_label(adapter_block(config), core)
-    settings = adapter.Settings.parse(block, pick=pick, message_text=message_text)
-    return Root(config, core, adapter, settings, adapter.readiness(settings, catalog), catalog)
+    settings = adapter.Settings.parse(block, pick=pick, message_text=message_text, prompts=prompts)
+    return Root(config, core, adapter, settings, adapter.readiness(settings, catalog), catalog, prompts)
 
 
 def core_endpoint(endpoint: ModelEndpoint) -> CoreEndpoint:
@@ -188,11 +197,6 @@ def backend_defaults(core: CoreSettings, endpoints: EndpointLookup, instructions
     return BackendTask(model=endpoints(None).model, instructions=instructions(core.backend.prompt), tools=[])
 
 
-def live_backend_prompt(name: str) -> str:
-    """Return the backend prompt ``name`` as written: the Live core serves every client, so it adds no channel."""
-    return load_prompts().text("Backend", name)
-
-
 def ui_bot_instructions(prompts: Prompts, channel: str) -> Callable[[str], str]:
     """Return the UI bot's backend instructions: the backend prompt ``name``, then the channel context."""
     return lambda name: f"{prompts.text('Backend', name)}\n\n{channel}"
@@ -209,7 +213,7 @@ def delegation_core() -> DelegationCore:
     """Build the process's one delegation core on first use, from the core's settings; it blocks."""
     state = root()
     endpoints = endpoint_lookup(state.catalog, state.core.backend.slot)
-    defaults = backend_defaults(state.core, endpoints, live_backend_prompt)
+    defaults = backend_defaults(state.core, endpoints, lambda name: state.prompts.text("Backend", name))
     return build_core(state.core, endpoints=endpoints, defaults=defaults)
 
 
@@ -231,10 +235,11 @@ async def create_frontend_adapter(
         await state.readiness.ensure_ready()
     except ServiceStarting as exc:
         raise ProtocolError(f"{exc}. Try again in a moment.", "server_error") from exc
+    prompts = await asyncio.to_thread(example_prompts)
     connection = None if ice_servers is None else webrtc_peer(ice_servers)
     try:
         adapter = await asyncio.to_thread(
-            state.adapter.from_config, config, transport, connection, state.settings, state.catalog
+            state.adapter.from_config, config, transport, connection, state.settings, state.catalog, prompts
         )
     except BaseException:
         if connection is not None:

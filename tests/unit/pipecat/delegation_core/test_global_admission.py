@@ -9,15 +9,15 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import LlmSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.llm import LlmSettings
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerMessage,
     CompleteDecision,
     Start,
     Steer,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation
+from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
 from tests.unit.pipecat.delegation_core.helpers import (
     MENU,
     TEXTS,

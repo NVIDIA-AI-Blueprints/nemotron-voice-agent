@@ -4,6 +4,7 @@
 """The import rules of the package layout, read from each module's import statements."""
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -13,22 +14,18 @@ FRAMEWORKS = ("pipecat", "livekit")
 
 
 def imports(folder: Path) -> list[tuple[str, str]]:
-    """Return ``(module file, imported module)`` for every import under ``folder``, with relative imports resolved."""
+    """Return each import and its source file, resolving relative imports and names imported from packages."""
     found = []
     for path in sorted(folder.rglob("*.py")):
-        file = str(path.relative_to(PACKAGE))
-        package = [PACKAGE.name, *path.relative_to(PACKAGE).parent.parts]
+        relative = path.relative_to(PACKAGE)
+        file = str(relative)
+        package = ".".join((PACKAGE.name, *relative.parent.parts))
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
                 found += [(file, alias.name) for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and not node.level:
-                found.append((file, node.module))
             elif isinstance(node, ast.ImportFrom):
-                base = ".".join(package[: len(package) - node.level + 1])
-                if node.module:
-                    found.append((file, f"{base}.{node.module}"))
-                else:
-                    found += [(file, f"{base}.{alias.name}") for alias in node.names]
+                module = resolve_name("." * node.level + (node.module or ""), package)
+                found += [(file, f"{module}.{alias.name}") for alias in node.names]
     return found
 
 
@@ -57,8 +54,24 @@ def test_a_framework_imports_no_other_framework(framework):
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-def test_a_runtime_imports_no_example(framework):
-    """A framework runtime never imports one of its examples."""
+@pytest.mark.parametrize("layer", ("runtime", "shared"))
+def test_a_framework_layer_imports_no_example(framework, layer):
+    """Runtime and shared code must be independent of the framework's examples."""
     examples = f"nemotron_voice_agent.{framework}.examples"
-    crossing = [(file, name) for file, name in imports(PACKAGE / framework / "runtime") if within(name, examples)]
+    crossing = [(file, name) for file, name in imports(PACKAGE / framework / layer) if within(name, examples)]
+    assert crossing == []
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_an_example_imports_no_sibling_example(framework):
+    """An example can import its own modules, with sibling providers loaded through the registry."""
+    examples = f"nemotron_voice_agent.{framework}.examples"
+    crossing = []
+    for folder in sorted((PACKAGE / framework / "examples").iterdir()):
+        if not folder.is_dir():
+            continue
+        own = f"{examples}.{folder.name}"
+        crossing.extend(
+            (file, name) for file, name in imports(folder) if name.startswith(f"{examples}.") and not within(name, own)
+        )
     assert crossing == []

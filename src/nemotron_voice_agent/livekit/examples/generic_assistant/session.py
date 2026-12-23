@@ -14,8 +14,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from nemotron_voice_agent.core.service_status import parse_endpoint
+from nemotron_voice_agent.livekit.shared.config import CUSTOM_FIELDS, custom_entry
 
-from .config import CUSTOM_FIELDS, custom_entry
 from .scenarios import get_scenario
 from .service_state import find_entry, voices_of
 

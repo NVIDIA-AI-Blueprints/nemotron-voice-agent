@@ -9,7 +9,7 @@ import asyncio
 import json
 from unittest.mock import patch
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerLine,
     CallerMessage,
     Cancel,
@@ -21,12 +21,12 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskUpdate,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import InputScope
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import DelegationError
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import AtBackstop
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerData
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
+from nemotron_voice_agent.core.delegation.im.input import InputScope
+from nemotron_voice_agent.core.delegation.im.results import SpeakDisplay
+from nemotron_voice_agent.core.delegation.im.session import DelegationError
+from nemotron_voice_agent.core.delegation.im.stop import AtBackstop
+from nemotron_voice_agent.core.delegation.items import WorkerData
+from nemotron_voice_agent.core.work_provenance import decode_provenance
 from tests.unit.pipecat.delegation_core.helpers import (
     MARK,
     TEXTS,
@@ -944,12 +944,13 @@ class FanInTests(IMCase):
                         return "stopped"
 
                 sibling = (WorkTarget("W2", ("W2.2",)),)
+                replacement_b = "Replacement B " + "x" * 240
                 plans = planned(
                     Start(("D1",), (TaskSpec("Initial A"), TaskSpec("Initial B"))),
                     CompleteDecision(
                         (
                             Cancel(("D2",), (WorkTarget("W1"),)),
-                            Start(("D3",), (TaskSpec("Replacement A"), TaskSpec("Replacement B " + "x" * 240))),
+                            Start(("D3",), (TaskSpec("Replacement A"), TaskSpec(replacement_b))),
                         )
                     ),
                     CompleteDecision(

@@ -7,10 +7,10 @@
 import unittest
 from dataclasses import replace
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution, Binding, TaskFact
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import WorkNote
+from nemotron_voice_agent.core.fbl_ownership import WorkOwnership
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.core.fbl_worknote import WorkNote
+from nemotron_voice_agent.core.work_provenance import Attribution, Binding, TaskFact
 from tests.unit.pipecat.frontend_backend_live.test_work_ownership import observe_header, snapshot
 
 
@@ -266,8 +266,8 @@ class WorkNoteTests(unittest.TestCase):
 
 class BranchWorkNoteTests(unittest.TestCase):
     def setUp(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import OwnerView
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Binding, OwnerState
+        from nemotron_voice_agent.core.fbl_ownership import OwnerView
+        from nemotron_voice_agent.core.work_provenance import Binding, OwnerState
         from tests.unit.pipecat.frontend_backend_live.test_work_branch_voice import shared_ownership
 
         self.Binding, self.OwnerState, self.OwnerView = Binding, OwnerState, OwnerView
@@ -275,7 +275,7 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.ownership = shared_ownership(self.note)
 
     def attr(self, branch, revision=1, owner="O3"):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import Attribution
+        from nemotron_voice_agent.core.work_provenance import Attribution
 
         return Attribution(branch, owner, revision)
 
@@ -416,8 +416,8 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.assertEqual(self.note.entries["D3"].ready, 0)
 
     def test_closed_owner_snapshots_cannot_recreate_parents_and_stay_inside_existing_window(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations import MAX_KEPT_ENDED
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
+        from nemotron_voice_agent.core.fbl_delegations import MAX_KEPT_ENDED
+        from nemotron_voice_agent.core.fbl_ownership import WorkOwnership
 
         note = WorkNote(load_prompts().cascade, tracks=True, clock=lambda: 12.0, observe=lambda *a, **kw: None)
         ownership = WorkOwnership()
@@ -453,7 +453,7 @@ class BranchWorkNoteTests(unittest.TestCase):
         self.assertEqual(self.note.branches["A"].id, "D4")
 
     def test_single_early_branch_preserves_legacy_note_offer_and_whole_handover(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
+        from nemotron_voice_agent.core.fbl_ownership import WorkOwnership
 
         def make():
             return WorkNote(load_prompts().cascade, tracks=True, clock=lambda: 12.0, observe=lambda *a, **kw: None)

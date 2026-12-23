@@ -12,9 +12,9 @@ import numpy as np
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import InputAudioRawFrame, OutputAudioRawFrame
 
+from nemotron_voice_agent.core.live.protocol import AudioFormat
+from nemotron_voice_agent.core.live.session.audio_input import SAMPLE_BYTES
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.serializer import CODECS, LiveFrameSerializer
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import AudioFormat
-from nemotron_voice_agent.pipecat.runtime.gateways.live.session.audio_input import SAMPLE_BYTES
 from tests.unit.pipecat.frontend_helpers import FakeSocket, RecordingPort
 
 AUDIO_IN_RATE = 16000

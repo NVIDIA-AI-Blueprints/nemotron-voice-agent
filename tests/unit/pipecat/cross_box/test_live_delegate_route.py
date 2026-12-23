@@ -15,13 +15,13 @@ from fastapi.testclient import TestClient
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 import nemotron_voice_agent.pipecat.runtime.server as server
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     base as providers,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import compose
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.im.input import compose
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory
 from nemotron_voice_agent.pipecat.runtime.utils import clear_service_context, set_active_services
 from tests.unit.pipecat.cascade_helpers import MENU_TOOL
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, EXAMPLE_SETTINGS, FakeChat, chunk

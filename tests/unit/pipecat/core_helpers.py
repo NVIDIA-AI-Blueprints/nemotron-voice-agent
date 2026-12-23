@@ -19,15 +19,14 @@ import yaml
 from openai import APITimeoutError
 from openai.types.chat import ChatCompletionChunk
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.source import (
+from nemotron_voice_agent.core.delegation.backend.harness.source import (
     GROUP_PACKAGES,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import message_phase
+from nemotron_voice_agent.core.delegation.backend.port import message_phase
+from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
 
 ROOT = Path(__file__).resolve().parents[3]
-PROMPTS = yaml.safe_load(
-    (ROOT / "src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/prompts.yaml").read_text(encoding="utf-8")
-)
+PROMPTS = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
 CORE_TEXTS = {name: entry["content"] for name, entry in PROMPTS["agent_prompts"]["Core"].items()}
 REGISTRY = yaml.safe_load((ROOT / "examples_registry.yaml").read_text(encoding="utf-8"))["pipecat"]
 EXAMPLE_SETTINGS = REGISTRY["examples"]["frontend-backend-live"]["config"]

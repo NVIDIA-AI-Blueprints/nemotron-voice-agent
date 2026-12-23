@@ -43,6 +43,15 @@ fieldset {
   }
 }
 
+.message-detail {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.message-task-updates:empty {
+  position: absolute;
+}
+
 .status-row:has(> .status-value--wrap) {
   gap: var(--space-3);
 }

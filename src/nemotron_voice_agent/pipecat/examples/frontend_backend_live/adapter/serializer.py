@@ -16,7 +16,7 @@ from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame
 from pipecat.serializers.base_serializer import FrameSerializer
 
 if TYPE_CHECKING:
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import PrimarySocket, SessionPort
+    from nemotron_voice_agent.core.live.ports import PrimarySocket, SessionPort
 
 # (audio, rate in, rate out, the resampler that keeps the stream's state) -> audio
 Convert = Callable[[bytes, int, int, BaseAudioResampler], Awaitable[bytes]]

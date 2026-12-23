@@ -3,7 +3,7 @@
 
 import { createContext, useContext } from "react";
 import type { Model, VoiceList } from "../api";
-import type { EventItem } from "../lib/timeline";
+import type { EventItem, TaskItem } from "../lib/timeline";
 import type { TranscriptSegment } from "./useTranscript";
 
 export type SessionPhase = "idle" | "requesting" | "connecting" | "connected";
@@ -23,6 +23,7 @@ export interface SessionState {
   disconnect: () => Promise<void>;
   /** The agent events of this session, for the conversation. */
   events: EventItem[];
+  tasks: TaskItem[];
   /** The transcription segments of the current room, kept while the conversation panel remounts. */
   segments: TranscriptSegment[];
   /** The models in use, as the agent reports them when the session starts. Null when no session is connected. */

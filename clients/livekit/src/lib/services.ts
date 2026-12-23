@@ -136,11 +136,17 @@ export function serviceDetails(slot: Slot, entry: Readonly<Partial<ServiceEntry>
   return details.filter((detail): detail is string => Boolean(detail));
 }
 
-/** Return the id of the service to use: the chosen one while it is offered, else the server default, else the first. */
-export function effectiveServiceId(chosen: string, entries: readonly ServiceEntry[], custom: readonly CustomService[]): string {
+/** Use the explicit selection, scenario default, deployment default, or first offered service. */
+export function effectiveServiceId(
+  chosen: string,
+  entries: readonly ServiceEntry[],
+  custom: readonly CustomService[],
+  scenarioDefault?: string,
+): string {
   if (chosen && (entries.some((entry) => entry.id === chosen) || custom.some((service) => service.id === chosen))) {
     return chosen;
   }
+  if (scenarioDefault && entries.some((entry) => entry.id === scenarioDefault)) return scenarioDefault;
   return entries.find((entry) => entry.default)?.id ?? entries[0]?.id ?? "";
 }
 

@@ -13,29 +13,29 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.conductors import SteerOpenWork
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp import (
+from nemotron_voice_agent.core.delegation.backend.conductors import SteerOpenWork
+from nemotron_voice_agent.core.delegation.backend.harness.acp import (
     AcpAgent,
     SessionUpdates,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.conductor import (
+from nemotron_voice_agent.core.delegation.backend.harness.conductor import (
     HarnessConductor,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.control import (
+from nemotron_voice_agent.core.delegation.backend.harness.control import (
     BorrowedControl,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     PlanUpdate,
     RefusedReply,
     ThoughtChunk,
     ToolCard,
     ToolCardEnd,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.worker import (
+from nemotron_voice_agent.core.delegation.backend.harness.worker import (
     HarnessTurnError,
     WorkerRun,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerMessage,
     CompleteDecision,
     ConductorInput,
@@ -48,7 +48,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskSpec,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+from nemotron_voice_agent.core.delegation.items import (
     WorkerData,
     WorkerDraft,
     model_items,
@@ -894,7 +894,7 @@ class UnderTheImTests(IMCase):
         await im.close()
 
     async def test_native_reprompt_learns_a_question_source_alias_without_early_delivery(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.tools import Invocation
+        from nemotron_voice_agent.core.delegation.im.tools import Invocation
 
         self.host = FakeHost(settings())
         self.client, self.runs = self.host.runtime.client, Runs(self.host)
@@ -1688,7 +1688,7 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((len(native.texts("prompt")), native.retired, native.cancels), (1, True, 1))
 
     async def test_a_refused_target_can_be_corrected_from_its_tool_output_in_the_same_native_turn(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent.render import (
+        from nemotron_voice_agent.core.delegation.backend.agent.render import (
             round_input,
         )
 

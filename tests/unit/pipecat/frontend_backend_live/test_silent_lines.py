@@ -26,6 +26,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.tests.utils import SleepFrame, run_test
 
+from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import (
     PLAYBACK_KEY,
     PlaybackOutput,
@@ -37,7 +38,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_li
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome, SpokenLines
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import RESPONSE_KEY
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Voice
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT
 from tests.unit.pipecat.frontend_helpers import CONFIG, PROMPTS, AudioSink, Port
 
 

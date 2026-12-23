@@ -35,6 +35,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_li
     SentenceSynthesisFailed,
     SilentSentences,
 )
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import DISCARD_TTS_TAIL
 from nemotron_voice_agent.pipecat.runtime.utils import (
     is_nvcf,
     load_ipa_dictionary,
@@ -85,6 +86,14 @@ class StitchedSynthesisResult(DataFrame):
 
 class PlaybackTTSService(NvidiaTTSService):
     """Keep synthesis evidence in audio order for the frontend transcript."""
+
+    async def _handle_llm_response_end(
+        self, frame: LLMFullResponseEndFrame | EndFrame, direction: FrameDirection
+    ) -> None:
+        """Discard incomplete text before Pipecat drains speech already queued."""
+        if frame.metadata.get(DISCARD_TTS_TAIL):
+            await self._text_aggregator.reset()
+        await super()._handle_llm_response_end(frame, direction)
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Forward errors and mark the affected synthesis before Pipecat queues its text."""

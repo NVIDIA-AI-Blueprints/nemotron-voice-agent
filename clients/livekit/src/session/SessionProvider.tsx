@@ -178,12 +178,13 @@ function SessionStateProvider({ session, serverUrl, children }: Readonly<{ sessi
     connect,
     disconnect,
     events: agentEvents.events,
+    tasks: agentEvents.tasks,
     segments,
     models: phase === "connected" ? agentEvents.models : null,
     voices: agentEvents.voices,
     setVoice,
   }), [phase, isLocked, ready, roomName, serverUrl, error, connect, disconnect, agentEvents.events, segments,
-    agentEvents.models, agentEvents.voices, setVoice]);
+    agentEvents.tasks, agentEvents.models, agentEvents.voices, setVoice]);
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

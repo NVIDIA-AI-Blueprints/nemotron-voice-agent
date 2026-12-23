@@ -1,6 +1,6 @@
 # Configure Prompts
 
-You can customize your voice agent's personality, behavior, and response format using system prompts. Built-in prompts are defined in example-local `prompts.yaml` files and can be switched or added at runtime through the UI. This guide applies to the Pipecat examples (`nva-pipecat`).
+You can customize your voice agent's personality, behavior, and response format using system prompts. This guide covers Pipecat prompt presets and the Frontend/Backend Live prompt catalog shared by Pipecat and LiveKit.
 
 ## Switching / Adding Prompts via the UI
 
@@ -47,7 +47,7 @@ my_custom_prompt:
 
 ## Frontend/Backend Live Prompt Catalog
 
-The **Prompts** tab shows the configured prompt sections in request order for the Talker, Writer, backend worker, and conductor when enabled. It labels where the request includes runtime context such as conversation history, work status, and tool results.
+In the Pipecat UI, the **Prompts** tab shows the configured prompt sections in request order for the Talker, Writer, backend worker, and conductor when enabled. It labels where the request includes runtime context such as conversation history, work status, and tool results.
 
 The Talker receives recent conversation, a work summary, and any caller input awaiting a routing decision, in that order. The work summary groups tasks by request and distinguishes active work from results awaiting speech.
 
@@ -55,9 +55,11 @@ Built-in presets share speaking instructions between the Talker and Writer. Put 
 
 The Writer receives caller turns and played assistant words as conversation history. Pending work, unfinished wording, and ready results appear separately. The Writer returns one plain-text reply.
 
-Before connecting, open an editable section and select **Edit**, then **Save**. Saved edits apply to new sessions for this example in the same browser. If a section appears in several calls, the edit applies to each call. Select **Reset** to restore the section’s built-in text. Edit the YAML to change the server defaults.
+In the Pipecat UI, open an editable section before connecting and select **Edit**, then **Save**. Saved edits apply to new sessions for this example in the same browser. If a section appears in several calls, the edit applies to each call. Select **Reset** to restore the section’s built-in text. Edit the YAML to change the server defaults.
 
-A `PROMPT_FILE_PATH` override supplies the full catalog. Start with the [Live prompt catalog](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/prompts.yaml) and customize its instructions. Include the required `Cascade`, `Lines`, and `Core` entries and tool schemas. Restart the server after editing Core entries or the default backend prompt.
+Both frameworks use the [shared Live prompt catalog](../../src/nemotron_voice_agent/core/fbl_prompts.yaml) by default. On Pipecat, the `prompt_catalog` key in the [example registry](../../examples_registry.yaml) sets the default for the **Prompts** tab and the runtime. On either framework, set `PROMPT_FILE_PATH` to supply a different full catalog. Include the required `Cascade`, `Lines`, and `Core` entries and tool schemas.
+
+On Pipecat and LiveKit, each new Live session loads one catalog for the Talker and Writer. Start a new session to pick up frontend prompt edits. An active session keeps its loaded catalog. Restart the Pipecat server after editing Core entries or the default backend prompt.
 
 When an older catalog defines `Cascade.json_rules` and omits `Cascade.writer_rules`, the Writer uses the built-in plain-text rule.
 
@@ -67,9 +69,9 @@ Use `{text}` in `Cascade.writer_notes.unfinished` for unplayed wording. In a cus
 
 The server checks Writer note and work summary templates when it loads the catalog. Use supported placeholders and double the braces for literal `{` or `}` characters.
 
-Custom UI prompts and explicit `session.instructions` supply the application instructions for Talker and Writer calls. Include speaking style and a short description of what to delegate, such as checking availability or changing a booking. In Responses mode, put business rules in `delegation.responses.instructions` and function schemas in `delegation.responses.tools`. Apply disclosure rules to both sides because the frontend can speak a current backend result as written if rewording fails. For session updates, refer to [Live Session Settings](use-live-gateway.md#session-settings).
+For Pipecat browser sessions, use a custom UI prompt to supply application instructions for Talker and Writer calls. For Live sessions, use `session.instructions`. Include speaking style and a short description of what to delegate, such as checking availability or changing a booking. In Responses mode, put business rules in `delegation.responses.instructions` and function schemas in `delegation.responses.tools`. Apply disclosure rules to both sides because the frontend can speak a current backend result as written if rewording fails. For session updates, refer to [Live Session Settings](use-live-gateway.md#session-settings).
 
-For the experimental `tools` talker style, keep `Cascade.tool_frame_before`, `tool_routing`, `tool_rules`, and the `tools.delegate` and `tools.wait` schemas. Reconnectable calls also need the `Cascade.attachment_note` template with its plain `{text}` placeholder. Refer to [Talker Style](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#talker-style) and [Resume a Dropped WebSocket Call](use-live-gateway.md#resume-a-dropped-websocket-call).
+On Pipecat, the experimental `tools` talker style requires `Cascade.tool_frame_before`, `tool_routing`, `tool_rules`, and the `tools.delegate` and `tools.wait` schemas. Reconnectable calls also need the `Cascade.attachment_note` template with its plain `{text}` placeholder. Refer to [Talker Style](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#talker-style) and [Resume a Dropped WebSocket Call](use-live-gateway.md#resume-a-dropped-websocket-call).
 
 ## Best Practices for Voice Prompts
 

@@ -29,6 +29,12 @@ test("each event type is checked field by field as the agent publishes it", () =
   assert.deepEqual(decodeAgentEvent(encode(error)), error);
   assert.ok(decodeAgentEvent(encode({ type: "tool_result", name: "t", ok: true, result: { a: 1 }, ms: 12.5 })));
   assert.ok(decodeAgentEvent(encode({ type: "tool_call", name: "t" })));
+  const task = {
+    type: "task_update",
+    task_id: "task-1",
+    result: { id: "item-1", kind: "display", text: "Coffee\n  Latte" },
+  };
+  assert.deepEqual(decodeAgentEvent(encode(task)), task);
 });
 
 test("a malformed event of a known type is dropped", () => {
@@ -43,6 +49,8 @@ test("a malformed event of a known type is dropped", () => {
     { type: "voice_changed", voice: "Aria" },
     { type: "error", source: "LLM", message: "x", status: "429", recoverable: true },
     { type: "agent_state", state: null },
+    { type: "task_update", task_id: "" },
+    { type: "task_update", task_id: "task-1", result: { id: "item-1", kind: "display", text: null } },
   ];
   for (const event of malformed) assert.equal(decodeAgentEvent(encode(event)), null, JSON.stringify(event));
 });

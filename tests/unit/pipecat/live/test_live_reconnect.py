@@ -13,12 +13,12 @@ from unittest import mock
 
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.events.fanout import Subscription
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveGateway, LiveSettings
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import run_primary_websocket
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError, SessionConfig
-from nemotron_voice_agent.pipecat.runtime.gateways.live.session import reconnect
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT, CALLER_EXCERPT
+from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT, CALLER_EXCERPT
+from nemotron_voice_agent.core.live.events.fanout import Subscription
+from nemotron_voice_agent.core.live.gateway import LiveGateway, LiveSettings
+from nemotron_voice_agent.core.live.gateway.websocket import run_primary_websocket
+from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
+from nemotron_voice_agent.core.live.session import reconnect
 from tests.unit.pipecat.delegation_core.helpers import ask
 from tests.unit.pipecat.live_helpers import FakeAdapter, FakeWebSocket, Stream, response
 
@@ -129,7 +129,7 @@ class ReconnectTests(ReconnectCase):
     async def test_journal_overflow_closes_for_capacity_without_relaying_the_unrecorded_result(self):
         socket, _ = await self.start()
         stream = Stream(response("too-much", ANSWER))
-        with mock.patch("nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention.MAX_ITEMS", 2):
+        with mock.patch("nemotron_voice_agent.core.live.server_delegation.retention.MAX_ITEMS", 2):
             await self.delegate(stream)
             closed = await socket.wait_for("session.closed")
         self.assertEqual(closed["reason"], "rate_limit_exceeded")
@@ -149,7 +149,7 @@ class ReconnectTests(ReconnectCase):
                 await release.wait()
 
         with (
-            mock.patch("nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention.MAX_ITEMS", 3),
+            mock.patch("nemotron_voice_agent.core.live.server_delegation.retention.MAX_ITEMS", 3),
             mock.patch.object(self.session.fanout, "wait_for_room", pace_app_call),
         ):
             await self.delegate(response("with-app-call", CALL))
@@ -515,7 +515,7 @@ class ReconnectTests(ReconnectCase):
             self.assertEqual(next_resume["reconnect"]["generation"], 3)
 
     async def test_a_failed_new_frontend_does_not_extend_the_original_deadline(self):
-        from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import PrimarySocketView
+        from nemotron_voice_agent.core.live.gateway.websocket import PrimarySocketView
 
         for fence_fails in (False, True):
             with self.subTest(fence_fails=fence_fails):
@@ -581,16 +581,12 @@ class ReconnectTests(ReconnectCase):
         await self.drop(socket)
         lease = self.session.reconnect
         await self.resume(authority)
-        with mock.patch(
-            "nemotron_voice_agent.pipecat.runtime.gateways.live.session.reconnect.asyncio.sleep", new=mock.AsyncMock()
-        ):
+        with mock.patch("nemotron_voice_agent.core.live.session.reconnect.asyncio.sleep", new=mock.AsyncMock()):
             await lease._expire(1)
         self.assertEqual(self.session.status, "active")
         await lease.lost()
         lease.deadline = time.monotonic() - 1
-        with mock.patch(
-            "nemotron_voice_agent.pipecat.runtime.gateways.live.session.reconnect.asyncio.sleep", new=mock.AsyncMock()
-        ):
+        with mock.patch("nemotron_voice_agent.core.live.session.reconnect.asyncio.sleep", new=mock.AsyncMock()):
             await lease._expire(2)
         self.assertEqual((self.session.status, self.gateway.resume_leases), ("closed", {}))
 
@@ -691,7 +687,7 @@ class ReconnectTests(ReconnectCase):
         self.assertNotIn(authority["token"], str(self.session.snapshot()))
         self.assertNotIn(authority["token"], str(await self.session.history()))
         await self.drop(socket)
-        from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import PrimarySocketView
+        from nemotron_voice_agent.core.live.gateway.websocket import PrimarySocketView
 
         candidate = PrimarySocketView(FakeWebSocket(), self.session.config.audio.format)
         with self.assertRaises(ProtocolError) as refused:

@@ -14,21 +14,21 @@ from unittest.mock import patch
 
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp import (
     AcpAgent,
     AcpClient,
     SessionUpdates,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.agent import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.agent import (
     close_session,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.hermes import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.hermes import (
     HermesAgent,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.permissions import (
+from nemotron_voice_agent.core.delegation.backend.harness.permissions import (
     Reject,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     McpServer,
     MessageChunk,
     PlanUpdate,
@@ -38,7 +38,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     ToolCardEnd,
     UserText,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.worker import WorkerRun
+from nemotron_voice_agent.core.delegation.backend.harness.worker import WorkerRun
 from tests.unit.pipecat.delegation_core.harness.doubles import (
     FakeHost,
     FakeTaskContext,

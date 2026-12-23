@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from loguru import logger
 
+from nemotron_voice_agent.core.fbl_prompts import Prompts
+from nemotron_voice_agent.core.fbl_requests import PromptPart
+from nemotron_voice_agent.core.live.protocol import SessionConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.pipeline_host import PipelineHost
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.readiness import EndpointReadiness
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment import (
@@ -30,29 +33,26 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services 
     speech_server,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns import SmartTurn
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import Prompts, load_prompts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     LLM_SERVICES,
     RESPONSE_FORMATS,
     JsonSchema,
-    PromptPart,
     RoutingFormat,
     TalkerChat,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import Voice
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.voice import resolve_realtime_tts_voice
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import PIPELINE_AUDIO_IN_SAMPLE_RATE
 from nemotron_voice_agent.pipecat.shared.prewarm import get_tts_config
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.delegation_contract import DelegationPort
+    from nemotron_voice_agent.core.live.ports import MediaConnection, SessionPort
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.contract import (
         ServiceCatalog,
         ServiceReadiness,
     )
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import Frontend
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import MediaConnection, SessionPort
-    from nemotron_voice_agent.pipecat.shared.delegation_contract import DelegationPort
 
 LIVE_AUDIO_IN_RATE = PIPELINE_AUDIO_IN_SAMPLE_RATE
 
@@ -99,13 +99,19 @@ class CascadeAdapterSettings:
     message_text: Callable[[dict], str]
 
     @classmethod
-    def parse(cls, block: Mapping[str, Any], *, pick: Callable[..., Any], message_text: Callable[[dict], str]) -> Self:
+    def parse(
+        cls,
+        block: Mapping[str, Any],
+        *,
+        pick: Callable[..., Any],
+        message_text: Callable[[dict], str],
+        prompts: Prompts,
+    ) -> Self:
         """Validate the ``frontend.cascade`` block and pick each name it gives, so a bad value fails the root's read."""
         live = LiveConfig.model_validate(block)
         talkers = partial(pick, LLM_SERVICES, kind="talker_style")
         for style in live.talker_style.values():
             talkers(style)
-        prompts = load_prompts()
         prompts.text("Talker", live.prompt)
         return cls(
             live=live,
@@ -160,10 +166,10 @@ class CascadeAdapter(PipelineHost):
         connection: MediaConnection | None,
         settings: CascadeAdapterSettings,
         catalog: ServiceCatalog,
+        prompts: Prompts,
     ) -> CascadeAdapter:
         """Build one session's adapter: its talker, instructions and speech services, with a custom voice checked."""
         live = settings.live
-        prompts = load_prompts()
         voice, tts_entry = session.audio.output.voice, catalog.service("tts")
         overrides = {"tts_voice_id": listed_voice(voice["id"], tts_entry)} if isinstance(voice, dict) else {}
         endpoint = catalog.model(live.slot, overrides)

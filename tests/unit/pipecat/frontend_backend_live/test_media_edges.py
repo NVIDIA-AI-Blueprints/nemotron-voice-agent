@@ -37,6 +37,7 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketTransport,
 )
 
+from nemotron_voice_agent.core.live.protocol import AudioFormat
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import LIVE_AUDIO_IN_RATE
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.bridge import (
     LiveInputGate,
@@ -47,7 +48,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.seriali
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.output import playback_output
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.preroll import SpeechPreroll
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import AudioWriteGap, PlaybackOutput
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import AudioFormat
 from nemotron_voice_agent.pipecat.shared import audio_recorder
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import WEBRTC_AUDIO_OUT_SAMPLE_RATE
 from tests.unit.pipecat.frontend_helpers import (

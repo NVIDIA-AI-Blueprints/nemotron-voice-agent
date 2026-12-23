@@ -10,16 +10,17 @@ import unittest
 from copy import deepcopy
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import (
+from nemotron_voice_agent.core.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
+from nemotron_voice_agent.core.live.protocol import ProtocolError
+from nemotron_voice_agent.core.live.server_delegation.passthrough import (
     BackendEventRelay,
     ClientRoutes,
     ServerDelegation,
     sanitize_response_event,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention import DUPLICATE, DeliveryMailbox
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.sender import Request
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_STATUS_EVENT, WORK_STATUS_REVISION
+from nemotron_voice_agent.core.live.server_delegation.retention import DUPLICATE, DeliveryMailbox
+from nemotron_voice_agent.core.live.server_delegation.sender import Request
+from nemotron_voice_agent.core.work_provenance import Attribution, Binding, OwnerState, Provenance, encode_provenance
 from tests.unit.pipecat.live_helpers import Stream, response
 
 PRIVATE = "_nva_work"
@@ -182,8 +183,48 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JournalTests(unittest.TestCase):
+    def test_snapshot_retains_a_committed_receipt_alongside_the_final_answer(self):
+        mailbox = DeliveryMailbox()
+        receipt = {
+            **ANSWER,
+            "id": "receipt",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Order B B 42 was placed."}],
+        }
+        progress = {**receipt, "id": "progress"}
+        malformed = {**receipt, "id": "unknown"}
+        _, progress_event, malformed_event, receipt_event, answer_event = response(
+            "response-1", progress, malformed, receipt, ANSWER, end=None
+        )
+        receipt_event[PRIVATE] = encode_provenance(
+            Provenance(
+                "conversation",
+                "response-1",
+                "canonical-owner",
+                0,
+                (Binding("branch", "canonical-owner", 0),),
+                OwnerState(("branch",), pending=True),
+                Attribution("branch", "canonical-owner", 0, committed=True),
+            )
+        )
+        malformed_event[PRIVATE] = {"item_attribution": {"committed": True}}
+        mailbox.record("transport", progress_event, response_id="response-1")
+        mailbox.record("transport", malformed_event, response_id="response-1")
+        mailbox.record("transport", receipt_event, response_id="response-1").forwarded = True
+        mailbox.record("transport", answer_event, response_id="response-1")
+        self.assertEqual(
+            mailbox.snapshot(),
+            {
+                "results": [
+                    {"id": "receipt", "text": "Order B B 42 was placed.", "presentation": "uncertain"},
+                    {"id": "answer-b", "text": "The second result is ready.", "presentation": "never_forwarded"},
+                ],
+                "unclear_calls": [],
+            },
+        )
+
     def test_status_eviction_compacts_only_an_adjacent_matching_submission(self):
-        retention = "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention"
+        retention = "nemotron_voice_agent.core.live.server_delegation.retention"
         for separated in (False, True):
             with self.subTest(separated=separated), mock.patch(f"{retention}.MAX_ITEMS", 2 + separated):
                 mailbox = DeliveryMailbox()
@@ -200,7 +241,7 @@ class JournalTests(unittest.TestCase):
         completed = tagged(response("response-1", ANSWER))[-1]
         completed[WORK_STATUS_REVISION] = 3
         self.assertNotIn(WORK_STATUS_REVISION, sanitize_response_event(completed))
-        retention = "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention"
+        retention = "nemotron_voice_agent.core.live.server_delegation.retention"
         with mock.patch(f"{retention}.MAX_ITEMS", 1):
             mailbox.record("transport", queued)
             prior_bytes = mailbox.bytes
@@ -232,9 +273,7 @@ class JournalTests(unittest.TestCase):
         size = len(json.dumps(raw, ensure_ascii=False).encode())
         mailbox = DeliveryMailbox()
         with (
-            mock.patch(
-                "nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.retention.MAX_BYTES", size - 1
-            ),
+            mock.patch("nemotron_voice_agent.core.live.server_delegation.retention.MAX_BYTES", size - 1),
             self.assertRaises(ProtocolError),
         ):
             mailbox.record("transport", raw)

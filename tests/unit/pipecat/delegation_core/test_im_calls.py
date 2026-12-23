@@ -8,7 +8,7 @@
 import asyncio
 import json
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerMessage,
     Cancel,
     Start,
@@ -16,12 +16,12 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     TaskSpec,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import (
+from nemotron_voice_agent.core.delegation.im.results import SpeakDisplay
+from nemotron_voice_agent.core.delegation.im.session import (
     FUNCTION_CALL_OUTPUTS_REQUIRED,
     DelegationError,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import decode_provenance
+from nemotron_voice_agent.core.work_provenance import decode_provenance
 from tests.unit.pipecat.core_helpers import load
 from tests.unit.pipecat.delegation_core.helpers import (
     MARK,
@@ -1104,7 +1104,10 @@ class OpenCallTests(IMCase):
             event for event in second if event["type"] == "response.output_item.done" and "Menu." in texts([event])
         )
         self.assertEqual(decode_provenance(result).item_attribution.owner_ref, "D2")
-        assert (first[-1]["type"], texts(second)) == ("response.completed", [TEXTS.stop_confirmed_line, "Menu."])
+        assert (first[-1]["type"], texts(second)) == (
+            "response.completed",
+            [TEXTS.stop_confirmed_line, "Menu."],
+        )
 
     async def test_a_stopped_tasks_held_call_ends_with_the_next_app_call(self):
         parked = asyncio.Event()

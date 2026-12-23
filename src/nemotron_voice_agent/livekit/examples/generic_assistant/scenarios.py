@@ -12,13 +12,19 @@ without the agent environment.
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable
-from dataclasses import dataclass, field
+import os
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
+from functools import cache
+from importlib import import_module
 from pathlib import Path
 from typing import Literal
 
 import yaml
+
+from nemotron_voice_agent.core.registry import framework_section
+from nemotron_voice_agent.livekit.runtime.credentials import truthy
+from nemotron_voice_agent.livekit.shared.scenario import Scenario
 
 from . import tools as shared
 
@@ -316,20 +322,6 @@ def _bank_tools() -> list[Callable]:
 # ---------------------------------------------------------------- registry
 
 
-@dataclass(frozen=True)
-class Scenario:
-    """One use case: its prompt text, UI text, and a factory for its tools."""
-
-    id: str
-    name: str
-    description: str
-    instructions: str
-    greeting: str  # instruction for the opening line
-    greeting_text: str | None  # optional exact opening line; spoken as written, so the model is not called
-    examples: tuple[str, ...]
-    make_tools: Callable[[], list[Callable]] = field(repr=False)
-
-
 # Scenario id -> (prompt key in prompts.yaml, tool factory). A factory builds fresh demo state for each session.
 USE_CASES: dict[str, tuple[str, Callable[[], list[Callable]]]] = {
     "generic": ("generic_assistant", lambda: [get_current_datetime, get_weather]),
@@ -365,13 +357,48 @@ def load_scenarios(prompts_file: Path = PROMPTS_FILE) -> dict[str, Scenario]:
 SCENARIOS = load_scenarios()
 
 
+@cache
+def _room_scenario_registry() -> dict:
+    return framework_section("livekit")["examples"]["generic-assistant"].get("room_scenarios", {})
+
+
+def _registered_scenario(scenario_id: str, provider: str) -> Scenario:
+    module, _, name = provider.partition(":")
+    if not module or not name:
+        raise ValueError(f"Room scenario {scenario_id!r} requires a 'module:provider' reference")
+    factory = getattr(import_module(module), name, None)
+    if not callable(factory):
+        raise ValueError(f"Room scenario {scenario_id!r} provider is not callable: {provider!r}")
+    scenario = factory()
+    if not isinstance(scenario, Scenario) or scenario.id != scenario_id:
+        raise ValueError(f"Room scenario {scenario_id!r} provider must return its matching Scenario")
+    return scenario
+
+
+def _enabled_scenario_providers() -> dict[str, str]:
+    return {
+        scenario_id: entry["provider"]
+        for scenario_id, entry in _room_scenario_registry().items()
+        if scenario_id not in SCENARIOS and truthy(os.getenv(entry["enabled_env"]))
+    }
+
+
+def available_scenarios() -> dict[str, Scenario]:
+    """Return the standard and enabled registry room scenarios."""
+    return SCENARIOS | {
+        scenario_id: _registered_scenario(scenario_id, provider)
+        for scenario_id, provider in _enabled_scenario_providers().items()
+    }
+
+
 def get_scenario(scenario_id: object) -> Scenario:
     """Return the requested scenario, or the default when the id is missing or unknown."""
-    return (
-        SCENARIOS.get(scenario_id, SCENARIOS[DEFAULT_SCENARIO])
-        if isinstance(scenario_id, str)
-        else SCENARIOS[DEFAULT_SCENARIO]
-    )
+    if isinstance(scenario_id, str):
+        if scenario_id in SCENARIOS:
+            return SCENARIOS[scenario_id]
+        if provider := _enabled_scenario_providers().get(scenario_id):
+            return _registered_scenario(scenario_id, provider)
+    return SCENARIOS[DEFAULT_SCENARIO]
 
 
 def custom_scenario(instructions: str) -> Scenario:
@@ -389,9 +416,11 @@ def custom_scenario(instructions: str) -> Scenario:
     )
 
 
-def scenario_tools() -> dict[str, Callable]:
-    """Return every tool that a use case offers, by name, in use-case order."""
-    return {fn.__name__: fn for s in SCENARIOS.values() for fn in s.make_tools()}
+def scenario_tools(scenarios: Iterable[Scenario] | None = None) -> dict[str, Callable]:
+    """Return every native LiveKit tool, by name, in scenario order."""
+    if scenarios is None:
+        scenarios = available_scenarios().values()
+    return {fn.__name__: fn for scenario in scenarios for fn in scenario.make_tools()}
 
 
 def scenario_catalog() -> list[dict]:
@@ -403,8 +432,9 @@ def scenario_catalog() -> list[dict]:
             "description": s.description,
             "examples": list(s.examples),
             "content": s.instructions,
-            "tools": [fn.__name__ for fn in s.make_tools()],
+            "tools": s.tool_names(),
             "default": s.id == DEFAULT_SCENARIO,
+            **({"llm_defaults": dict(s.llm_defaults)} if s.llm_defaults and not os.getenv("LLM_SERVICE") else {}),
         }
-        for s in SCENARIOS.values()
+        for s in available_scenarios().values()
     ]

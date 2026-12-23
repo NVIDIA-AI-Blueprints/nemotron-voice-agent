@@ -6,7 +6,7 @@ The Pipecat server runs the same pipeline for the Bluebird Cafe UI bot and Live 
 
 Open the repository UI to ask about the cafe menu, update a cart, or place an order. Each task card in the **Conversation** tab tracks one delegated request and shows the status of any jobs that request starts. If routing fails without assigning any jobs, the card's **Stage** field shows **Couldn't start**. The **Backend tools** section of the **Tools** tab lists the functions configured for the browser example. To connect your own app over WebRTC or WebSocket and supply its prompts and tools, follow the [Live Gateway guide](../../../../../docs/how-to/use-live-gateway.md).
 
-Ask to place an order to start checkout. Your request can serve as approval after you hear the contents and total of the unchanged cart. When approval is still needed, the checkout preview plays in its own reply and the assistant waits for your answer. The checkout tool checks that the completed reply contains each distinct menu item name and the total in dollars and cents. The assistant interprets approval of quantities and options. A preview supersedes earlier cart views. Cart changes invalidate earlier summaries. The café demo keeps orders in memory.
+Say “Place my order” to submit your current cart in one step. A successful checkout returns the order number, total, and estimated wait time. If you speak before the receipt plays, it stays queued for playback. The café demo keeps orders in memory.
 
 ## Default Models
 
@@ -19,6 +19,8 @@ Ask to place an order to start checkout. Your request can serve as approval afte
 | Single GPU | Nemotron Speech Streaming English 0.6B through NeMo-Speech.cpp | Nemotron 3.5 Lightning 30B A3B through vLLM | Nemotron 3.5 Lightning 30B A3B through vLLM with reasoning | Magpie TTS Multilingual through NeMo-Speech.cpp |
 
 The talker uses the `llm` slot, and the backend uses `thinker-llm`. Each uses the first catalog entry available for the active recipe. The Server recipe can use Lightning for the backend when Super VL is unavailable. Restart the app to refresh the Live session catalog after changing models.
+
+By default, the Talker and Writer use the frontend model provider's output limit. To set a limit for both, set **Max Tokens** on the frontend model's **Services** card or configure `max_tokens` for that model under `settings.llm` in the example's registry entry.
 
 ## Running the Example
 
@@ -63,7 +65,7 @@ Edit the `config` block of the `pipecat.examples.frontend-backend-live` entry in
 | Block | What It Controls |
 | --- | --- |
 | `frontend.cascade` | Talker model slot, [routing format](#talker-style), and [turn and speech settings](#turns-and-interruptions). Refer to the [frontend settings](config_manager/schema.py). |
-| `core` | Backend adapter, model slot, and delegation behavior. Refer to [Choose a Backend Adapter](#choose-a-backend-adapter) and the [Core settings](delegation_core/config.py). |
+| `core` | Backend adapter, model slot, and delegation behavior. Refer to [Choose a Backend Adapter](#choose-a-backend-adapter) and the [Core settings](../../../core/delegation/config.py). |
 | `ui_bot` | The cafe's channel and overrides for its backend prompt and tools. The shipped `ui_bot.core` selects `llm` for the UI. |
 
 For credentials and backend endpoint APIs, refer to [Configure Services](../../../../../docs/how-to/configure-services.md#frontendbackend-live-backend-endpoints).
@@ -78,7 +80,7 @@ For Live API sessions, set `config.core.backend.adapter` to one of the following
 | `llm-agent` | Runs backend model workers. A conductor routes requests when more than one worker is enabled. | `core.backend.llm-agent.max_running` (3 by default) |
 | `harness` | Runs workers and, for parallel work, a conductor through an Agent Client Protocol (ACP) agent such as Hermes. | `core.backend.harness.max_running` (3 by default) |
 
-Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](delegation_core/README.md).
+Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](../../../core/delegation/README.md).
 
 Set `core.backend.llm-agent.conductor.strict_tool_arguments` to `true` if your Chat Completions endpoint supports strict function arguments and accepts the `submit_decision` schema. The default is `false`.
 
@@ -94,7 +96,7 @@ The Talker handles requests to stop speaking and delegates requests to stop, pau
 
 If you ask for time, speech pauses while backend work continues. The assistant can check in once after 20 s. Set `frontend.cascade.speech.pause_check_in_seconds` to change the delay or to `null` to disable the check-in.
 
-The Writer can present ready results while other work continues. If you interrupt, the assistant handles your new request before resuming any unfinished reply that still applies. When the backend accepts an update to the same work, the frontend holds earlier unplayed replies for that work. The Writer can refer to the earlier wording when it presents the updated result.
+The Writer can start speaking an eligible backend answer while the model generates the rest. If an interruption leaves no words recorded as played, the frontend can use the original backend result after your next input. If generation ends early after words are recorded, the frontend keeps those words and holds the original result until your next input. If you interrupt after generation completes, the assistant handles your new request before resuming unplayed wording that still applies. When the backend accepts an update to the same work, the frontend holds earlier unplayed replies for that work. The Writer can refer to the earlier wording when it presents the updated result.
 
 Set `frontend.cascade.tts_preroll_ms` to buffer generated audio before playback starts. The default is 0 ms.
 
@@ -104,7 +106,7 @@ The frontend can speak a progress update when the backend sends a new progress n
 
 ### Prompts
 
-[`prompts.yaml`](prompts.yaml) contains the `cafe` preset for the UI and the Live defaults under `agent_prompts`. To adapt the UI bot to another domain, update its talker prompt and greeting, `ui_bot.channel`, and the prompt and tools in `ui_bot.core.backend`. For Live prompt overrides, refer to [Frontend/Backend Live Prompt Catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
+The shared [`fbl_prompts.yaml`](../../../core/fbl_prompts.yaml) catalog contains the `cafe` preset for the UI and the Live defaults under `agent_prompts`. To adapt the UI bot to another domain, update its talker prompt and greeting, `ui_bot.channel`, and the prompt and tools in `ui_bot.core.backend`. For Live prompt overrides, refer to [Frontend/Backend Live Prompt Catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
 
 ## Customization
 
@@ -112,6 +114,6 @@ The frontend can speak a progress update when the backend sends a new progress n
 | --- | --- |
 | [`pipeline.py`](pipeline.py) and [`factory.py`](factory.py) | Entry points for the UI bot and Live sessions |
 | [`frontend.py`](frontend.py) | Shared Pipecat pipeline builder |
-| [`delegation_core/`](delegation_core/README.md) | Work routing, tool authorization, and backend adapters |
+| [Delegation Core](../../../core/delegation/README.md) | Work routing, tool authorization, and backend adapters |
 
 For deployment and connection issues, refer to [Frontend/Backend Live Troubleshooting](../../../../../docs/06-troubleshooting.md#frontendbackend-live).

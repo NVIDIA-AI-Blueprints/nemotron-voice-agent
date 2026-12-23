@@ -62,6 +62,7 @@ class Line:
     handoff_request: tuple[tuple[int, str], ...] = field(default=(), kw_only=True)
     confirmed_items: frozenset[Any] = field(default_factory=frozenset, kw_only=True)
     streaming: bool = field(default=False, kw_only=True)
+    writer_turn: int | None = field(default=None, kw_only=True)
     audio_complete: bool = field(default=False, init=False)
     _audio_prefix_end: int | None = field(default=None, init=False)
 
@@ -75,6 +76,8 @@ class Line:
     @property
     def fully_played(self) -> bool:
         """Whether all the words of the line played."""
+        if self.writer_turn is not None:
+            return False
         if self.audio_complete and self.outcome in (None, Outcome.HEARD):
             return True
         return self.outcome is Outcome.HEARD and self.heard.split() == self.text.split()
@@ -380,6 +383,8 @@ class SpokenLines:
     def presentation(self, line: Line) -> dict:
         """Record the words that played and identify individually attributable publications."""
         blended = {item for _, items in line.item_ends if len(items) > 1 for item in items}
+        if line.writer_turn is not None and len(line.items) > 1:
+            blended.update(line.items)
         results = []
         for item in line.items:
             if not hasattr(item, "said") or item in blended:
@@ -538,6 +543,8 @@ class SpokenLines:
 
     def _settle(self, line: Line, outcome: Outcome, *, audio_exhausted: bool = False) -> None:
         self.lines.pop(line.number, None)
+        if outcome is Outcome.HEARD and line.writer_turn is not None:
+            outcome = Outcome.CUT
         line.outcome = outcome
         if line not in self.presentations:
             self.presentations.append(line)

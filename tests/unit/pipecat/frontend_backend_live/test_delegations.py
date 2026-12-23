@@ -10,10 +10,10 @@ import unittest
 from collections import Counter
 from functools import partial
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations import DelegationReader
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.worknote import WorkNote
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.fbl_delegations import DelegationReader
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.core.fbl_worknote import WorkNote
 from tests.unit.pipecat.core_helpers import load, official_events
 
 LOADED = load_prompts()
@@ -290,7 +290,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
 
 class HandoverTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_request_holds_replay_privately_before_a_delayed_first_response(self):
-        from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation
+        from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
         from tests.unit.pipecat.live_helpers import FakeAdapter, Stream
 
         old_end, new_first, new_end = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -470,10 +470,10 @@ class HandoverTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reading.notices(), [])
 
     async def test_real_multi_source_clarification_is_one_result_in_both_stream_orders(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+        from nemotron_voice_agent.core.delegation.backend.port import (
             CallerMessage,
         )
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.session import IMSession
+        from nemotron_voice_agent.core.delegation.im.session import IMSession
         from tests.unit.pipecat.delegation_core.helpers import (
             CORE_SETTINGS,
             DEFAULTS,
