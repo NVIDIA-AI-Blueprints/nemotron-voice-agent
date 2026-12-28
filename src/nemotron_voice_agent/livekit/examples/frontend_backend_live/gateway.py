@@ -12,16 +12,18 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI
 
+from nemotron_voice_agent.core.delegation.app import configured_conversation_model, describe_backend_models
 from nemotron_voice_agent.core.fbl_prompts import load_prompts
 from nemotron_voice_agent.core.live.gateway import LiveSettings
 from nemotron_voice_agent.core.live.gateway.websocket import MAX_EVENT_BYTES
 from nemotron_voice_agent.core.live.mount import mount_live
 from nemotron_voice_agent.core.live.ports import SessionParts
 from nemotron_voice_agent.core.live.protocol import SessionConfig
+from nemotron_voice_agent.core.live.server_delegation.responses_client import require_conversation_model
 from nemotron_voice_agent.livekit.shared.config import load_config
 
 from .adapter import LiveAdapter
-from .backend import backend_models, create_core, example_config, frontend_settings
+from .backend import backend_models, core_settings, create_core, example_config, frontend_settings
 from .peer import LivePeer
 
 
@@ -31,10 +33,14 @@ def create_app(settings: LiveSettings | None = None) -> FastAPI:
     settings = settings or LiveSettings.from_env(example.get("live"))
     if not settings.api_token:
         raise ValueError("Set LIVE_API_TOKEN before starting the LiveKit Live API.")
+    core_config = core_settings()
+    fixed_model = configured_conversation_model(core_config.backend)
     models = load_config(services=example["services"], llm_defaults=example.get("llm_defaults"))
-    presentation = frontend_settings()
+    presentation = frontend_settings(delegation=core_config.delegation)
 
     async def factory(config: SessionConfig, transport: str, ice_servers: list[dict] | None) -> SessionParts:
+        if config.delegation.responses is not None:
+            require_conversation_model(config.delegation.responses, fixed_model)
         prompts = await asyncio.to_thread(load_prompts)
         instructions = (config.instructions or "").strip() or prompts.text("Talker", "generic")
         peer = LivePeer(ice_servers or []) if transport == "webrtc" else None
@@ -46,7 +52,7 @@ def create_app(settings: LiveSettings | None = None) -> FastAPI:
             "example": "frontend-backend-live",
             "framework": "livekit",
             "frontend": {"adapter": "livekit", "model": models.llm_model, "prompt": "generic"},
-            "backend_models": backend_models(models.recipe),
+            **describe_backend_models(backend_models(models.recipe), fixed_model),
             "reconnect": {"transports": []},
         }
 

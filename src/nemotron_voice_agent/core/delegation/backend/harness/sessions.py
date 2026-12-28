@@ -18,7 +18,7 @@ from loguru import logger
 from . import usage
 from .bridge import WorkerDoor
 from .protocol import Mailbox, SessionEvent, Wake
-from .runtime import give_back
+from .runtime import give_back, retire_opening
 
 if TYPE_CHECKING:
     from nemotron_voice_agent.core.delegation.backend.port import (
@@ -128,6 +128,7 @@ class WorkerSession:
         self._served: list[str] = []
         self.usage: Mapping[str, Any] | None = None
         self._opening: asyncio.Future[None] | None = None
+        self._startup_cleanup: asyncio.Future[bool] | None = None
         self._releasing = False
 
     def wake(self) -> None:
@@ -185,22 +186,23 @@ class WorkerSession:
                 ),
             )
             server, session = host.bridge.open(door), None
+            folder = None
             try:
                 folder = runtime.session_folder(f"{self._execution_ref}-{name}")
                 blocks = settings.agent.prepare(folder, instructions)
                 session = await runtime.client.new_session(folder, server, mailbox, role="worker")
-                listed = await self._listed(door)
+                listed = not session.capabilities.lists_tools_before_prompt or await self._listed(door)
             except BaseException:
-                if session is not None:
-                    session.retire()
                 host.bridge.close(door, task.texts.stopped_output)
+                self._startup_cleanup = retire_opening(runtime, folder, session)
                 raise
             if listed and not self._releasing:
                 break
-            session.retire()
             host.bridge.close(door, task.texts.stopped_output)
             if self._releasing:
+                self._startup_cleanup = retire_opening(runtime, folder, session)
                 return None
+            session.retire()
             logger.warning(f"harness.session_not_ready task={task.task_id} server={name} attempt={attempt}")
         else:
             raise RuntimeError("The agent did not list the session's tools: its MCP connection to the bridge failed")
@@ -297,7 +299,11 @@ class WorkerSession:
         pending = list(self.door.pending_calls) if self.door is not None else []
         if cancellation is not None:
             pending.append(cancellation)
-        retirement.finish(give_back(runtime, self.session, pending_calls=pending), runtime=runtime, finalize=finalize)
+        retirement.finish(
+            give_back(runtime, self.session, pending_calls=pending, startup_cleanup=self._startup_cleanup),
+            runtime=runtime,
+            finalize=finalize,
+        )
 
     def detach_for_pool(self, task: TaskContext, shown: list[tuple]) -> KeptSession | None:
         """Surrender the runtime place once the native session and door are idle."""

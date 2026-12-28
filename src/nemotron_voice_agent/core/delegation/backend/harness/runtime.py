@@ -8,12 +8,21 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from loguru import logger
 
-from .protocol import CancelDispatch, HarnessClient, HarnessSession, NativeCleanup, Role, Runtime, RuntimeLaunch
+from .protocol import (
+    CancelDispatch,
+    DeferredStartupClient,
+    HarnessClient,
+    HarnessSession,
+    NativeCleanup,
+    Role,
+    Runtime,
+    RuntimeLaunch,
+)
 from .settings import HarnessSettings
 from .workdir import NATIVE_OWNER, WorkFolder
 
@@ -23,9 +32,33 @@ _CANCELS: set[asyncio.Future] = set()
 _CLEANUPS: set[asyncio.Task] = set()
 
 
-def _cleanup(client: HarnessClient, folder: WorkFolder, *, close_error: BaseException | None = None) -> asyncio.Task:
+def _cleanup(
+    client: HarnessClient,
+    folder: WorkFolder,
+    *,
+    close_error: BaseException | None = None,
+    report: Callable[[NativeCleanup], None] | None = None,
+) -> asyncio.Task[NativeCleanup]:
     if close_error is not None and not (folder.path / NATIVE_OWNER).exists():
         folder.protect_native_owner()
+
+    def settle(receipt: NativeCleanup) -> None:
+        if receipt.confirmed and receipt.workspace_safe:
+            folder.remove()
+        elif receipt.completion is None:
+            folder.quarantine()
+            logger.info(
+                f"harness.workspace_quarantined folder={folder.path} scope={receipt.scope} "
+                f"confirmed={receipt.confirmed} workspace_safe={receipt.workspace_safe}"
+            )
+        if report is not None:
+            report(receipt)
+
+    def settle_later(initial: NativeCleanup, done: asyncio.Future[NativeCleanup]) -> None:
+        if done.cancelled() or done.exception() is not None:
+            settle(NativeCleanup(initial.scope, False, False))
+        else:
+            settle(done.result())
 
     async def finish() -> NativeCleanup:
         try:
@@ -34,14 +67,10 @@ def _cleanup(client: HarnessClient, folder: WorkFolder, *, close_error: BaseExce
             folder.quarantine()
             logger.error(f"harness.native_cleanup_unconfirmed folder={folder.path} error_type={type(error).__name__}")
             raise
-        if receipt.confirmed and receipt.workspace_safe:
-            folder.remove()
-        else:
-            folder.quarantine()
-            logger.info(
-                f"harness.workspace_quarantined folder={folder.path} scope={receipt.scope} "
-                f"confirmed={receipt.confirmed} workspace_safe={receipt.workspace_safe}"
-            )
+        settle(receipt)
+        if receipt.completion is not None:
+            # The work folder and its lock remain owned until the exact native cleanup finishes.
+            receipt.completion.add_done_callback(lambda done: settle_later(receipt, done))
         return receipt
 
     task = asyncio.create_task(finish(), name="harness-runtime-cleanup")
@@ -51,12 +80,27 @@ def _cleanup(client: HarnessClient, folder: WorkFolder, *, close_error: BaseExce
     return task
 
 
+def retire_opening(
+    runtime: Runtime, folder: Path | None, session: HarnessSession | None
+) -> asyncio.Future[bool] | None:
+    """Retire an unclaimed session and return any deferred startup cleanup proof."""
+    if folder is not None and isinstance(runtime.client, DeferredStartupClient):
+        return runtime.client.retire_opening(folder, session)
+    if session is not None:
+        session.retire()
+    return None
+
+
 def give_back(
-    runtime: Runtime, session: HarnessSession | None, *, pending_calls: Sequence[asyncio.Future] = ()
+    runtime: Runtime,
+    session: HarnessSession | None,
+    *,
+    pending_calls: Sequence[asyncio.Future] = (),
+    startup_cleanup: asyncio.Future[bool] | None = None,
 ) -> asyncio.Future[bool]:
     """Return physical capacity only after the retired native invocation and its admitted bridge calls settle."""
     pending = tuple(call for call in pending_calls if not call.done())
-    if not pending and (session is None or session.quiescent):
+    if startup_cleanup is None and not pending and (session is None or session.quiescent):
         runtime.leave()
         receipt: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         receipt.set_result(True)
@@ -65,6 +109,10 @@ def give_back(
     async def release() -> bool:
         if pending:
             await asyncio.gather(*(asyncio.shield(call) for call in pending), return_exceptions=True)
+        if startup_cleanup is not None:
+            (result,) = await asyncio.gather(asyncio.shield(startup_cleanup), return_exceptions=True)
+            if result is not True:
+                return False
         if session is not None:
             try:
                 await session.idle()
@@ -103,7 +151,7 @@ class RuntimeProcess:
         # Sessions holding one of its turns, also while they wait for the app, when their task holds no IM slot.
         self.places = 0
         self._names: Counter[str] = Counter()
-        self._cleanup: asyncio.Task | None = None
+        self._cleanup: asyncio.Task[NativeCleanup] | None = None
         self._closing: asyncio.Task | None = None
         self.cleanup_receipt = NativeCleanup("connection", False, False)
 
@@ -141,18 +189,18 @@ class RuntimeProcess:
             raise
         finally:
             if self._cleanup is None:
-                self._cleanup = _cleanup(self.client, self.work, close_error=close_error)
+                self._cleanup = _cleanup(self.client, self.work, close_error=close_error, report=self._record_cleanup)
+
+    def _record_cleanup(self, receipt: NativeCleanup) -> None:
+        self.cleanup_receipt = receipt
+        if receipt.confirmed and receipt.workspace_safe:
+            self.places = 0
 
     async def wait_closed(self) -> NativeCleanup:
-        """Wait for confirmed physical shutdown and workspace removal, without cancelling either."""
+        """Join the runtime's shutdown wait, leaving any pending native cleanup owned."""
         results = await asyncio.gather(self.close(), return_exceptions=True)
         if self._cleanup is not None:
-            physical = await asyncio.gather(asyncio.shield(self._cleanup), return_exceptions=True)
-            if not isinstance(physical[0], BaseException):
-                self.cleanup_receipt = physical[0]
-            results.extend(physical)
-            if self.cleanup_receipt.confirmed and self.cleanup_receipt.workspace_safe:
-                self.places = 0
+            results.extend(await asyncio.gather(asyncio.shield(self._cleanup), return_exceptions=True))
         for result in results:
             if isinstance(result, BaseException):
                 raise result

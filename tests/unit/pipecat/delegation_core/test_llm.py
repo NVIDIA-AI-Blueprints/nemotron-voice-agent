@@ -511,6 +511,21 @@ class ThroughTheImTests(IMCase):
                 self.assertIn(asked.id, json.dumps(provider.payloads[-1]["input"]))
                 self.assertEqual(answers(renewed), ["A large coffee."])
 
+    async def test_the_llm_can_ask_a_blocking_question_after_an_app_result(self):
+        provider = ScriptedProvider(
+            call_round("get_menu", {}, "call_menu"),
+            call_round("caller_message", {**ASKED, "wait_for_reply": True}, "call_question"),
+        )
+        im = self.session(adapter(provider))
+        settings = {"tools": [MENU]}
+        first = await self.request(im, "Find a coffee.", "D1", timeout=2, settings=settings)
+        resumed = im.admit_client_request(app_outputs(first, "Green tea at $3"), settings=settings)
+        events = await read_all(resumed.stream, timeout=2)
+        self.assertIn("Green tea at $3", json.dumps(provider.payloads[-1]["input"]))
+        [question] = im.ledger.tasks["W1.1"].questions
+        self.assertEqual((question.open, question.dispatch), (True, "written"))
+        self.assertEqual((answers(events), events[-1]["type"]), ([QUESTION], "response.completed"))
+
     async def test_repeated_question_reissue_refusals_give_the_worker_a_reply_round(self):
         for other_work in (False, True):
             with self.subTest(other_work=other_work):

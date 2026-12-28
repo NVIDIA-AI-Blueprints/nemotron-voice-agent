@@ -29,6 +29,7 @@ from nemotron_voice_agent.core.live.server_delegation.responses_client import (
 )
 from nemotron_voice_agent.core.live.session import LiveProtocolSession
 from nemotron_voice_agent.core.live.session.session import no_core
+from nemotron_voice_agent.core.strict_settings import ConfigurationError
 
 if TYPE_CHECKING:
     from nemotron_voice_agent.core.delegation_contract import (
@@ -77,7 +78,11 @@ class CoreClient:
         except ProtocolError:
             raise
         except Exception as exc:
-            logger.exception(f"The delegation core could not be built: {exc}")
+            if isinstance(exc, ConfigurationError):
+                logger.error("The delegation core could not be configured: {}", exc)
+                exc = None
+            else:
+                logger.exception(f"The delegation core could not be built: {exc}")
             raise ProtocolError(
                 "The delegation core could not be created. Check server model access and configuration.",
                 "server_error",
@@ -137,6 +142,12 @@ class CoreClient:
     async def retrieve_model(self, model: str) -> dict:
         """Call ``GET /v1/models/{model}`` on the core."""
         return await (await self.client()).retrieve_model(model)
+
+    async def check_conversation_model(self, model: str) -> None:
+        """Forward the optional in-process check for a required conversation model."""
+        check = getattr(await self.client(), "check_conversation_model", None)
+        if callable(check):
+            await check(model)
 
     async def create_response(self, params: dict):
         """Call ``POST /v1/responses`` on the core."""
@@ -233,7 +244,11 @@ class LiveGateway:
             except ProtocolError:
                 raise
             except Exception as exc:
-                logger.exception(f"The frontend adapter could not be built: {exc}")
+                if isinstance(exc, ConfigurationError):
+                    logger.error("The frontend adapter could not be configured: {}", exc)
+                    exc = None
+                else:
+                    logger.exception(f"The frontend adapter could not be built: {exc}")
                 raise ProtocolError(
                     "The voice pipeline could not be created. Check server model access and configuration.",
                     "server_error",

@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The server delegation's port to the delegation core: the official Responses API, types only."""
+"""The server delegation's port to the delegation core."""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from nemotron_voice_agent.core.live.protocol import ProtocolError
+
 if TYPE_CHECKING:
     from nemotron_voice_agent.core.delegation_contract import CallerContext
+    from nemotron_voice_agent.core.live.protocol import BackendConfig
 
 
 @runtime_checkable
@@ -83,3 +86,23 @@ class ResponsesClient(Protocol):
 
     async def aclose(self) -> None:
         """Release what the client holds; the gateway calls it once, at server shutdown, after every session closed."""
+
+
+async def check_conversation_model(client: ResponsesClient, model: str) -> None:
+    """Validate a required conversation model when the in-process client offers the check."""
+    check = getattr(client, "check_conversation_model", None)
+    if callable(check):
+        try:
+            await check(model)
+        except ValueError as refused:
+            raise _model_refusal(str(refused)) from None
+
+
+def require_conversation_model(responses: BackendConfig, fixed_model: str | None) -> None:
+    """Check a configured conversation model before a local frontend starts its transport."""
+    if fixed_model is not None and responses.model != fixed_model:
+        raise _model_refusal(f"The conversation backend runs {fixed_model!r}.")
+
+
+def _model_refusal(message: str) -> ProtocolError:
+    return ProtocolError(message, "responses_validation_failed", param="session.delegation.responses.model")

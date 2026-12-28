@@ -30,9 +30,17 @@ class LlmAdapter:
 
     max_running: ClassVar[int] = 1
 
-    def __init__(self, source: LlmSource, *, tools: Sequence[ToolSource], retryable: Retryable):
+    def __init__(
+        self,
+        source: LlmSource,
+        *,
+        tools: Sequence[ToolSource],
+        retryable: Retryable,
+        model_override: str | None = None,
+    ):
         """Serve one IM session from ``source``, with its server tool sources and the failed rounds it tries again."""
         self.source, self.tools, self.retryable = source, tuple(tools), retryable
+        self.model_override = model_override
         self.providers: dict[str | None, Backend] = {}
 
     def can_run_without_attachment(self) -> bool:
@@ -45,7 +53,7 @@ class LlmAdapter:
 
     def usage_identity(self, task: TaskContext) -> dict:
         """Identify the resolved worker model, including when the request selected the default."""
-        endpoint = self.source.endpoint(task.request().get("model"))
+        endpoint = self.source.endpoint(self.model_override or task.request().get("model"))
         return {
             "backend": "llm",
             "model": endpoint.model,
@@ -71,6 +79,7 @@ class LlmAdapter:
             tools=task.tool_sources(self.tools),
             settings=self.source.settings,
             retryable=self.retryable,
+            model_override=self.model_override,
         )
 
     def start_control(
@@ -87,6 +96,7 @@ class LlmAdapter:
             tools=(),
             settings=self.source.settings,
             retryable=self.retryable,
+            model_override=self.model_override,
             parent=parent,
             prepare=prepare,
         )

@@ -10,12 +10,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from nemotron_voice_agent.core.delegation.backend.port import (
-    RefusalDetails,
-    TaskContext,
-)
+from nemotron_voice_agent.core.delegation.backend.port import RefusalDetails, TaskContext
 
 
 class EventReader(Protocol):
@@ -43,7 +40,7 @@ class EventReader(Protocol):
         """Read the end of one prompt the client sent."""
 
     def prompt_dispatched(self, event: PromptDispatched) -> None:
-        """Read local submission of an exact prompt; this does not prove semantic input consumption."""
+        """Read handoff evidence for an exact prompt."""
 
     def app_call(self, event: AppCall) -> None:
         """Read a call of the app's functions that the bridge holds."""
@@ -166,13 +163,14 @@ class PromptEnded:
 
 @dataclass(frozen=True)
 class PromptDispatched:
-    """One prompt passed its final local fence and was submitted to the native connection."""
+    """One prompt has evidence of handoff to the native connection."""
 
     prompt: int
     invocation_id: str
+    evidence: Literal["local_wire_handoff", "native_handoff"] = "local_wire_handoff"
 
     def apply(self, reader: EventReader) -> None:
-        """Hand the exact local submission receipt to ``reader``."""
+        """Hand the exact dispatch receipt to ``reader``."""
         reader.prompt_dispatched(self)
 
 
@@ -193,6 +191,7 @@ class HarnessCapabilities:
     """Native guarantees, bound to an initialized connection and refreshed for every created session."""
 
     continuation: bool = True
+    lists_tools_before_prompt: bool = True
     stop_scope: Literal["foreground"] = "foreground"
     stop_confirmation: Literal["terminal"] = "terminal"
     tool_mediation: Literal["unknown", "bridge_only"] = "unknown"
@@ -207,7 +206,7 @@ class SessionBinding:
     connection_id: str
     session_id: str
     protocol: str
-    protocol_version: int
+    protocol_version: int | None
     transport: str
     role: str
     peer_name: str | None = None
@@ -216,21 +215,36 @@ class SessionBinding:
 
 @dataclass
 class PromptState:
-    """Local lifecycle of one native invocation; dispatched is not a remote consumption receipt."""
+    """Local lifecycle and transport handoff evidence for one native invocation."""
 
     invocation_id: str
-    phase: Literal["scheduled", "dispatched", "ended"] = "scheduled"
+    phase: Literal["scheduled", "submitted", "dispatched", "ended"] = "scheduled"
     dispatched: bool = False
     terminal: PromptEnded | None = None
+
+    @property
+    def in_flight(self) -> bool:
+        """Whether the native operation is outstanding after local submission."""
+        return self.phase in ("submitted", "dispatched")
+
+    @property
+    def may_have_dispatched(self) -> bool:
+        """Whether input could have reached the native connection."""
+        return (
+            self.dispatched
+            or self.phase == "submitted"
+            or (self.terminal is not None and self.terminal.dispatch == "unknown")
+        )
 
 
 @dataclass(frozen=True)
 class NativeCleanup:
-    """Cleanup evidence for its stated scope; a closed connection does not establish native runtime termination."""
+    """Cleanup evidence for its stated scope, with optional completion after a caller's wait expires."""
 
     scope: Literal["connection", "session", "runtime"]
     confirmed: bool
     workspace_safe: bool
+    completion: asyncio.Future[NativeCleanup] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -289,7 +303,7 @@ class AppCall:
 
 @dataclass(frozen=True)
 class AdmissionReady:
-    """Placement waiting changed; recheck queued calls and the turn's remaining reading budget."""
+    """An admission or call settled. Recheck queued calls and pending caller input."""
 
     def apply(self, reader: EventReader) -> None:
         """Hand the event to ``reader``."""
@@ -435,6 +449,22 @@ class HarnessClient(Protocol):
         """Join owned connection cleanup and return what native scope was actually confirmed."""
 
 
+@runtime_checkable
+class DeferredStartupClient(Protocol):
+    """A client whose native session startup can outlast its opener."""
+
+    def retire_opening(self, cwd: Path, session: HarnessSession | None) -> asyncio.Future[bool] | None:
+        """Retire an unclaimed startup and report when its exact ownership is settled."""
+
+
+@runtime_checkable
+class DeferredDispatchSession(Protocol):
+    """A session that receives handoff evidence after local submission."""
+
+    def confirm_prompt_dispatch(self, prompt: int) -> PromptDispatched | None:
+        """Record handoff evidence for the exact invocation and return its receipt."""
+
+
 class Agent(Protocol):
     """The agent behind the protocol (``backend.harness.agent``), as the harness reads it."""
 
@@ -515,6 +545,9 @@ Loader = Callable[[], Any]
 
 PROTOCOLS: Mapping[str, Loader] = {
     "acp": lambda: import_module("nemotron_voice_agent.core.delegation.backend.harness.acp").AcpProtocol,
+    "fabric": lambda: (
+        import_module("nemotron_voice_agent.core.delegation.backend.harness.fabric.protocol").FabricProtocol
+    ),
 }
 PERMISSIONS: Mapping[str, Loader] = {
     "reject": lambda: import_module("nemotron_voice_agent.core.delegation.backend.harness.permissions").Reject,

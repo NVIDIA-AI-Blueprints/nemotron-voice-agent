@@ -41,7 +41,10 @@ from nemotron_voice_agent.core.live.protocol import (
     ProtocolError,
     SessionConfig,
 )
-from nemotron_voice_agent.core.live.server_delegation.responses_client import CallerContextClient
+from nemotron_voice_agent.core.live.server_delegation.responses_client import (
+    CallerContextClient,
+    check_conversation_model,
+)
 from nemotron_voice_agent.core.live.server_delegation.retention import (
     DUPLICATE,
     DeliveryMailbox,
@@ -628,11 +631,15 @@ class ServerDelegation:
         metadata = {LIVE_SESSION_ID: view.id} if view is not None else {}
         if view is not None and view.store:
             metadata[STORE] = "true"
+        responses = view.responses if view is not None else None
+        attaching = responses is not None and responses.conversation is not None
         try:
-            if view is None or view.responses is None or view.responses.conversation is None:
-                async with asyncio.timeout(CONVERSATION_SECONDS):
+            async with asyncio.timeout(CONVERSATION_SECONDS):
+                if responses is not None:
+                    await check_conversation_model(self.client, responses.model)
+                if not attaching:
                     conversation = await self.client.create_conversation(metadata)
-            else:
+            if attaching:
                 conversation = await self._attach(metadata)
         except TimeoutError:
             raise RuntimeError(
@@ -1041,7 +1048,7 @@ class ServerDelegation:
         return False
 
     async def update(self, config: SessionConfig, patch: dict, client_event_id: str | None) -> SessionConfig:
-        """Apply a ``session.update`` patch and return the new settings; the core checks them in the background.
+        """Validate a required model before applying a patch and check the remaining settings in the background.
 
         A ``delegation.responses.conversation`` that names the session's own conversation changes nothing.
         """
@@ -1052,7 +1059,10 @@ class ServerDelegation:
             responses = {key: value for key, value in responses.items() if key != "conversation"}
             patch = {**patch, "delegation": {**delegation, "responses": responses}}
         updated = config.updated(patch)
-        self._check(updated.delegation.responses, client_event_id)
+        previous, responses = config.delegation.responses, updated.delegation.responses
+        if responses is not None and (previous is None or responses.model != previous.model):
+            await check_conversation_model(self.client, responses.model)
+        self._check(responses, client_event_id)
         return updated
 
     def _check(self, responses: BackendConfig, client_event_id: str | None) -> None:

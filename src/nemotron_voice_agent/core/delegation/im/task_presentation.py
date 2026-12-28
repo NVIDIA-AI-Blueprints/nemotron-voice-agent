@@ -346,7 +346,7 @@ class TaskPresentation:
         if given.wait_for_reply and (
             source_id is not None
             or control_reply
-            or task.app_calls
+            or task.has_unsettled_app_calls()
             or not task.can_dispatch()
             or task.newer_input_waits()
             or task.work.unheard()

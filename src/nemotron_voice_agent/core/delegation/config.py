@@ -14,12 +14,14 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictStr,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
 from nemotron_voice_agent.core.strict_settings import (
+    ConfigurationError,
     Seconds,
     Text,
     Tool,
@@ -281,6 +283,26 @@ class CoreSettings(Settings):
         """
         if not isinstance(data, Mapping):
             raise ValueError("the core's settings must be a mapping")
+        backend = data.get("backend")
+        harness = backend.get("harness") if isinstance(backend, Mapping) else None
+        declares_fabric = isinstance(harness, Mapping) and ("fabric" in harness or harness.get("protocol") == "fabric")
+        try:
+            return cls._parse(data, texts)
+        except ValidationError as error:
+            if not declares_fabric:
+                raise
+            issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            kind = issue["type"]
+            location = issue["loc"][:-1] if kind == "extra_forbidden" else issue["loc"]
+            field = ".".join(("core", *map(str, location[:2])))
+            raise ConfigurationError(f"{field}: Invalid configuration ({kind})") from None
+        except ValueError:
+            if not declares_fabric:
+                raise
+            raise ConfigurationError("core: the settings and prompt catalog could not be combined") from None
+
+    @classmethod
+    def _parse(cls, data: Mapping[str, Any], texts: Mapping[str, Any]) -> CoreSettings:
         if "texts" in data:
             raise ValueError(f"the core's settings has unknown keys: texts, which comes from {TEXTS_SOURCE}")
         if not isinstance(texts, Mapping):

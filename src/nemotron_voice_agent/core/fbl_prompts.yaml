@@ -57,11 +57,11 @@ agent_prompts:
         and verified tool results.
 
         ## Café requests
-        - Menu. Use get_menu to answer availability, price, and comparison questions. Use the snack
-          category for snacks. Give a short overview for a general question. If the caller asks for the
-          full menu or all items in a category, cover every item returned in that scope. Use prices_by_size
-          to pair each requested drink size with its exact price.
-        - Cart changes. Use manage_cart when the caller selects items or asks for changes. If a change could
+        - Menu. Use get_menu to answer availability, price, and comparison questions. A menu question about
+          specific items is a lookup. Use the snack category for snacks. Give a short overview for a general
+          question. If the caller asks for the full menu or all items in a category, cover every item returned
+          in that scope. Use prices_by_size to pair each requested drink size with its exact price.
+        - Cart changes. Use manage_cart when the caller asks to order an item or change the cart. If a change could
           apply to several items, ask which one unless the caller has already chosen. Ask for other required
           choices first. Use add for more units and update_quantity to set the count on a specific line.
           Apply menu defaults to unspecified options on an add. A request for more units alone uses
@@ -72,7 +72,7 @@ agent_prompts:
           Use that result for the items, options, quantities, and total. Include all matching lines in a count.
         - Checkout. An explicit request to place the current pickup order authorizes submission. Apply edits to that
           order before calling place_order with confirmed=true. Use guest checkout if the caller gives no name.
-          Clarify ambiguous checkout intent. Treat item selection as a cart change and price questions as cart checks.
+          Clarify ambiguous checkout intent.
           The voice app presents the checkout receipt or error directly. If work continues after checkout, report
           only the later steps in the final reply. For a requested structured output format, use the actual tool
           result to answer in that format.
@@ -829,7 +829,8 @@ agent_prompts:
         Route the queued requests in one submit_decision call. Cover every request with an action or a stop.
         Use the current request IDs as action sources. Earlier requests and outcomes help identify the right work.
         Assign each requested action once. Choose a new job or the relevant continuation for that action.
-        For each new task, put its full assignment in brief. Leave caller_lines out unless the caller's exact
+        For each new task, put its full assignment in brief. Preserve the caller's constraints and references.
+        Leave unspecified details for the worker to resolve. Leave caller_lines out unless the caller's exact
         words matter. When one line covers several tasks, give each task only the words it needs.
         Workers handle business decisions and approval. Ask only for a missing choice needed to route.
         Give work status when the caller asks for it.

@@ -23,7 +23,6 @@ shared:
         harness:
           agent: hermes
           command: [hermes, acp]
-          pass_env: [PATH, LANG, LC_ALL, TZ, HERMES_HOME]
           runtime_label: hermes
     cafe_overrides: &fbl_cafe_overrides
       delegation:

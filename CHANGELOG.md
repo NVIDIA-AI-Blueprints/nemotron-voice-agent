@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Frontend/Backend Café on LiveKit.** Set `LIVEKIT_FRONTEND_BACKEND=1` to enable **Bluebird Cafe** in the browser. For phone calls, enable SIP and map a number to the `cafe` scenario. The stock Server recipe with the Café enabled uses 3 GPUs. GPU 0 runs Lightning and the speech services, and GPUs 1 and 2 run Super VL. [Frontend/Backend Café](src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#frontendbackend-café)
 - **Generic Assistant audio decisions.** The Single GPU recipe now includes Audio Decision model turn detection and voice emotion detection by default, and the Server recipe supports it as an optional overlay, plus inline tool-call indicators in the conversation panel.
 - **Speech pause check-in for Frontend/Backend Live.** Backend work continues while speech is paused. Set `frontend.cascade.speech.pause_check_in_seconds` to change the 20 s check-in delay or to `null` to disable the check-in.
+- **NeMo Fabric backend for Frontend/Backend Live.** Configure an agent harness or workflow to run delegated work through NeMo Fabric. Refer to [Connect an Agent Harness](docs/how-to/connect-an-agent-harness.md#connect-through-nemo-fabric).
 
 ### Removed
 

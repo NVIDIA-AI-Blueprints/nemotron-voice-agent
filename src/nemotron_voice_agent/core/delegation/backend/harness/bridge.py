@@ -14,8 +14,8 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import SplitResult, urlsplit
 
 from loguru import logger
 
@@ -42,6 +42,9 @@ from .protocol import (
     refused_reply,
 )
 from .settings import Bridge
+
+if TYPE_CHECKING:
+    from mcp.server.transport_security import TransportSecuritySettings
 
 UNKNOWN_LABEL = "harness"
 MCP_PATH = "/mcp"
@@ -196,10 +199,12 @@ class WorkerDoor(Door):
         self.task, self.mailbox, self.limit = task, mailbox, tool_timeout_seconds
         self.invocation: object | None = None
         self.invocation_active = invocation_active
-        self.invocation_ended: Callable[[], Awaitable[None]] | None = None
+        self.confirm_prompt_dispatch: Callable[[], None] | None = None
+        self.wait_for_question_receipt: Callable[[], Awaitable[None]] | None = None
         self._call_invocations: dict[str, object | None] = {}
         self._call_tasks: dict[str, asyncio.Task] = {}
         self.app_functions, self.owners, self.served = self._compose(task, sources)
+        self.called_granted_tool = False
         self.held: list[HeldCall] = []
         self.admitting: set[asyncio.Task] = set()
         self.app_admissions: dict[str, asyncio.Task] = {}
@@ -319,6 +324,15 @@ class WorkerDoor(Door):
         finally:
             self._call_invocations.pop(call["call_id"], None)
             self._call_tasks.pop(call["call_id"], None)
+            if (
+                invocation is not None
+                and invocation is self.invocation
+                and task is self.task
+                and self.admission_open
+                and task.pending_input_ready()
+                and not self.calls_pending_for(invocation)
+            ):
+                self.mailbox.put_nowait(AdmissionReady())
             for token, callback in tuple(self._activity_callbacks.items()):
                 if self._activity_callbacks.get(token) is callback:
                     with contextlib.suppress(Exception):
@@ -349,11 +363,14 @@ class WorkerDoor(Door):
         name = call["name"]
         if not self.call_current(call["call_id"]):
             return task.texts.not_run_output
+        if self.confirm_prompt_dispatch is not None and (name in functions or name in owners):
+            self.confirm_prompt_dispatch()
         if task.business_access == "core_only" and name not in {tool["name"] for tool in task.tools().tools()}:
             task.dispatch(call)
             self.mailbox.put_nowait(CallRunning(call, refused=True))
             return refused_reply(task, call["call_id"])
         if name in functions:
+            self.called_granted_tool = True
             return await self._hold(call)
         if not await self.wait_for_admission(call, task, live=lambda: self.call_current(call["call_id"])):
             return self._admission_output if not self.admission_open else task.texts.not_run_output
@@ -365,7 +382,9 @@ class WorkerDoor(Door):
             return reply
         self.mailbox.put_nowait(CallRunning(call))
         source = owners.get(name)
-        invocation_ended = self.invocation_ended
+        if source is not None:
+            self.called_granted_tool = True
+        wait_for_question_receipt = self.wait_for_question_receipt
         task.tool_started(call, source.label if source is not None else UNKNOWN_LABEL)
         output, outcome, reply = await self._run(source, call, task)
         task.tool_outcome(call["call_id"], output, outcome)
@@ -373,9 +392,9 @@ class WorkerDoor(Door):
         if end_turn:
             self.stop_admissions(task.texts.stopped_output)
         self.mailbox.put_nowait(CallSettled(call["call_id"]))
-        if end_turn and invocation_ended is not None:
+        if end_turn and wait_for_question_receipt is not None:
             try:
-                await invocation_ended()
+                await wait_for_question_receipt()
             except TimeoutError:
                 return task.texts.stopped_output
         return reply
@@ -637,6 +656,12 @@ async def _answer(send: Callable, status: int, body: bytes, *headers: tuple[byte
     await send({"type": "http.response.body", "body": body})
 
 
+def _origin(endpoint: SplitResult) -> str:
+    default_port = ":443" if endpoint.scheme == "https" else ":80"
+    authority = endpoint.netloc.rpartition("@")[2].lower().removesuffix(default_port)
+    return f"{endpoint.scheme}://{authority}"
+
+
 class McpBridge:
     """One MCP server over streamable HTTP for a core's harness sessions: a door per session, by bearer token."""
 
@@ -655,37 +680,69 @@ class McpBridge:
         return f"{self.base_url}{MCP_PATH}"
 
     async def start(self) -> None:
-        """Start listening, once; later calls return at once."""
+        """Start the shared listener and wait until it is ready."""
         async with self._lock:
-            if self._serving is not None and not self._serving.done():
-                return
-            # Imported here: the packages of the harness dependency group load only with the harness.
-            from mcp.server.lowlevel import Server
+            if self._serving is None or self._serving.done():
+                # Imported here: the packages of the harness dependency group load only with the harness.
+                from mcp.server.lowlevel import Server
 
-            server = Server("delegation-core-bridge", on_list_tools=self._list_tools, on_call_tool=self._call_tool)
-            app = server.streamable_http_app(
-                streamable_http_path=MCP_PATH, host=self.settings.host, stateless_http=True, json_response=True
-            )
-            sock = socket.socket(socket.AF_INET6 if ":" in self.settings.host else socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind((self.settings.host, self.settings.port))
-            except BaseException:
-                sock.close()
-                raise
-            self.base_url = self.settings.url(sock.getsockname()[1])
-            self._server = _QuietServer(self._gate(app))
-            self._serving = asyncio.create_task(
-                self._server.serve(sock), name="harness-bridge", context=contextvars.Context()
-            )
+                server = Server("delegation-core-bridge", on_list_tools=self._list_tools, on_call_tool=self._call_tool)
+                app = server.streamable_http_app(
+                    streamable_http_path=MCP_PATH,
+                    host=self.settings.host,
+                    stateless_http=True,
+                    json_response=True,
+                    transport_security=self._transport_security(),
+                )
+                sock = socket.socket(
+                    socket.AF_INET6 if ":" in self.settings.host else socket.AF_INET, socket.SOCK_STREAM
+                )
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind((self.settings.host, self.settings.port))
+                except BaseException:
+                    sock.close()
+                    raise
+                self.base_url = self.settings.url(sock.getsockname()[1])
+                self._server = _QuietServer(self._gate(app))
+                self._serving = asyncio.create_task(
+                    self._server.serve(sock), name="harness-bridge", context=contextvars.Context()
+                )
+                self._serving.add_done_callback(lambda _: sock.close())
+            elif self._server.started:
+                return
+            listener, serving = self._server, self._serving
             async with asyncio.timeout(self.start_timeout):
-                while not self._server.started:
-                    if self._serving.done():
-                        sock.close()
-                        self._serving.result()
-                        raise RuntimeError("The bridge's server stopped before it started")
+                while not serving.done():
+                    if listener.started:
+                        logger.info(f"harness.bridge_listening url={self.url}")
+                        return
                     await asyncio.sleep(0.02)
-            logger.info(f"harness.bridge_listening url={self.url}")
+            serving.result()
+            raise RuntimeError("The bridge's server stopped before it started")
+
+    def _transport_security(self) -> TransportSecuritySettings | None:
+        loopback = ("127.0.0.1", "localhost", "::1")
+        if not self.settings.advertise or self.settings.host not in loopback:
+            return None
+
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        # Keep MCP's loopback defaults and allow the configured remote endpoint.
+        local_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+        endpoint = urlsplit(self.settings.advertise)
+        host = endpoint.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        port = endpoint.port
+        default_port = 443 if endpoint.scheme == "https" else 80
+        allowed_hosts = local_hosts + ([host] if host and port in (None, default_port) else [])
+        if host and port is not None:
+            allowed_hosts.append(f"{host}:{port}")
+        return TransportSecuritySettings(
+            allowed_hosts=allowed_hosts,
+            allowed_origins=[*(f"http://{host}" for host in local_hosts), _origin(endpoint)],
+        )
 
     def open(self, door: Door) -> McpServer:
         """Serve ``door`` from now on; return the MCP server entry the runtime is given."""
@@ -722,9 +779,7 @@ class McpBridge:
     def _gate(self, app: Any) -> Callable:
         """Authenticate the HTTP request and capture its handler before SDK dispatch."""
         endpoint = urlsplit(self.base_url or self.settings.url(self.settings.port))
-        default_port = ":443" if endpoint.scheme == "https" else ":80"
-        authority = endpoint.netloc.rpartition("@")[2].lower().removesuffix(default_port)
-        origin = f"{endpoint.scheme}://{authority}".encode()
+        origin = _origin(endpoint).encode()
 
         async def gated(scope: dict, receive: Callable, send: Callable) -> None:
             if scope.get("type") == "http":

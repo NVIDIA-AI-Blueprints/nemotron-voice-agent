@@ -78,7 +78,7 @@ For Live API sessions, set `config.core.backend.adapter` to one of the following
 | --- | --- | --- |
 | `llm` (default) | Calls the backend model directly. | 1 |
 | `llm-agent` | Runs backend model workers. A conductor routes requests when more than one worker is enabled. | `core.backend.llm-agent.max_running` (3 by default) |
-| `harness` | Runs workers and, for parallel work, a conductor through an Agent Client Protocol (ACP) agent such as Hermes. | `core.backend.harness.max_running` (3 by default) |
+| `harness` | Runs workers and, for parallel work, a conductor through NeMo Fabric or an Agent Client Protocol (ACP) agent. | `core.backend.harness.max_running` (3 by default) |
 
 Set `core.delegation.result_format: speak_display` to separate spoken answers and optional screen details. The café bot enables it under `ui_bot.core.delegation` and groups screen details by request on the task card. For harness setup, follow [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md). For routing and interruption behavior, refer to the [Delegation Core](../../../core/delegation/README.md).
 

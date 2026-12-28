@@ -1,6 +1,126 @@
 # Connect an Agent Harness
 
-The [Frontend/Backend Live example](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md) can run delegated work on an agent that you operate. The `harness` backend connects to that agent through the Agent Client Protocol (ACP). Use standard input and output (stdio) to start a local agent, or WebSocket to connect to a running deployment.
+The [Frontend/Backend Live example](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md) can run delegated work on an agent that you operate. The `harness` backend supports NVIDIA NeMo Fabric and the Agent Client Protocol (ACP). For ACP, use standard input and output (stdio) to start a local agent or WebSocket to connect to a running deployment.
+
+## Connect through NeMo Fabric
+
+Install the NeMo Fabric SDK in the Voice Agent environment.
+
+```bash
+uv sync --locked --group fabric
+```
+
+Include `--group fabric` in your `uv run` command alongside the groups for your frontend. For example, add it to the [LiveKit gateway command](use-live-gateway.md#livekit).
+
+For a container deployment, add `--group fabric` to both `uv sync` commands in the Dockerfile for your frontend. Keep `pipecat` and `harness` in the [Pipecat Dockerfile](../../docker/pipecat/Dockerfile). Keep `livekit` in the [LiveKit Dockerfile](../../docker/livekit/Dockerfile). From the repository root, rebuild your selected [Compose recipe](../01-getting-started.md#docker-based-deployment) by adding `--build` to its `docker compose up` command.
+
+Both gateways validate the profile with the Fabric SDK. LiveKit validates at startup. Pipecat validates before reporting the Fabric model or accepting a Responses session that uses Fabric. If validation fails, correct the field named in the server diagnostic and restart the gateway.
+
+Install the selected agent and its Fabric adapter in the worker environment. When a local Python adapter requires different dependencies from the Voice Agent, install it in a separate Python environment. Set `ADAPTER_PYTHON` in the Voice Agent process environment to the absolute path to that environment's Python interpreter. For a local worker in a container deployment, make that interpreter available inside the app container and set `ADAPTER_PYTHON` in the app service's environment.
+
+For the Hermes example below, follow the [Fabric Hermes installation guide](https://docs.nvidia.com/nemo/fabric/integrations/harness-integrations/hermes-agent). Use a separate environment with Python 3.14, Hermes Agent v0.22.7 with the `mcp` extra, and `nemo-fabric-adapters-hermes==0.8.0`.
+
+Merge the following `core` settings into `pipecat.examples.frontend-backend-live.config` or `livekit.examples.frontend-backend-live` in [`examples_registry.yaml`](../../examples_registry.yaml). For the Pipecat browser bot, use `config.ui_bot.core` within its example entry. For the LiveKit browser and SIP café, use `cafe_core` within its example entry. Restart the Voice Agent after editing the configuration.
+
+When switching from ACP to Fabric, remove any `env` and `pass_env` entries from the harness block. These settings apply to ACP over stdio.
+
+```yaml
+core:
+  delegation:
+    result_format: speak_display
+  backend:
+    adapter: harness
+    harness:
+      protocol: fabric
+      runtime_label: fabric
+      fabric:
+        retain_history: true
+        harness:
+          adapter_id: nvidia.fabric.hermes
+        environment:
+          provider: local
+        models:
+          default:
+            provider: custom
+            model: nvidia/nemotron-3.5-lightning-30b-a3b
+            base_url: https://integrate.api.nvidia.com/v1
+            api_key_env: NVIDIA_API_KEY
+        tools:
+          enabled: [mcp-fbl]
+```
+
+Hermes normally uses `"auto"` to decide when to defer tool discovery. If it fails to discover an app tool, set `fabric.harness.settings.tools.tool_search.enabled` to `"off"` to present the selected tool schemas directly. Test both modes with your app's own tool list before choosing.
+
+Use a model and endpoint available to your worker. Set the environment variable named by `api_key_env` in the runtime's environment. The Voice Agent still uses the model service selected by `core.backend.slot` for direct model calls, including result repair. Keep that service configured for your deployment.
+
+Local Fabric workers inherit the Voice Agent process environment. Use `fabric.environment.env_names` to forward named variables to the adapter context. For local Fabric, start the Voice Agent in a dedicated process environment with only the variables you intend the worker to inherit. To isolate the worker from the Voice Agent process, [attach an OpenShell sandbox](#attach-an-openshell-sandbox). Refer to [NeMo Fabric environment settings](https://docs.nvidia.com/nemo/fabric/sdk/configure-agents#set-environment-values-or-forward-them-by-name).
+
+### Choose a Fabric Adapter and Model
+
+Set `fabric.harness.adapter_id` to the installed adapter's ID, or set `fabric.workflow.target_id` to a registered workflow's ID. Install the matching adapter and its agent runtime. Set any adapter-specific `settings` under `harness` or `workflow`. For descriptors outside Fabric's installed catalog, set `fabric.discovery.local_paths` to their absolute directories on the Voice Agent host.
+
+Choose an adapter that accepts model settings, replacement system instructions, and a streamable HTTP Model Context Protocol (MCP) server with an authorization header. By the end of its first invocation, the runtime must list the tools on the authenticated bridge or call a tool that Core granted it. Use the selected adapter's supported tool settings and authentication method. Refer to the [NeMo Fabric 0.8 adapter guides](https://github.com/NVIDIA/NeMo-Fabric/tree/v0.8.0/adapters).
+
+Match the model endpoint to the adapter's protocol. The Hermes example uses OpenAI Chat Completions. For a custom Codex endpoint, use OpenAI Responses. For a custom Claude Code endpoint, use Anthropic Messages. In either custom profile, set `models.default.base_url` and `models.default.api_key_env`. For native authentication, follow the adapter's setup and make its credential store or environment variables available to the worker.
+
+Place additional model fields where the adapter documents them, such as alongside `provider` under `models.default`. Fabric passes those fields to the selected adapter for validation.
+
+Fabric planning checks the descriptor and configuration. The Hermes example provides the local setup. For another adapter that passes planning, verify runtime startup, model authentication, and app-tool access in staging.
+
+Set `fabric.retain_history: true` only if the target retains earlier conversation prompts across invocations. The Hermes example enables this setting so the Voice Agent can send only new context when it reuses a session. The default is `false`, which lets the Voice Agent supply its bounded conversation history on follow-ups.
+
+For a custom target, put the caller-facing result in the SDK's `output.response` field. With `speak_display`, return an object like the following as `output`.
+
+```json
+{
+  "response": {
+    "speak": "Your reservation is at seven.",
+    "display": null
+  }
+}
+```
+
+The Voice Agent reads `response` as the answer. Other output fields remain adapter metadata. If a successful invocation produces no usable answer, check the Voice Agent debug logs for a diagnostic about `output.response`.
+
+Each runtime receives its granted app tools through Core's authenticated MCP bridge. `tools.enabled: [mcp-fbl]` selects that server in Hermes. Configure native tools using the selected adapter's permissions and run the worker with only the credentials and filesystem access it needs.
+
+Hermes Agent v0.22.7 can replace an unrecognized tool name with a similar available name before sending the call. The app receives the selected name through the MCP bridge. Enforce your app's approval rules for state changes in the tool implementation.
+
+For local Fabric, omit `backend.harness.bridge` to let the Voice Agent choose and advertise an available loopback port for each bridge. To override an inherited fixed bridge, set `bind` to `"127.0.0.1:0"` and `advertise` to `null`. If you use fixed addresses, assign each bridge a distinct listening address and a corresponding advertised URL.
+
+### Attach an OpenShell Sandbox
+
+Use a pre-provisioned OpenShell sandbox that runs the Fabric control server and contains the chosen adapter and agent. Install the Fabric OpenShell provider on the Voice Agent host. The host SDK also needs to discover the selected adapter descriptor. Refer to [Run in OpenShell](https://docs.nvidia.com/nemo/fabric/getting-started/quickstart/openshell) for provider and task image setup.
+
+Set the following fields under `core.backend.harness.fabric`.
+
+- `environment.provider` and `environment.control_location` select `openshell` and `in_env_control`.
+- `environment.workspace` is an absolute path inside the sandbox.
+- `environment.connection` selects the provider's gateway and workspace.
+- `environment.settings.image` and `environment.settings.command` must match the existing sandbox's image and startup command.
+- `attach.sandbox_name` and `attach.sandbox_id` identify the existing sandbox.
+
+Set `core.backend.harness.bridge.bind` to a private interface and port the sandbox can reach. Set `core.backend.harness.bridge.advertise` to its reachable URL. Across hosts, use HTTPS or an encrypted private tunnel to protect the bridge's bearer token in transit. Permit access to the bridge and model endpoint through the sandbox network policy.
+
+Each LiveKit café room uses its own bridge. With a shared fixed port setting, serve one café room at a time per network namespace. To serve rooms concurrently, give each room worker a separate network namespace and its own reachable bridge address. A standalone LiveKit gateway shares one bridge across its `/v1/live` Responses sessions.
+
+Within one Voice Agent server process, runtimes for the same sandbox start one at a time. A new runtime waits for stops already in progress in that sandbox. If OpenShell cannot stop a runtime because an invocation is active, the Voice Agent waits for that invocation to finish before retrying the stop.
+
+If OpenShell attachment fails before runtime startup, the Voice Agent releases the reserved slot so later work can retry the attachment. When no other work uses the attachment, the Voice Agent releases it after the runtime stops or Fabric confirms cleanup after a failed start. The same release rule applies when Fabric confirms that a rejected start created no runtime.
+
+The sandbox owner manages the sandbox lifecycle. Verify compatibility with the selected OpenShell provider and, for NemoClaw-managed sandboxes, the specific NemoClaw release before deploying.
+
+### Verify a Fabric Deployment
+
+In staging, run a [Responses delegation](use-live-gateway.md#server-delegation) that calls an app tool. Verify that the answer reflects the tool result. Send a correction during active work, cancel another turn, and check a follow-up.
+
+When you correct active work, the Voice Agent blocks new app tool calls from the current invocation and requests cancellation through Fabric. After the invocation ends and pending tool calls settle, the Voice Agent sends the correction in a new invocation. If Fabric leaves the original invocation running and confirms that cancellation did not start, the Voice Agent can wait within that invocation's remaining turn budget.
+
+The Voice Agent can reuse a ready native session when the adapter retains conversation history. If Fabric reports that cancellation blocked the session, the Voice Agent uses a fresh session for the next eligible invocation. An explicit request to stop work uses the configured stop timeout.
+
+When Fabric reports a retryable runtime stop error, the Voice Agent automatically retries the stop with a delay between attempts. This applies after a partial startup failure and when a runtime finishes starting after the startup deadline.
+
+When the Fabric client closes, it waits up to `core.backend.harness.stop_grace_seconds` for cleanup to finish. If that wait expires, the client reports cleanup as unconfirmed. The Voice Agent keeps the runtime slot and work files until Fabric confirms cleanup, then releases the reservation and removes the files.
 
 ## Deploy Hermes
 
@@ -58,7 +178,7 @@ config:
       adapter: harness
 ```
 
-The shipped `core.backend.harness` block starts `hermes acp`. Put `hermes` on the server's `PATH` or set `core.backend.harness.command` to the full command. Export `HERMES_HOME` in the server environment if you use a custom location. To pass other environment variables, add their names to `core.backend.harness.pass_env`.
+The shipped `core.backend.harness` block starts `hermes acp`. Put `hermes` on the server's `PATH` or set `core.backend.harness.command` to the full command. Export `HERMES_HOME` in the server environment if you use a custom location. The default allowlist includes `HERMES_HOME`. If you set a custom `core.backend.harness.pass_env` list, include any variables you need to forward.
 
 ## Connect over WebSocket
 

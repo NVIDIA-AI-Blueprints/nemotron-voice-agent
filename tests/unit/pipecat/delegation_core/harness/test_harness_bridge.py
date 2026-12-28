@@ -25,6 +25,7 @@ from nemotron_voice_agent.core.delegation.backend.harness.bridge import (
     ConductorDoor,
     McpBridge,
     WorkerDoor,
+    _QuietServer,
 )
 from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     AppCall,
@@ -352,6 +353,75 @@ def ipv6_loopback() -> bool:
 
 
 class BridgeBindTests(unittest.IsolatedAsyncioTestCase):
+    async def test_loopback_bridge_accepts_only_the_advertised_authority_in_addition_to_loopback(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            local_port = probe.getsockname()[1]
+        authority = "sandbox.example:8000"
+        bridge = McpBridge(Bridge(bind=f"127.0.0.1:{local_port}", advertise=f"http://{authority}"))
+        self.addAsyncCleanup(bridge.aclose)
+        await bridge.start()
+
+        door = WorkerDoor("w1", FakeTaskContext(), (Tools(),), asyncio.Queue(), tool_timeout_seconds=1)
+        server = bridge.open(door)
+        url = f"http://127.0.0.1:{local_port}/mcp"
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        authenticated = McpClient(url, server.token).headers()
+        cases = (
+            ({**authenticated, "host": authority}, 200),
+            ({**authenticated, "host": authority, "origin": f"http://{authority}"}, 200),
+            (authenticated, 200),
+            ({**authenticated, "host": "sandbox.example:8001"}, 421),
+            ({**authenticated, "host": "other.example:8000"}, 421),
+            ({"accept": ACCEPT, "host": authority}, 401),
+            ({**authenticated, "host": authority, "origin": "http://other.example:8000"}, 403),
+        )
+        async with httpx.AsyncClient(timeout=2) as http:
+            for headers, status in cases:
+                with self.subTest(host=headers.get("host"), status=status):
+                    response = await http.post(url, headers=headers, json=rpc)
+                    self.assertEqual(response.status_code, status)
+                    if status == 200:
+                        self.assertIn("lookup", [tool["name"] for tool in response.json()["result"]["tools"]])
+
+    async def test_cancelled_start_waiter_leaves_the_next_waiters_waiting_for_the_listener(self):
+        bridge = McpBridge(Bridge(bind="127.0.0.1:0"))
+        serving, ready = asyncio.Event(), asyncio.Event()
+        original_serve = _QuietServer.serve
+        starts = 0
+
+        async def delayed_serve(server, sock):
+            nonlocal starts
+            starts += 1
+            serving.set()
+            await ready.wait()
+            await original_serve(server, sock)
+
+        self.addAsyncCleanup(bridge.aclose)
+        with mock.patch.object(_QuietServer, "serve", delayed_serve):
+            first = asyncio.create_task(bridge.start())
+            try:
+                await asyncio.wait_for(serving.wait(), 5)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                second = asyncio.create_task(bridge.start())
+                third = asyncio.create_task(bridge.start())
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                self.assertFalse(third.done())
+            finally:
+                ready.set()
+            await asyncio.wait_for(asyncio.gather(second, third), 5)
+        self.assertEqual(starts, 1)
+
+        door = WorkerDoor("w1", FakeTaskContext(), (Tools(),), asyncio.Queue(), tool_timeout_seconds=1)
+        server = bridge.open(door)
+        async with httpx.AsyncClient(timeout=2) as http:
+            client = McpClient(server.url, server.token)
+            await client.connect(http)
+            self.assertIn("lookup", await client.names(http))
+
     @unittest.skipUnless(ipv6_loopback(), "this host has no IPv6 loopback")
     async def test_an_ipv6_bind_is_reached_at_its_url_in_brackets(self):
         bridge = McpBridge(Bridge(bind="[::1]:0"))

@@ -11,12 +11,17 @@ import sys
 import threading
 import time
 import unittest
+from dataclasses import replace
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import yaml
+from fastapi import FastAPI
+from loguru import logger
 from pipecat.transports.smallwebrtc.connection import IceServer
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
@@ -25,6 +30,8 @@ from nemotron_voice_agent.core.delegation.app import build_core
 from nemotron_voice_agent.core.delegation.backend.control import (
     ControlVocabulary,
 )
+from nemotron_voice_agent.core.delegation.backend.harness import source as harness_source
+from nemotron_voice_agent.core.delegation.backend.harness.fabric.protocol import FabricProtocol
 from nemotron_voice_agent.core.delegation.backend.providers import (
     base as providers,
 )
@@ -36,6 +43,8 @@ from nemotron_voice_agent.core.delegation.config import (
 from nemotron_voice_agent.core.delegation.im.input import BackendTask, compose
 from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
+from nemotron_voice_agent.core.live.gateway import LiveSettings
+from nemotron_voice_agent.core.live.mount import mount_live
 from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory, pipeline
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ExampleConfig
@@ -50,6 +59,7 @@ from tests.unit.pipecat.frontend_helpers import (
     StubAdapter,
     StubReadiness,
     StubSettings,
+    clear_root_caches,
     module,
     reset_stubs,
     stub_root,
@@ -293,6 +303,7 @@ class RootTests(RootCase):
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        clear_root_caches(self)
         reset_stubs()
 
     async def test_each_session_asks_readiness_and_builds_its_adapter(self):
@@ -348,6 +359,170 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused.exception.code, "server_error")
         self.assertIn("asr is still starting", str(refused.exception))
         self.assertEqual(StubAdapter.built, [])
+
+    async def test_a_mismatched_fabric_model_refuses_the_session_before_readiness_or_peer_creation(self):
+        core = CoreSettings.parse(
+            core_block(
+                backend={
+                    "adapter": "harness",
+                    "harness": {
+                        "protocol": "fabric",
+                        "fabric": {
+                            "harness": {"adapter_id": "test.fabric.worker"},
+                            "models": {"default": {"provider": "custom", "model": "test/fabric-worker"}},
+                        },
+                    },
+                }
+            ),
+            CORE_TEXTS,
+        )
+        state = stub_root(core=core)
+        config = SessionConfig(
+            model="live-1", delegation={"type": "responses", "responses": {"model": "test/direct-backend"}}
+        )
+        with (
+            patch.object(factory, "root", return_value=state),
+            patch.object(harness_source, "find_spec", return_value=object()),
+            patch.object(FabricProtocol, "config") as sdk_config,
+            patch.object(factory, "webrtc_peer") as peer,
+        ):
+            await factory.create_frontend_adapter(SESSION, "websocket", None)
+            sdk_config.assert_not_called()
+            with self.assertRaises(ProtocolError) as refused:
+                await factory.create_frontend_adapter(config, "webrtc", [])
+            self.assertEqual(state.readiness.checks, 1)
+            matching = SessionConfig(
+                model="live-1", delegation={"type": "responses", "responses": {"model": "test/fabric-worker"}}
+            )
+            await factory.create_frontend_adapter(matching, "websocket", None)
+        self.assertEqual(refused.exception.param, "session.delegation.responses.model")
+        self.assertEqual(refused.exception.code, "responses_validation_failed")
+        self.assertEqual(state.readiness.checks, 2)
+        sdk_config.assert_called_once()
+        peer.assert_not_called()
+
+    async def test_fabric_configuration_errors_log_the_field_without_exposing_values(self):
+        sentinel = "FIXTURE_PRIVATE_VALUE"
+        model = "test/fabric-worker"
+        session = {"model": "live-1", "delegation": {"type": "responses", "responses": {"model": model}}}
+        user = {"role": "user", "content": [{"type": "input_text", "text": "Read the menu."}]}
+        requests = (
+            (
+                "POST",
+                "/v1/live/sessions",
+                {"session": session, "transport": {"type": "webrtc", "sdp": "v=0\r\nm=audio"}},
+            ),
+            ("GET", "/v1/live/info", None),
+            ("POST", "/v1/live/delegate", {"input": [user]}),
+        )
+        models = {"default": {"provider": "custom", "model": model}}
+        profile = {"harness": {"adapter_id": "test.fabric.worker"}, "models": models}
+        missing_home = "~nva-unresolved-home-fixture-a38c6f/worker"
+        cases = [
+            ({"harness": {"env": {"TOKEN": sentinel}}}, "backend.harness.env", None, requests),
+            ({"harness": {"permission": sentinel}}, "backend.harness", None, requests),
+            ({"harness": {sentinel: "unexpected key"}}, "backend.harness", None, requests),
+            (
+                {
+                    "harness": {
+                        "env": {"TOKEN": sentinel},
+                        "fabric": {**profile, "discovery": {"local_paths": [missing_home]}},
+                    }
+                },
+                "backend.harness.fabric.discovery.local_paths.0: could not resolve the home directory",
+                None,
+                requests,
+            ),
+            (
+                {"harness": {"env": {"TOKEN": sentinel}, "work_root": missing_home}},
+                "backend.harness.work_root: could not resolve the home directory",
+                None,
+                requests,
+            ),
+            (
+                {
+                    "harness": {
+                        "fabric": {**profile, "models": {**models, sentinel: {"provider": "custom", "model": False}}}
+                    }
+                },
+                "backend.harness.fabric.models.<role>.model",
+                None,
+                requests,
+            ),
+            ({"harness": {"env": {"TOKEN": sentinel}}, "slot": 17}, "core.backend.slot", None, requests),
+            ({"harness": {"env": {"TOKEN": sentinel}}, "adapter": 17}, "core.backend.adapter", None, requests),
+            (
+                {"harness": {"env": {"TOKEN": sentinel}, "protocol": 17}, "slot": 17},
+                "core.backend.slot",
+                None,
+                requests,
+            ),
+            (
+                {"harness": {"protocol": "fabirc"}},
+                "backend.harness.fabric is required with protocol fabric",
+                "acp",
+                requests[:2],
+            ),
+            ({}, "missing: nemo_fabric", "nemo_fabric", requests[:2]),
+        ]
+        if find_spec("nemo_fabric") is not None:
+            malformed = {**profile, "models": {"default": {"provider": sentinel, "model": model}}}
+            cases.append(({"harness": {"fabric": malformed}}, "models.default.provider", None, requests[:2]))
+
+        prompts = replace(factory.example_prompts(), path=Path("custom-prompts.yml"))
+        for overrides, field, missing, checks in cases:
+            with self.subTest(field=field):
+                factory.root.cache_clear()
+                factory.conversation_model.cache_clear()
+                block = {
+                    "harness": {
+                        **overrides.get("harness", {}),
+                        "protocol": overrides.get("harness", {}).get("protocol", "fabric"),
+                        "fabric": overrides.get("harness", {}).get("fabric", profile),
+                    },
+                    "adapter": overrides.get("adapter", "harness"),
+                    "slot": overrides.get("slot", "thinker-llm"),
+                    "prompt": "generic",
+                }
+                config = ExampleConfig.model_validate({**EXAMPLE_SETTINGS, "core": {"backend": block}})
+                app = FastAPI()
+                mount_live(
+                    app,
+                    factory=factory.create_frontend_adapter,
+                    describe=factory.describe,
+                    core=factory.core,
+                    settings=LiveSettings(api_token="test-token"),
+                )
+                logs = []
+                sink = logger.add(logs.append, level="ERROR", diagnose=True)
+                try:
+                    with (
+                        patch.object(factory, "example_config", return_value=config),
+                        patch.object(factory, "example_prompts", return_value=prompts),
+                        patch.object(factory.ExampleCatalog, "read", return_value=CATALOG),
+                        patch.object(factory, "frontend_adapters", return_value={"cascade": StubAdapter}),
+                        patch.object(
+                            harness_source, "find_spec", side_effect=lambda name, absent=missing: name != absent or None
+                        ),
+                    ):
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=app),
+                            base_url="http://127.0.0.1",
+                            headers={"Authorization": "Bearer test-token"},
+                        ) as client:
+                            for method, path, payload in checks:
+                                response = await client.request(method, path, json=payload)
+                                self.assertEqual(response.status_code, 503)
+                                self.assertNotIn(sentinel, response.text)
+                finally:
+                    logger.remove(sink)
+                self.assertEqual(len(logs), len(checks))
+                for log in logs:
+                    self.assertIn(field, log)
+                    self.assertIsNone(log.record["exception"])
+                    self.assertNotIn(sentinel, log)
+                    if field == "core.backend.slot":
+                        self.assertIn("the shipped fbl_prompts.yaml", log)
 
     async def test_slow_reads_and_builds_stay_off_the_event_loop(self):
         ticks, during = [], []

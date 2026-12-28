@@ -6,11 +6,20 @@
 from __future__ import annotations
 
 import contextlib
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Annotated, Any
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import AfterValidator, BeforeValidator, ConfigDict, Field, PrivateAttr, StrictStr, model_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictStr,
+    ValidationError,
+    model_validator,
+)
 
 from nemotron_voice_agent.core.delegation.config import (
     FORMAT_ERRORS,
@@ -20,7 +29,9 @@ from nemotron_voice_agent.core.delegation.config import (
     WholeNumber,
 )
 from nemotron_voice_agent.core.delegation.tables import pick
+from nemotron_voice_agent.core.strict_settings import AbsoluteHostPath, ConfigurationError
 
+from .fabric.settings import FabricSettings, fabric_error_field
 from .protocol import PERMISSIONS, PROTOCOLS, Agent, HarnessProtocol, PermissionAnswer
 
 # The default lies outside any git checkout, and outside /tmp, where another program's stray .git could make /tmp the
@@ -135,13 +146,6 @@ def _shown(url: str | None) -> str | None:
     return urlunsplit((scheme, netloc.rpartition("@")[2], path, "", ""))
 
 
-def _absolute(path: Path) -> Path:
-    path = path.expanduser()
-    if not path.is_absolute():
-        raise ValueError("must be an absolute path (or start with ~)")
-    return path
-
-
 # A list of non-empty strings; an empty one, or null, is none: pass_env: null passes no variable.
 Strings = Annotated[tuple[Text, ...], BeforeValidator(lambda value: value or ())]
 
@@ -149,7 +153,7 @@ Strings = Annotated[tuple[Text, ...], BeforeValidator(lambda value: value or ())
 class HarnessSettings(Settings):
     """The ``backend.harness`` block, every name turned into what it names when it is validated."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, title="backend.harness")
+    model_config = ConfigDict(extra="forbid", frozen=True, title="backend.harness", hide_input_in_errors=True)
 
     protocol_name: Text = Field("acp", alias="protocol")
     agent_name: Text = Field("acp", alias="agent")
@@ -174,13 +178,14 @@ class HarnessSettings(Settings):
     tool_timeout_seconds: Seconds = 60.0
     bridge: Bridge = Field(default_factory=lambda: Bridge(advertise="http://127.0.0.1:8791"))
     # Where the work folders of the runtime processes go; null: DEFAULT_WORK_ROOT.
-    work_root: Annotated[Path, BeforeValidator(lambda value: value or DEFAULT_WORK_ROOT), AfterValidator(_absolute)] = (
-        Field(DEFAULT_WORK_ROOT, validate_default=True)
+    work_root: Annotated[AbsoluteHostPath, BeforeValidator(lambda value: value or DEFAULT_WORK_ROOT)] = Field(
+        DEFAULT_WORK_ROOT, validate_default=True
     )
     env: dict[str, StrictStr] = {}
     pass_env: Strings = ("PATH", "LANG", "LC_ALL", "TZ")
     agents: dict[str, Any] = {}
     prompts: HarnessPrompts
+    fabric: FabricSettings | None = None
 
     _protocol: Any = PrivateAttr(None)
     _permission: Any = PrivateAttr(None)
@@ -192,6 +197,13 @@ class HarnessSettings(Settings):
         Raises:
             ValueError: A name no table has, a block the protocol refuses, or ``max_running`` over a process's turns.
         """
+        if (self.protocol_name == "fabric") != (self.fabric is not None):
+            raise ConfigurationError("backend.harness.fabric is required with protocol fabric and forbidden otherwise")
+        if self.fabric is not None and (unsupported := self.model_fields_set & {"env", "pass_env"}):
+            fields = ", ".join(f"backend.harness.{field}" for field in sorted(unsupported))
+            raise ConfigurationError(
+                f"Remove {fields} for Fabric. Configure the local process or OpenShell sandbox environment."
+            )
         block = self.model_dump(by_alias=True)
         protocol = pick(PROTOCOLS, self.protocol_name, "harness protocol")().from_settings(block)
         permission = pick(PERMISSIONS, self.permission_name, "permission answer")()()
@@ -202,9 +214,43 @@ class HarnessSettings(Settings):
                 f"{self.agent_name!r} runs at most {turns} turns at once, and a turn waiting for the app holds its "
                 "place"
             )
-        settings = self.model_copy(update={"turns_per_process": turns})
+        bridge = self.bridge
+        if (
+            "bridge" not in self.model_fields_set
+            and self.fabric is not None
+            and self.fabric.environment.provider == "local"
+        ):
+            bridge = Bridge(bind="127.0.0.1:0")
+        updates: dict[str, Any] = {"turns_per_process": turns, "bridge": bridge}
+        if "pass_env" not in self.model_fields_set and (extra := getattr(protocol.agent, "default_pass_env", ())):
+            updates["pass_env"] = (*self.pass_env, *extra)
+        settings = self.model_copy(update=updates)
         settings._protocol, settings._permission = protocol, permission
         return settings
+
+    @classmethod
+    def parse(cls, block: Mapping[str, Any]) -> HarnessSettings:
+        """Validate harness settings and report Fabric configuration errors without their inputs."""
+        if block.get("protocol") != "fabric" and block.get("fabric") is None:
+            return cls.model_validate(block)
+        try:
+            return cls.model_validate(block)
+        except ValidationError as refused:
+            issue = refused.errors(include_input=False, include_url=False)[0]
+            field = fabric_error_field("backend.harness", issue["loc"], issue["type"])
+            reason = issue.get("ctx", {}).get("error")
+            if isinstance(reason, ConfigurationError):
+                message = str(reason)
+            elif issue["type"] == "missing":
+                message = "Field required"
+            else:
+                message = f"Invalid configuration ({issue['type']})"
+            raise ConfigurationError(f"{field}: {message}") from None
+
+    @property
+    def fixed_model(self) -> str | None:
+        """Return the runtime profile's model if it serves a fixed one."""
+        return self.fabric.models.default.model if self.fabric is not None else None
 
     @property
     def protocol(self) -> HarnessProtocol:
@@ -223,6 +269,15 @@ class HarnessSettings(Settings):
 
     def describe(self) -> dict:
         """Return the settings as plain JSON, without environment values or what in a URL may carry a credential."""
+        if self.fabric is not None:
+            return {
+                "protocol": self.protocol_name,
+                "agent": self.agent.name,
+                "environment": self.fabric.environment.provider,
+                "max_running": self.max_running,
+                "turns_per_process": self.turns_per_process,
+                "bridge": _shown(self.bridge.advertise),
+            }
         return {
             "protocol": self.protocol_name,
             "agent": self.agent_name,

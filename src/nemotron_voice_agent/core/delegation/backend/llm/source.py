@@ -89,9 +89,11 @@ class LlmSource:
                 f"The backend does not serve the model {model!r}: it is not in the model catalog"
             ) from None
 
-    def new(self, *, tools: Sequence[ToolSource] | None = None) -> LlmAdapter:
+    def new(self, *, tools: Sequence[ToolSource] | None = None, model_override: str | None = None) -> LlmAdapter:
         """Return the backend of a new IM session: fresh server tool sources, and a failed round tried again."""
-        return LlmAdapter(self, tools=self.tools() if tools is None else tools, retryable=can_clear_up)
+        return LlmAdapter(
+            self, tools=self.tools() if tools is None else tools, retryable=can_clear_up, model_override=model_override
+        )
 
     def new_one_shot(self) -> LlmAdapter:
         """Return the backend of one stateless request: no server tools, and only a round that never opened tried again.

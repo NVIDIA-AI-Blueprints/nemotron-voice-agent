@@ -19,6 +19,7 @@ from nemotron_voice_agent.core.live.protocol.config import (
     DEFAULT_RECONNECT_GRACE_SECONDS,
     MAX_RECONNECT_GRACE_SECONDS,
 )
+from nemotron_voice_agent.core.strict_settings import ConfigurationError
 
 Describe = Callable[[], Awaitable[dict]]
 
@@ -97,7 +98,11 @@ def add_extras(app: FastAPI, gateway: LiveGateway, describe: Describe | None = N
     async def info(request: Request) -> dict:
         """Describe the server: the voices, the session limit and what the serving example's ``describe`` adds."""
         gateway.authorize(request)
-        described = await describe() if describe is not None else {}
+        try:
+            described = await describe() if describe is not None else {}
+        except ConfigurationError as refused:
+            logger.error("The delegation core could not be configured: {}", refused)
+            raise HTTPException(503, "The delegation core is not available") from None
         return {
             "voices": sorted(LIVE_VOICES),
             "max_sessions": gateway.settings.max_sessions,

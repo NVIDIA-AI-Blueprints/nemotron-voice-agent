@@ -107,6 +107,12 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.runtime_label, "hermes")
         self.assertIn("HERMES_HOME", settings.pass_env)
 
+    def test_an_explicit_hermes_pass_env_replaces_the_default(self):
+        block = {"agent": "hermes", "command": ["hermes", "acp"]}
+        for selected in ([], ["PATH"]):
+            with self.subTest(selected=selected):
+                self.assertEqual(parse({**block, "pass_env": selected}).pass_env, tuple(selected))
+
     def test_a_bad_block_fails_when_the_core_is_built(self):
         hermes = {"command": ["x"], "agent": "hermes", "agents": AGENT_BLOCKS}
         cases = {

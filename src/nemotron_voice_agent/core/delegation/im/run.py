@@ -1107,6 +1107,14 @@ class TaskRun:
         """Check whether the business worker may dispatch a call."""
         return not self.waiting_for_reply() and self.permits_output(allow_detached=self.after_call)
 
+    def has_unsettled_app_calls(self) -> bool:
+        """Return whether the round still has an app call without a definite outcome."""
+        actions = self.session.ledger.actions
+        return any(
+            (action := actions.get(call_id)) is None or not action.ended or action.state == "unclear"
+            for call_id in self.app_calls
+        )
+
     def waiting_for_reply(self) -> bool:
         """Tell the adapter that Core has the invocation's final reply."""
         return self.presentation.blocking_question is not None or self.presentation.tool_answer is not None
