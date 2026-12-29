@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <a id="v2-5-0"></a>
 
-## [2.5.0]
+## [2.5.0] - TBD
 
 ### Added
 

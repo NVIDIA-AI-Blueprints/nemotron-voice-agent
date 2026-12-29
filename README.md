@@ -28,7 +28,15 @@ The blueprint provides reference pipelines for building and evaluating voice age
 
 ## 📣 News
 
-Highlights from the [2.4.0 changelog](CHANGELOG.md#v2-4-0) include the following:
+Highlights from the [2.5.0 changelog](CHANGELOG.md#v2-5-0) include the following:
+
+- **[TBD] v2.5.0**
+  - Vision Assistant Subagents example with live webcam vision and uploaded image, audio, and video analysis.
+  - Frontend/Backend Live on LiveKit with a standalone `/v1/live` gateway.
+  - Audio Decision model for turn detection and voice emotion in the Generic Assistant.
+
+<details>
+<summary>Previous releases</summary>
 
 - **[December 2026] v2.4.0**
   - Generic Assistant on LiveKit Agents with Cloud, Server, Single GPU, and optional SIP phone call profiles.
@@ -36,9 +44,6 @@ Highlights from the [2.4.0 changelog](CHANGELOG.md#v2-4-0) include the following
   - Nemotron 3.5 Transcribe ASR on Server and Single GPU recipes.
   - NVIDIA Dynamo recipes for the Generic and Multilingual Assistants.
   - Nemotron 3.5 Super VL on NVIDIA Cloud.
-
-<details>
-<summary>Previous releases</summary>
 
 - **[October 2026] v2.3.1**
   - Nemotron 3.5 Bolt E4B on NVIDIA Cloud, server, and single-GPU hosts, with Conversational Mode.

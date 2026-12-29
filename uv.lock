@@ -1935,7 +1935,7 @@ wheels = [
 
 [[package]]
 name = "nemotron-voice-agent"
-version = "2.4.0"
+version = "2.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "loguru" },
@@ -2022,15 +2022,15 @@ harness = [
 livekit = [
     { name = "aiortc", specifier = ">=1.17.2,<2" },
     { name = "av", specifier = ">=14.0.0,<20.0.0" },
-    { name = "fastapi", specifier = ">=0.141.1" },
-    { name = "httpx", specifier = ">=0.28.1" },
-    { name = "jiter", specifier = ">=0.16.0" },
+    { name = "fastapi", specifier = ">=0.141.1,<0.142" },
+    { name = "httpx", specifier = ">=0.28.1,<0.29" },
+    { name = "jiter", specifier = ">=0.16.0,<0.17" },
     { name = "livekit-agents", specifier = ">=1.9.2,<2" },
     { name = "livekit-plugins-nvidia", specifier = ">=1.9.2,<2" },
     { name = "livekit-plugins-openai", specifier = ">=1.9.2,<2" },
     { name = "livekit-plugins-silero", specifier = ">=1.9.2,<2" },
-    { name = "uvicorn", specifier = ">=0.52.0" },
-    { name = "websockets", specifier = ">=14.0" },
+    { name = "uvicorn", specifier = ">=0.52.0,<0.53" },
+    { name = "websockets", specifier = ">=14.0,<16" },
 ]
 pipecat = [
     { name = "imageio-ffmpeg", specifier = ">=0.5.1" },

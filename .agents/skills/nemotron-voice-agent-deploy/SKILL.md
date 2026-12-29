@@ -3,7 +3,7 @@ name: nemotron-voice-agent-deploy
 description: Deploy and configure Nemotron Voice Agent using root Compose recipe profiles. Use when deploying, troubleshooting authentication and startup, or changing `.env`, prompts, default services, LLM settings, or speaker labels of a running deployment. Not for Pipecat version upgrades or `pipeline.py` changes (use nemotron-voice-agent-upgrade-pipecat), or for building a new voice-agent project (use nemotron-voice-agent-builder).
 license: CC-BY-4.0 AND Apache-2.0
 metadata:
-  version: "2.4.0"
+  version: "2.5.0"
   author: NVIDIA Voice Agent Team <nemotron-voice-agent@nvidia.com>
   tags: [deployment, docker-compose, voice-agent, nemotron]
 ---
