@@ -64,7 +64,7 @@ _WORK_TEXT_VALUES = {
 class FixedLines(StrictSettings):
     """The voice's fixed lines (``agent_prompts.Lines``), said word for word but ``intro``, which the writer words.
 
-    An empty line says nothing.
+    An empty line says nothing. The UI bot sets ``greeting`` from its channel's ``agent_prompts.Greeting`` entry.
     """
 
     apology: StrictStr
@@ -74,7 +74,7 @@ class FixedLines(StrictSettings):
     app_wait_line: StrictStr
     holding: StrictStr
     intro: StrictStr
-    greeting: StrictStr
+    greeting: StrictStr = ""
 
 
 class WriterNotes(StrictSettings):
@@ -259,6 +259,13 @@ class Prompts:
         if not content.strip():
             raise KeyError(f"agent_prompts.{group}.{name} in {self.path} has no text")
         return content.strip()
+
+    def channel_lines(self, channel: str) -> FixedLines:
+        """Return the lines with the UI bot channel's ``Greeting`` entry as its greeting, when the catalog has one."""
+        entries = self.agent_prompts.get("Greeting")
+        if not isinstance(entries, Mapping) or channel not in entries:
+            return self.lines
+        return self.lines.model_copy(update={"greeting": self.text("Greeting", channel)})
 
     def preset_routing(self, name: str) -> str:
         """Read optional Talker-only instructions for a catalog preset."""

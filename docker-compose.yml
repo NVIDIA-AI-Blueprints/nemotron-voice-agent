@@ -12,7 +12,7 @@ name: nemotron-voice-agent
 #   multilingual-assistant       Cascaded Multilingual ASR + LLM + TTS Pipeline (Multilingual Assistant)
 #   omni-assistant               Cascaded Omni LLM + TTS Pipeline (Omni Assistant)
 #   vision-assistant-subagents   Cascaded ASR + VLM + TTS Multi-Agent Pipeline (Vision Assistant Subagents)
-#   frontend-backend-live        Cascaded Frontend/Backend Live Pipeline (Bluebird Cafe)
+#   frontend-backend-live        Cascaded Frontend/Backend Live Pipeline (Demo Air)
 #   generic-assistant-livekit    Generic Assistant on LiveKit Agents
 #
 # Hardware targets:

@@ -82,7 +82,8 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
         self.chat, self.body = frontend_helpers.ScriptedChat(), {"pipeline_mode": "frontend-backend-live"}
         self.frontends, self.running = [], asyncio.Event()
         self.transport, self.stt, self.tts = FakeTransport(), FakeSTT(), frontend_helpers.SentenceTTS()
-        config = factory.example_config()
+        shipped = factory.example_config()  # the whole calls below run the cafe channel, one setting away
+        config = shipped.model_copy(update={"ui_bot": shipped.ui_bot.model_copy(update={"channel": "cafe"})})
         core = factory.ui_bot_core(config)
         cascade = LiveConfig.model_validate(factory.with_display_label(factory.adapter_block(config), core))
         case = self
@@ -133,7 +134,7 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
             built.worker.add_event_handler("on_pipeline_started", lambda worker, frame: case.running.set())
             return built
 
-        root = pipeline.BotRoot(cascade, core, config.ui_bot.channel, frontend_helpers.CATALOG)
+        root = pipeline.BotRoot(cascade, core, config.ui_bot, frontend_helpers.CATALOG)
         self.enterContext(patch.dict(pipeline.LLM_SERVICES, {"json": ScriptedTalker}))
         for name, value in {
             "bot_root": lambda: root,
@@ -180,8 +181,8 @@ class GreetingTests(BotCase):
                 frontend_helpers.decision("speak", "I can help with the menu and pickup orders."),
             ]
         )
-        talker = f"{PROMPTS_FILE['cafe']['content'].rstrip()}\nKeep the greeting brief."
-        self.body.update(system_prompt="detailed thinking off", prompt_key="cafe", prompt_content=talker)
+        talker = f"{PROMPTS_FILE['assistant']['content'].rstrip()}\nKeep the greeting brief."
+        self.body.update(system_prompt="detailed thinking off", prompt_key="assistant", prompt_content=talker)
         self.enterContext(patch.dict(os.environ))
         for name in ("PROMPT_FILE_PATH", "PROMPT_SELECTOR"):
             os.environ.pop(name, None)
@@ -208,6 +209,8 @@ class GreetingTests(BotCase):
         self.assertIn(routing, self.chat.requests[1]["messages"][0]["content"])
         self.assertEqual(self.aggregator_welcome, [True])
         self.assertIn("caller", [message["kind"] for message in frontend.voice.conversation()])
+        fallback = PROMPTS_FILE["agent_prompts"]["Greeting"]["cafe"]["content"]
+        self.assertEqual(frontend.voice.lines.greeting, fallback)  # said if the greeting cannot be worded
 
     async def test_with_the_welcome_off_nothing_greets(self):
         self.welcome = False

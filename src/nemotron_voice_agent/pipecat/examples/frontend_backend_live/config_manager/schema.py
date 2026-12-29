@@ -149,7 +149,10 @@ class FrontendChoice(StrictModel):
 class UiBotConfig(StrictModel):
     """The repository UI bot's own settings (``ui_bot``)."""
 
+    # The domain: it names the talker's channel context, routing and greeting, and the backend's prompt and tools.
     channel: Name
+    # Whether speech reads amounts such as $4.50 as money.
+    expand_currency_amounts: bool = False
     # What the bot's own core changes in the core's settings, merged over them key by key.
     core: dict[str, Any] = {}
 
@@ -165,5 +168,6 @@ class ExampleConfig(StrictModel):
 
     @property
     def ui_bot_core(self) -> dict[str, Any]:
-        """The UI bot's delegation core settings: the core's, with ``ui_bot.core`` merged over them."""
-        return merged(self.core, self.ui_bot.core)
+        """The UI bot's delegation core settings: the core's, the channel's prompt and tools, then ``ui_bot.core``."""
+        channel = self.ui_bot.channel
+        return merged(merged(self.core, {"backend": {"prompt": channel, "tools": {channel: {}}}}), self.ui_bot.core)

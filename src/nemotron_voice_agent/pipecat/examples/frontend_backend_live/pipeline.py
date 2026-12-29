@@ -19,7 +19,7 @@ from pipecat.services.nvidia.tts import NvidiaTTSSettings
 from pipecat.workers.runner import WorkerRunner
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig, UiBotConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core, log_trace
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
@@ -73,11 +73,11 @@ BACKEND_BODY_PREFIX = "thinker_"
 
 @dataclass(frozen=True)
 class BotRoot:
-    """What the UI bot reads once: the cascade's settings, its core and channel, and the catalog."""
+    """What the UI bot reads once: the cascade's settings, its core, its own settings, and the catalog."""
 
     cascade: LiveConfig
     core: CoreSettings
-    channel: str
+    ui_bot: UiBotConfig
     catalog: ExampleCatalog
 
 
@@ -89,7 +89,7 @@ def bot_root() -> BotRoot:
     pick(frontend_adapters(), config.frontend.adapter, "frontend adapter")
     core = ui_bot_core(config)
     cascade = LiveConfig.model_validate(with_display_label(adapter_block(config), core))
-    return BotRoot(cascade, core, config.ui_bot.channel, ExampleCatalog.read())
+    return BotRoot(cascade, core, config.ui_bot, ExampleCatalog.read())
 
 
 def ui_prompt_layout(*, llm_id: str = "") -> list[dict[str, Any]]:
@@ -104,10 +104,10 @@ def _prompt_layout(state: BotRoot, prompts: PromptSet, style: str) -> list[dict[
     talker = pick(LLM_SERVICES, style, "talker_style")
     backend = state.core.backend
     return [
-        *frontend_layout(prompts, routing_entries=talker.routing_entries, channel=state.channel),
+        *frontend_layout(prompts, routing_entries=talker.routing_entries, channel=state.ui_bot.channel),
         *backend_layout(
             prompt=backend.prompt,
-            channel=state.channel,
+            channel=state.ui_bot.channel,
             result_format=state.core.delegation.result_format,
             model_conductor=_has_model_conductor(backend.adapter, backend.blocks.get(backend.adapter, {})),
             harness=backend.adapter == "harness",
@@ -156,7 +156,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             part["key"] for group in layout for part in group["parts"] if "key" in part and part.get("editable")
         }
         prompts = prompts.with_overrides(overrides, editable=editable)
-    channel = prompts.text("Channel", state.channel)
+    channel = prompts.text("Channel", state.ui_bot.channel)
     core_settings, backend_instructions = state.core, ui_bot_instructions(prompts, channel)
 
     talker = pick(LLM_SERVICES, talker_style, "talker_style")
@@ -169,7 +169,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     logger.info(f"Backend: adapter={core_settings.backend.adapter}, model={endpoints(None).model}")
     turn_end = SmartTurn(cascade.speech)
     stt = build_stt(body, catalog.service("asr"))
-    tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel == "cafe")
+    tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.ui_bot.expand_currency_amounts)
 
     talker_entry = catalog.entry(cascade.slot, selected)
     system_prompt = body.get("system_prompt", "") or talker_entry.get("system_prompt", "")
@@ -236,7 +236,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             config=cascade,
             talker=talker.from_config(frontend_endpoint, cascade.reliability, response_format),
             prompts=prompts.cascade,
-            lines=prompts.lines,
+            lines=prompts.channel_lines(state.ui_bot.channel),
             seed=messages,
             stt=stt,
             tts=tts,
@@ -244,7 +244,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             delegation=delegation,
             item_text=message_text,
             display=lambda worker: cards,
-            preset_routing=prompts.preset_routing(prompt_key),
+            preset_routing=prompts.preset_routing(state.ui_bot.channel),
         ),
         FrontendEdges(
             inputs=[transport.input(), *audio_recorder.inputs],
