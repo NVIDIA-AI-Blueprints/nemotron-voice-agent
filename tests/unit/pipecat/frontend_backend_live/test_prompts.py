@@ -34,12 +34,19 @@ class PromptFileTests(unittest.TestCase):
     def test_a_named_prompt_is_read_stripped_or_refused(self):
         self.assertEqual(LOADED.text("Channel", "cafe"), GROUPS["Channel"]["cafe"]["content"].strip())
         where = re.escape(str(PROMPTS_PATH))
-        unknown = rf"agent_prompts\.Backend\.kiosk was not found in {where}; known: cafe, generic"
+        unknown = rf"agent_prompts\.Backend\.kiosk was not found in {where}; known: cafe, airline, generic"
         with self.assertRaisesRegex(KeyError, unknown):
             LOADED.text("Backend", "kiosk")
         blank = replace(LOADED, agent_prompts={"Channel": {"cafe": {"content": " \n"}}})
         with self.assertRaisesRegex(KeyError, rf"agent_prompts\.Channel\.cafe in {where} has no text"):
             blank.text("Channel", "cafe")
+
+    def test_each_ui_channel_has_its_routing_backend_and_greeting(self):
+        for channel in GROUPS["Channel"]:
+            for group in ("Routing", "Backend", "Greeting"):
+                self.assertTrue(LOADED.text(group, channel), f"{group}.{channel}")
+        self.assertEqual(LOADED.channel_lines("airline").greeting, LOADED.text("Greeting", "airline"))
+        self.assertEqual(LOADED.channel_lines("kiosk"), LOADED.lines)  # a catalog without the entry keeps its lines
 
     def test_the_lines_are_every_line_the_voice_says(self):
         lines = GROUPS["Lines"]
@@ -50,8 +57,8 @@ class PromptFileTests(unittest.TestCase):
             ),
             "a missing line": ({k: v for k, v in lines.items() if k != "holding"}, "holding\n  Field required"),
             "an entry above its line": (
-                {"greeting.extra": {"content": "Hi."}, **lines},
-                "the entry greeting names a place that another text holds",
+                {"holding.extra": {"content": "Hi."}, **lines},
+                "the entry holding names a place that another text holds",
             ),
         }.items():
             refused = rf"agent_prompts\.Lines in .*: (?s:.*){message}"

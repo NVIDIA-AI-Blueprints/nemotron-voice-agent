@@ -51,13 +51,13 @@ The **Prompts** tab shows the configured prompt sections in request order for th
 
 The Talker receives recent conversation, a work summary, and any caller input awaiting a routing decision, in that order. The work summary groups tasks by request and distinguishes active work from results awaiting speech.
 
-Built-in presets share speaking instructions between the Talker and Writer. Put the Talker's preset-specific delegation rules under `agent_prompts.Routing.<preset>`. Say which requests need a fresh check and which can use an earlier reply.
+Built-in presets share speaking instructions between the Talker and Writer. Put the Talker's delegation rules under `agent_prompts.Routing.<name>`, named by the UI bot's `ui_bot.channel` or by the Live talker prompt. Say which requests need a fresh check and which can use an earlier reply.
 
 The Writer receives caller turns and played assistant words as conversation history. Pending work, unfinished wording, and ready results appear separately. The Writer returns one plain-text reply.
 
 Before connecting, open an editable section and select **Edit**, then **Save**. Saved edits apply to new sessions for this example in the same browser. If a section appears in several calls, the edit applies to each call. Select **Reset** to restore the section’s built-in text. Edit the YAML to change the server defaults.
 
-A `PROMPT_FILE_PATH` override supplies the full catalog. Start with the [Live prompt catalog](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/prompts.yaml) and customize its instructions. Include the required `Cascade`, `Lines`, and `Core` entries and tool schemas. Restart the server after editing Core entries or the default backend prompt.
+A `PROMPT_FILE_PATH` override supplies the full catalog. Start with the [Live prompt catalog](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/prompts.yaml) and customize its instructions. Include the required `Cascade`, `Lines`, and `Core` entries and tool schemas, and the `Channel`, `Backend`, and `Greeting` entries of the UI bot's channel. Restart the server after editing Core entries or the default backend prompt.
 
 When an older catalog defines `Cascade.json_rules` and omits `Cascade.writer_rules`, the Writer uses the built-in plain-text rule.
 

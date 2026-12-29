@@ -119,7 +119,7 @@ pipecat:
           magpie-zeroshot-tts:
             synthesis_mode: per_sentence
       defaults:
-        prompt: [cafe]
+        prompt: [assistant]
       bot: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:bot
       ui_backend_tools: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:ui_backend_tools
       ui_prompt_layout: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:ui_prompt_layout
@@ -141,15 +141,14 @@ pipecat:
               pass_env: [PATH, LANG, LC_ALL, TZ, HERMES_HOME]
               runtime_label: hermes
         ui_bot:
-          channel: cafe
+          # airline or cafe: picks the channel context, routing and greeting, and the backend's prompt and tools.
+          channel: airline
+          expand_currency_amounts: true
           core:
             delegation:
               result_format: speak_display
             backend:
               adapter: llm
-              prompt: cafe
-              tools:
-                cafe: {}
       live:
         factory: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:create_frontend_adapter
         describe: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:describe

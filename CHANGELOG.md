@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Frontend/Backend Live browser example.** The UI bot is now Demo Air, a made-up airline assistant for flight search, status, bookings, and changes. For the Bluebird Cafe assistant, set `ui_bot.channel` to `cafe` (refer to `examples_registry.yaml`). A custom `PROMPT_FILE_PATH` catalog needs the `Channel`, `Routing`, `Backend`, and `Greeting` entries of that channel.
 - **Steadier sessions under heavy load.** A multi-worker server spreads new sessions evenly across its workers, including bursts of simultaneous connections. A worker full of sessions no longer refuses new clients with a health-check timeout, and new sessions no longer pause the ones already running. The Generic and Multilingual Assistants also use less CPU per session.
 
 <a id="v2-5-0"></a>

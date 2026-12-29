@@ -1360,9 +1360,11 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(work.entries["del_1"].news)
 
     async def test_the_greeting_is_worded_or_uses_its_fallback_and_retains_only_played_words(self):
-        for script, said in (((writer_reply("Hi, I'm Remy."),), "Hi, I'm Remy."), ((_timeout(),), LINES.greeting)):
+        fallback = "Hi, I'm Remy from Bluebird Cafe."
+        for script, said in (((writer_reply("Hi, I'm Remy."),), "Hi, I'm Remy."), ((_timeout(),), fallback)):
             with self.subTest(said=said):
                 async with CallHarness(*script, decision("wait")) as call:
+                    call.voice.lines = LINES.model_copy(update={"greeting": fallback})
                     call.talker.response_format = RESPONSE_FORMATS["none"]
                     call.voice.greet(LINES.intro)
                     await call.until(lambda said=said: call.said() == [said], "the greeting")

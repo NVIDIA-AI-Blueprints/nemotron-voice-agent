@@ -39,6 +39,14 @@ class ConfigTests(unittest.TestCase):
         self.assertLess(cascade.delegation.app_wait_seconds, deadline)
         self.assertEqual(cascade.speech, SpeechConfig())
 
+    def test_the_ui_bot_channel_names_the_backend_prompt_and_tools(self):
+        settings = {**example(), "core": {"backend": {"prompt": "generic"}}}
+        self.assertEqual(
+            ExampleConfig.model_validate(settings).ui_bot_core["backend"], {"prompt": "cafe", "tools": {"cafe": {}}}
+        )
+        settings["ui_bot"] = {"channel": "cafe", "core": {"backend": {"prompt": "kiosk"}}}
+        self.assertEqual(ExampleConfig.model_validate(settings).ui_bot_core["backend"]["prompt"], "kiosk")
+
     def test_a_bad_setting_is_refused_with_its_place(self):
         for bad, message in (
             ({**example(), "oops": 1}, "oops\n.*Extra inputs are not permitted"),

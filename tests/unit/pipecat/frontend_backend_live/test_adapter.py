@@ -253,8 +253,11 @@ class FromConfigTests(unittest.TestCase):
         prompts = adapter.prompts
         self.assertIn(settings.live.prompt, prompts.agent_prompts["Talker"])
         self.assertEqual(adapter.instructions, prompts.text("Talker", "generic"))
-        for cafe in ("Bluebird", "Remy", prompts.text("Channel", "cafe")):
-            self.assertNotIn(cafe, adapter.instructions)
+        for channel in ("cafe", "airline"):
+            for text in (prompts.text("Channel", channel), prompts.text("Greeting", channel)):
+                self.assertNotIn(text, adapter.instructions)
+        for name in ("Bluebird", "Remy", "Demo Air", "Ava"):
+            self.assertNotIn(name, adapter.instructions)
 
     def test_describe_is_the_adapters_half_of_info_with_no_key(self):
         info = CascadeAdapter.describe(TALKER_SETTINGS, FakeCatalog())

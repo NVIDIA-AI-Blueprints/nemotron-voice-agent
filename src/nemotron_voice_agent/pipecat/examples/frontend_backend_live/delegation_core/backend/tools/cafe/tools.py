@@ -5,15 +5,13 @@
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from ..session import Readback, SessionTools, spoken_amounts
 from .schemas import CAFE_TOOLS
 
 if TYPE_CHECKING:
@@ -35,10 +33,7 @@ _MENU_NAME_PATTERNS = [
     for name in sorted((item[1] for item in MENU), key=len, reverse=True)
 ]
 _MENU_NAMES = re.compile(rf"\b({'|'.join(_MENU_NAME_PATTERNS)})s?\b", re.IGNORECASE)
-_USD_AMOUNTS = re.compile(r"\$(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\.[0-9]{2}(?![0-9]|[.,][0-9])")
 
-# The schemas are the one list of tools; each name is a method of CafeTools.
-TOOL_NAMES = frozenset(tool["name"] for tool in CAFE_TOOLS)
 SIZES = {"small": 0, "medium": 0.5, "large": 1}
 SNACK_CATEGORIES = frozenset({"pastry", "food"})
 MODIFIERS = {
@@ -67,35 +62,23 @@ def _size_price(item, size):
     return item[3] + (SIZES[size] if item[4] else 0)
 
 
-@dataclass(frozen=True)
-class CartReadback:
-    """The caller turn and pre-existing publications when a task obtained this cart."""
-
-    caller_sequence: int
-    prior_publications: frozenset[str]
-
-
-class CafeTools:
+class CafeTools(SessionTools):
     """One IM session's cart and orders, in memory: a server tool source made fresh for each session."""
 
     label: ClassVar[str] = "cafe"
+    # The schemas are the one list of tools; each name is a method of CafeTools.
+    tool_names: ClassVar[frozenset[str]] = frozenset(tool["name"] for tool in CAFE_TOOLS)
     read_only_tools: ClassVar[frozenset[str]] = frozenset({"get_menu"})
+    contextual: ClassVar[frozenset[str]] = frozenset({"place_order"})
 
     def __init__(self):
         """Start with an empty cart."""
+        super().__init__()
         self.lines = []
         self.line_seq, self.order_seq = 0, 41
         self.last_order = None
-        self.by_call = {}
-        self._readbacks: dict[str, CartReadback] = {}
+        self._readbacks: dict[str, Readback] = {}
         self._preview_sequence: int | None = None
-
-    @classmethod
-    def from_settings(cls, block: Mapping[str, Any]) -> CafeTools:
-        """Return a fresh cart from its ``backend.tools.cafe`` block, which must be empty."""
-        if not isinstance(block, Mapping) or block:
-            raise ValueError(f"backend.tools.{cls.label} takes no settings; got {block!r}")
-        return cls()
 
     def tools(self) -> list[dict]:
         """Return a copy of the cafe's function tools in the Responses shape, so a caller cannot change the schemas."""
@@ -120,29 +103,12 @@ class CafeTools:
             "currency": "USD",
         }
 
-    async def execute(self, call_id: str, name: str, arguments: str) -> str:
-        """Run a tool without playback or caller-turn evidence."""
-        return await self.execute_with_context(call_id, name, arguments, None)
-
-    async def execute_with_context(
-        self, call_id: str, name: str, arguments: str, context: ToolCallContext | None
-    ) -> str:
-        """Run a call with host-published evidence and keep one receipt for its call ID."""
-        # A repeated call_id must not add a second item or place a second order.
-        if call_id in self.by_call:
-            return self.by_call[call_id]
-        if name not in TOOL_NAMES:
-            result = {"status": "error", "error": f"Unknown tool: {name}"}
-        else:
-            try:
-                parsed = json.loads(arguments)
-                result = self.place_order(parsed, context) if name == "place_order" else getattr(self, name)(parsed)
-                if name == "manage_cart" and result["action"] == "view" and self._preview_sequence is None:
-                    self._remember_cart(context)
-            except (ValueError, TypeError, KeyError, StopIteration, AttributeError) as exc:
-                result = {"status": "error", "error": str(exc)}
-        self.by_call[call_id] = json.dumps(result)
-        return self.by_call[call_id]
+    def run(self, name: str, args: dict[str, Any], context: ToolCallContext | None) -> dict[str, Any]:
+        """Run a tool, and remember a cart view as a readback."""
+        result = super().run(name, args, context)
+        if name == "manage_cart" and result["action"] == "view" and self._preview_sequence is None:
+            self._remember_cart(context)
+        return result
 
     def get_menu(self, args):
         """Return menu items matching ``category`` and ``query``, with modifiers and the tax rate."""
@@ -235,7 +201,7 @@ class CafeTools:
         if explicit_preview and sequence != self._preview_sequence:
             self._readbacks.clear()
             self._preview_sequence = sequence
-        self._readbacks.setdefault(context.task_id, CartReadback(sequence, context.prior_publications))
+        self._readbacks.setdefault(context.task_id, Readback(sequence, context.prior_publications))
 
     def _delivered_before_caller(self, context: ToolCallContext | None, cart: dict) -> bool:
         """Require the current cart names and total in a completed reply before approval."""
@@ -245,9 +211,8 @@ class CafeTools:
         total = f"${cart['total']:.2f}"
         return any(
             (readback := self._readbacks.get(result.task_id)) is not None
-            and result.item_id not in readback.prior_publications
-            and readback.caller_sequence < result.sequence < context.caller_sequence
-            and total in {amount.replace(",", "") for amount in _USD_AMOUNTS.findall(result.text)}
+            and readback.heard(result, context)
+            and total in spoken_amounts(result.text)
             and names <= {" ".join(name.casefold().split()) for name in _MENU_NAMES.findall(result.text)}
             for result in context.played_results
         )
