@@ -24,6 +24,7 @@ from pipecat.bus.messages import BusJobRequestMessage
 from pipecat.pipeline.job_decorator import job
 from pipecat.workers.base_worker import BaseWorker
 
+from nemotron_voice_agent.core.json_parsing import extract_json_object
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.gestures import (
     normalize_visual_control,
 )
@@ -35,7 +36,6 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
     with_thinking,
 )
 from nemotron_voice_agent.pipecat.runtime.webcam_frame_store import WebcamFrame, recent_webcam_frames
-from nemotron_voice_agent.pipecat.shared.json_parsing import extract_json_object
 
 WEBCAM_SUMMARY_TASK_NAME = "summarize_webcam_frame"
 

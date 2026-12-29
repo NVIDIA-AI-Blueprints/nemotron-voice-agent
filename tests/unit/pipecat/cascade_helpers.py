@@ -30,6 +30,21 @@ from pipecat.turns.user_start import ExternalUserTurnStartStrategy
 from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
+from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
+from nemotron_voice_agent.core.delegation.api.service import ResponsesService
+from nemotron_voice_agent.core.delegation.app import DelegationCore, build_core
+from nemotron_voice_agent.core.delegation.backend.adapters import ADAPTERS
+from nemotron_voice_agent.core.delegation.backend.llm import (
+    LlmSettings,
+    LlmSource,
+)
+from nemotron_voice_agent.core.delegation.backend.providers import provider_class
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.im.input import BackendTask
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint as CoreEndpoint
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.core.live.ports import SessionParts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import CascadeAdapter
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.connection import LivePeer
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
@@ -37,22 +52,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.
     ModelEndpoint,
     ReliabilityConfig,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.local import LocalResponsesClient
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.service import ResponsesService
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import DelegationCore, build_core
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.adapters import ADAPTERS
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import (
-    LlmSettings,
-    LlmSource,
-)
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import provider_class
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import TalkerChat
-from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import SessionParts
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint as CoreEndpoint
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS
 
 ENDPOINT = ModelEndpoint(model="org/org/model", base_url="http://localhost:1/v1")

@@ -10,7 +10,8 @@ import unittest
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
+from nemotron_voice_agent.core.delegation_contract import WORK_PROVENANCE_KEY, strip_provenance
+from nemotron_voice_agent.core.work_provenance import (
     Attribution,
     Binding,
     OwnerSettlement,
@@ -19,7 +20,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     decode_provenance,
     encode_provenance,
 )
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY, strip_provenance
 
 
 class ProvenanceTests(unittest.TestCase):

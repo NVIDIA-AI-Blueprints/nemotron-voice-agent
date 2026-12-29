@@ -14,14 +14,14 @@ from unittest import mock
 
 from loguru import logger
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.client_delegation import ClientDelegation
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import PrimarySocketView
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError, SessionConfig
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol.config import TOOL_TYPES
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation, passthrough
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.sender import Request
-from nemotron_voice_agent.pipecat.runtime.gateways.live.session import LiveProtocolSession, lifecycle
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT, CALLER_EXCERPT
+from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT, CALLER_EXCERPT
+from nemotron_voice_agent.core.live.client_delegation import ClientDelegation
+from nemotron_voice_agent.core.live.gateway.websocket import PrimarySocketView
+from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
+from nemotron_voice_agent.core.live.protocol.config import TOOL_TYPES
+from nemotron_voice_agent.core.live.server_delegation import ServerDelegation, passthrough
+from nemotron_voice_agent.core.live.server_delegation.sender import Request
+from nemotron_voice_agent.core.live.session import LiveProtocolSession, lifecycle
 from tests.unit.pipecat.live_helpers import ClientSocket, Collector, FakeAdapter, Stream, response, responses_config
 
 HI = [{"role": "user", "content": [{"type": "input_text", "text": "Hi."}]}]
@@ -64,7 +64,7 @@ class Stalling(Collector):
 
 
 class View:
-    """The session's delegation view (``gateways.live.ports.DelegationView``): the input clock, and the events sent."""
+    """The session's delegation view: the input clock and the events sent."""
 
     id, responses, acknowledgement_delay_ms, store = "live_test", None, 0, False
 

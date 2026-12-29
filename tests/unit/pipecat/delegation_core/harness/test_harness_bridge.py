@@ -21,18 +21,18 @@ from jsonschema import Draft202012Validator
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.bridge import (
+from nemotron_voice_agent.core.delegation.backend.harness.bridge import (
     ConductorDoor,
     McpBridge,
     WorkerDoor,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     AppCall,
     CallRunning,
     CallSettled,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.settings import Bridge
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import DecisionRejected
+from nemotron_voice_agent.core.delegation.backend.harness.settings import Bridge
+from nemotron_voice_agent.core.delegation.backend.port import DecisionRejected
 from tests.unit.pipecat.delegation_core.harness.doubles import vocabulary
 from tests.unit.pipecat.delegation_core.helpers import MENU, TEXTS, FakeTaskContext
 

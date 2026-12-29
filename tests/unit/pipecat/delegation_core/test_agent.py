@@ -17,24 +17,24 @@ from unittest import mock
 import httpx
 from openai import APIConnectionError
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.local import LocalResponsesClient
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.api.service import ResponsesService
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.adapters import ADAPTERS
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent import (
+from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
+from nemotron_voice_agent.core.delegation.api.service import ResponsesService
+from nemotron_voice_agent.core.delegation.app import build_core
+from nemotron_voice_agent.core.delegation.backend.adapters import ADAPTERS
+from nemotron_voice_agent.core.delegation.backend.agent import (
     AgentSettings,
     AgentSource,
     ConductorSettings,
     LlmConductor,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent.memory import (
+from nemotron_voice_agent.core.delegation.backend.agent.memory import (
     DecisionRound,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent.render import round_input
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.control import (
+from nemotron_voice_agent.core.delegation.backend.agent.render import round_input
+from nemotron_voice_agent.core.delegation.backend.control import (
     ControlVocabulary,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     CallerMessage,
     Cancel,
     ConductorInput,
@@ -47,24 +47,24 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     WorkSummary,
     WorkTarget,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     Backend,
     BrokenStreamError,
     ChatCompletionsBackend,
     OpenAIResponsesBackend,
     retry,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers.translation import (
+from nemotron_voice_agent.core.delegation.backend.providers.translation import (
     item_text,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools import CafeTools
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import (
+from nemotron_voice_agent.core.delegation.backend.tools import CafeTools
+from nemotron_voice_agent.core.delegation.config import (
     BackendChoice,
     CoreSettings,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import BackendTask
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.results import SpeakDisplay
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.delegation.im.input import BackendTask
+from nemotron_voice_agent.core.delegation.im.results import SpeakDisplay
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, FakeChat, chunk, core_block, tool_fragment
 from tests.unit.pipecat.delegation_core.helpers import (
     FAST,
@@ -571,7 +571,7 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(capped.payloads[0]["max_output_tokens"], 2 * 128)
 
     async def test_the_round_reads_the_conversation_works_and_requests(self):
-        from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import WorkerAnswer
+        from nemotron_voice_agent.core.delegation.items import WorkerAnswer
 
         said = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Tea is $3."}]}
         private = WorkerAnswer({**said, "content": "An answer written but not played."})

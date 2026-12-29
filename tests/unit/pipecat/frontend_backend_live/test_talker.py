@@ -11,6 +11,7 @@ import unittest.mock
 from dataclasses import replace
 
 import yaml
+from openai import NOT_GIVEN
 from pipecat.frames.frames import (
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
@@ -24,19 +25,18 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.nvidia.llm import NvidiaLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.decision import (
+from nemotron_voice_agent.core.fbl_decision import (
     CallSpec,
     TalkerDecision,
     decision_from_output_text,
 )
+from nemotron_voice_agent.core.fbl_requests import Layout, Request
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     RESPONSE_FORMATS,
     RESPONSE_KEY,
     WRITER_SPEC,
     WRITER_TEXT,
-    Layout,
-    Request,
     TalkerCall,
     TalkerChat,
     TalkerTools,
@@ -278,6 +278,20 @@ class FormatTests(unittest.IsolatedAsyncioTestCase):
         generic = NvidiaLLMService(api_key="key", base_url=ENDPOINT.base_url)
         self.assertEqual(service._client.timeout, generic._client.timeout)
 
+    def test_output_token_limit_is_optional(self):
+        fields = ("max_tokens", "max_completion_tokens")
+        for extra in ({}, {fields[0]: 1024}, {fields[1]: 1024}):
+            with self.subTest(extra=extra):
+                endpoint = replace(ENDPOINT, extra_params=extra)
+                service = scripted_talker(TalkerChat, FakeChat()).from_config(
+                    endpoint, RELIABILITY, RESPONSE_FORMATS["json_schema"]
+                )
+                request = service.build_chat_completion_params({"messages": []})
+                self.assertEqual(
+                    {field: request[field] for field in fields},
+                    {field: extra.get(field, NOT_GIVEN) for field in fields},
+                )
+
     def test_routing_keeps_the_calls_and_a_writer_leaves_them_out(self):
         call = {"id": "call_0", "type": "function", "function": {"name": "delegate", "arguments": "{}"}}
         result = {"role": "tool", "content": '{"status": "delegated"}', "tool_call_id": "call_0"}
@@ -469,6 +483,7 @@ class ToolStyleTests(unittest.IsolatedAsyncioTestCase):
             "broken arguments": (tool_call("delegate", '{"lead_in": "Let'), "invalid_decision", []),
             "an unknown tool": (tool_call("lookup_order", '{"order": "BB-42"}'), "invalid_decision", []),
             "no text and no call": ([chunk(finish="stop")], "empty_output", []),
+            "a filtered plain reply": ([chunk("I can help."), chunk(finish="content_filter")], "incomplete_output", []),
         }.items():
             with self.subTest(case):
                 service, decided, down, _ = await run_tools(reply, settle=0.1)

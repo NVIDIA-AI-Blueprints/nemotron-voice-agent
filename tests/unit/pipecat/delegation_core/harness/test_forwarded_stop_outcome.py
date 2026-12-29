@@ -7,11 +7,11 @@
 
 import asyncio
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     RefusedReply,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import RefusalDetails
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.stop import ForNewerRequest
+from nemotron_voice_agent.core.delegation.backend.port import RefusalDetails
+from nemotron_voice_agent.core.delegation.im.stop import ForNewerRequest
 from tests.unit.pipecat.delegation_core.harness.doubles import FakeHost, settings, until
 from tests.unit.pipecat.delegation_core.harness.test_harness_worker import Harness, Runs
 from tests.unit.pipecat.delegation_core.helpers import IMCase, app_outputs, ask, items_of, read_all

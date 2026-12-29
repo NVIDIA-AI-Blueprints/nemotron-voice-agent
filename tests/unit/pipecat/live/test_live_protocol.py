@@ -11,9 +11,9 @@ import unittest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.events import error_event
-from nemotron_voice_agent.pipecat.runtime.gateways.live.extras import delegate_request
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import (
+from nemotron_voice_agent.core.live.events import error_event
+from nemotron_voice_agent.core.live.extras import delegate_request
+from nemotron_voice_agent.core.live.protocol import (
     AudioFormat,
     ProtocolError,
     SessionConfig,

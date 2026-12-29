@@ -5,12 +5,15 @@
 
 """Real reader ownership across partial moves, stale frames and late typed requests."""
 
+import asyncio
 import unittest
 from copy import deepcopy
 from dataclasses import replace
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.ownership import WorkOwnership
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance import (
+from nemotron_voice_agent.core.delegation.backend.tools.cafe.tools import CafeTools
+from nemotron_voice_agent.core.delegation_contract import WORK_PROVENANCE_KEY
+from nemotron_voice_agent.core.fbl_ownership import WorkOwnership
+from nemotron_voice_agent.core.work_provenance import (
     Attribution,
     Binding,
     BranchSources,
@@ -21,7 +24,15 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.work_provenance
     decode_provenance,
     encode_provenance,
 )
-from nemotron_voice_agent.pipecat.shared.delegation_contract import WORK_PROVENANCE_KEY
+from tests.unit.pipecat.delegation_core.helpers import (
+    IMCase,
+    ScriptedProvider,
+    adapter,
+    ask,
+    call_round,
+    gated,
+    text_round,
+)
 from tests.unit.pipecat.frontend_backend_live.test_delegations import (
     Reading,
     completed,
@@ -62,6 +73,54 @@ def observe_header(registry, proof, transport=None):
     """Apply only a header, as can happen when a listener joins an in-progress response."""
     response = proof.response_id
     registry.apply(transport or proof.owner_ref, tagged(in_progress(response), proof), response)
+
+
+class CheckoutHandoverTests(IMCase):
+    async def test_committed_receipt_is_delivered_without_completing_the_work_that_hands_over(self):
+        gate = asyncio.Event()
+        worker = ScriptedProvider(
+            call_round("manage_cart", {"action": "add", "item_id": "bmf"}, "add"),
+            call_round("place_order", {"customer_name": "guest", "confirmed": True, "continue_work": True}, "place"),
+            gated(gate, text_round("Normal hours start at eight.")),
+            text_round("We open at nine on Saturday."),
+        )
+        im = self.session(adapter(worker, tools=[CafeTools()]))
+        reader, replay = Reading("D1", "D2"), Reading("D1", "D2")
+
+        async def read(delegation_id, stream):
+            async for event in stream:
+                reader.hand(delegation_id, event)
+                item = event.get("item", {})
+                provenance = decode_provenance(event)
+                attribution = provenance.item_attribution if provenance else None
+                if item.get("type") == "message" and attribution is not None and attribution.committed:
+                    self.assertEqual(item["phase"], "commentary")
+                    self.assertTrue(
+                        replay.reader.on_delegation_replay(delegation_id, event, stream_lost=False, has_app_calls=False)
+                    )
+                    self.assertFalse(replay.reader.worknote.entries[delegation_id].progress)
+                else:
+                    replay.hand(delegation_id, event)
+
+        first = im.admit(ask("Add a muffin and place this order, then check your hours."), delegation_id="D1")
+        first_read = asyncio.create_task(read("D1", first.stream))
+        await self.until(lambda: worker.opened == 3, "checkout receipt and the next worker round")
+        second = im.admit(ask("For the hours, check Saturday."), delegation_id="D2")
+        second_read = asyncio.create_task(read("D2", second.stream))
+        await self.until(lambda: bool(im.ledger.steerings), "the active task to receive steering")
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(first_read, second_read), timeout=4)
+
+        endings = {"D1": "handed_over", "D2": "answered"}
+        self.assertEqual({key: im.ledger.delegations[key].state for key in endings}, endings)
+        self.assertEqual(reader.endings(), endings)
+        self.assertEqual(replay.endings(), endings)
+        receipt, answer = reader.results.ready_results
+        self.assertEqual((receipt.delegation_id, answer.delegation_id), ("D1", "D2"))
+        self.assertTrue(receipt.attribution.committed)
+        self.assertIn("B B 42", receipt.speak)
+        self.assertEqual(reader.calls("progress"), [])
+        self.assertEqual(replay.calls("ready"), [("D2", "We open at nine on Saturday.")])
 
 
 class OwnershipTests(unittest.TestCase):

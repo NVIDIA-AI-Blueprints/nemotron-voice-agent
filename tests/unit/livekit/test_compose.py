@@ -88,6 +88,13 @@ def test_overlay_services_belong_only_to_their_own_profile(services):
     assert services["livekit-sip"]["profiles"] == [SIP_PROFILE]
 
 
+def test_the_cafe_overlay_owns_a_distinct_container_with_the_same_model_alias(services):
+    super_nim = services["livekit-nemotron-35-super-vl"]
+    assert super_nim["extends"]["service"] == "nemotron-35-super-vl"
+    assert super_nim["profiles"] == ["generic-assistant-livekit/super"]
+    assert super_nim["networks"]["default"]["aliases"] == ["nemotron-35-super-vl"]
+
+
 def test_overlays_are_not_part_of_any_recipe_profile(services):
     recipes = {"generic-assistant-livekit", "generic-assistant-livekit/server", "generic-assistant-livekit/single-gpu"}
     for name in ("livekit-redis", "livekit-sip"):

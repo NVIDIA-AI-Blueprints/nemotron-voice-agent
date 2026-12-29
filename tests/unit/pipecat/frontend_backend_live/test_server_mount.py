@@ -13,11 +13,12 @@ from unittest.mock import patch
 
 from loguru import logger
 
+import nemotron_voice_agent.core.live.mount as live_mount
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
-import nemotron_voice_agent.pipecat.runtime.gateways.live.mount as live_mount
 import nemotron_voice_agent.pipecat.runtime.server as server
 import nemotron_voice_agent.pipecat.runtime.utils as utils
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveSettings
+from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
+from nemotron_voice_agent.core.live.gateway import LiveSettings
 from nemotron_voice_agent.pipecat.runtime.utils import listed_services
 from tests.unit.pipecat.frontend_helpers import module
 
@@ -51,6 +52,15 @@ def no_live_example():
 
 
 class RegistryTests(unittest.TestCase):
+    def test_the_live_example_reads_its_shared_prompt_catalog(self):
+        example = examples_registry.EXAMPLES[FBL]
+        source = examples_registry.example_prompt_source(example)
+        self.assertEqual(source, FBL_PROMPT_FILE)
+        self.assertIn("cafe", utils.load_prompt_catalog(source))
+        for invalid in ({}, "catalog.py"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "prompt_catalog.*YAML"):
+                load(prompt_catalog=invalid)
+
     def test_a_live_block_is_checked_when_the_registry_loads(self):
         self.assertEqual(load(live=dict(HOOKS))["x"]["live"], {**HOOKS, "settings": {}})
         self.assertIsNone(load()["x"]["live"])

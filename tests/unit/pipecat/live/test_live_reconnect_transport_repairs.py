@@ -15,8 +15,8 @@ import uvicorn
 from fastapi import FastAPI
 from websockets.asyncio.client import connect
 
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveSettings
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.routes import create_live_router
+from nemotron_voice_agent.core.live.gateway import LiveSettings
+from nemotron_voice_agent.core.live.gateway.routes import create_live_router
 from tests.unit.pipecat.live.test_live_reconnect import ANSWER, CONFIG, RestorableAdapter
 from tests.unit.pipecat.live_helpers import response
 

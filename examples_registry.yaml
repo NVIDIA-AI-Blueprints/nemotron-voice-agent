@@ -2,6 +2,37 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The examples of each framework. Every example reads its services from the shared `services.yaml`.
+shared:
+  frontend-backend-live:
+    thinker_models: &fbl_thinker_models [nemotron-super, nemotron-lightning]
+    thinker_settings: &fbl_thinker_settings
+      nemotron-super:
+        temperature: 0.0
+        max_tokens: 4096
+        enable_thinking: true
+      nemotron-lightning:
+        temperature: 0.7
+        max_tokens: 4096
+        enable_thinking: true
+        reasoning_budget: 256
+    core: &fbl_core
+      backend: &fbl_backend
+        adapter: llm
+        slot: thinker-llm
+        prompt: generic
+        harness:
+          agent: hermes
+          command: [hermes, acp]
+          pass_env: [PATH, LANG, LC_ALL, TZ, HERMES_HOME]
+          runtime_label: hermes
+    cafe_overrides: &fbl_cafe_overrides
+      delegation:
+        result_format: speak_display
+      backend: &fbl_cafe_backend
+        prompt: cafe
+        tools:
+          cafe: {}
+
 pipecat:
   # Single source of truth for what the UI selector exposes:
   #   all            → every registered example (selectable)
@@ -92,7 +123,7 @@ pipecat:
       label: Frontend Backend Live
       services:
         llm: [nemotron-lightning]
-        thinker-llm: [nemotron-super, nemotron-lightning]
+        thinker-llm: *fbl_thinker_models
         asr: [nemotron-asr-streaming-english, parakeet-ctc]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
       categories:
@@ -101,18 +132,8 @@ pipecat:
         llm:
           nemotron-lightning:
             temperature: 0.0
-            max_tokens: 512
             enable_thinking: false
-        thinker-llm:
-          nemotron-super:
-            temperature: 0.0
-            max_tokens: 4096
-            enable_thinking: true
-          nemotron-lightning:
-            temperature: 0.7
-            max_tokens: 4096
-            enable_thinking: true
-            reasoning_budget: 256
+        thinker-llm: *fbl_thinker_settings
         tts:
           magpie-multilingual-tts:
             synthesis_mode: per_sentence
@@ -121,6 +142,7 @@ pipecat:
       defaults:
         prompt: [cafe]
       bot: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:bot
+      prompt_catalog: src/nemotron_voice_agent/core/fbl_prompts.yaml
       ui_backend_tools: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:ui_backend_tools
       ui_prompt_layout: nemotron_voice_agent.pipecat.examples.frontend_backend_live.pipeline:ui_prompt_layout
       config:
@@ -130,26 +152,14 @@ pipecat:
             slot: llm
             talker_style:
               nemotron-lightning: json
-        core:
-          backend:
-            adapter: llm
-            slot: thinker-llm
-            prompt: generic
-            harness:
-              agent: hermes
-              command: [hermes, acp]
-              pass_env: [PATH, LANG, LC_ALL, TZ, HERMES_HOME]
-              runtime_label: hermes
+        core: *fbl_core
         ui_bot:
           channel: cafe
           core:
-            delegation:
-              result_format: speak_display
+            <<: *fbl_cafe_overrides
             backend:
+              <<: *fbl_cafe_backend
               adapter: llm
-              prompt: cafe
-              tools:
-                cafe: {}
       live:
         factory: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:create_frontend_adapter
         describe: nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory:describe
@@ -166,10 +176,35 @@ pipecat:
 # that the recipe can serve. The first entry is the default, and the `LLM_SERVICE`, `ASR_SERVICE`, and `TTS_SERVICE`
 # variables pick another catalog key.
 livekit:
+  frontend_services: &livekit_frontend_services
+    llm: [nemotron-lightning, nemotron-super, nemotron-bolt-74b, nemotron-bolt-4b]
+    asr: [nemotron-asr-streaming-english, parakeet-ctc, parakeet-rnnt]
+    tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
   examples:
     generic-assistant:
       label: Generic Assistant
+      services: *livekit_frontend_services
+      room_scenarios:
+        cafe:
+          enabled_env: LIVEKIT_FRONTEND_BACKEND
+          provider: nemotron_voice_agent.livekit.examples.frontend_backend_live.room:cafe_scenario
+    frontend-backend-live:
+      label: Frontend Backend Live
       services:
-        llm: [nemotron-lightning, nemotron-super, nemotron-bolt-74b, nemotron-bolt-4b]
-        asr: [nemotron-asr-streaming-english, parakeet-ctc, parakeet-rnnt]
-        tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
+        <<: *livekit_frontend_services
+        thinker-llm: *fbl_thinker_models
+      llm_defaults:
+        cloud: nemotron-lightning
+        server: nemotron-super
+        single-gpu: nemotron-lightning
+      backend_llm_defaults:
+        cloud: nemotron-super
+        server: nemotron-super
+        single-gpu: nemotron-lightning
+      settings:
+        thinker-llm: *fbl_thinker_settings
+      core: *fbl_core
+      cafe_core:
+        <<: [*fbl_cafe_overrides, *fbl_core]
+        backend:
+          <<: [*fbl_cafe_backend, *fbl_backend]

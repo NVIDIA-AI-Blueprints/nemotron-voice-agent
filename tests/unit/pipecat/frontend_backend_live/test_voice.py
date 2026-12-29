@@ -24,13 +24,15 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator
 
+from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT
+from nemotron_voice_agent.core.fbl_delegations import ReadyResult
+from nemotron_voice_agent.core.work_provenance import Attribution
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment import export_attachment, restore_attachment
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import MemoryConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services import build_tts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.spoken import Line, LineKind, Outcome
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import RESPONSE_FORMATS
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.voice import RESULT, message_tokens
-from nemotron_voice_agent.pipecat.shared.delegation_contract import CALLER_CONTEXT
 from tests.unit.pipecat.core_helpers import _timeout, chunk, tool_fragment
 from tests.unit.pipecat.frontend_helpers import (
     CONFIG,
@@ -388,13 +390,164 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     call.port.answer("del_1", update)
                     await call.hear(update)
                     writer = call.request(1)
-                    self.assertFalse(writer["stream"])
+                    self.assertTrue(writer["stream"])
                     self.assertIsNone(writer.get("response_format"))
                     self.assertIn("You are Remy.", system(writer))
                     self.assertIn(update, last(writer))
                     self.assertEqual(len(call.port.inputs), 1)
                     self.assertEqual(len(call.chat.requests), 2)
-        self.assertTrue(any("writer reply (one-shot, finish_reason=length," in line for line in logged))
+        self.assertTrue(any("writer reply (" in line and "finish_reason=length," in line for line in logged))
+
+    async def test_a_partial_writer_stream_keeps_the_worker_result_for_the_next_turn(self):
+        first = "Thursday costs $20."
+        rest = "Friday costs $25."
+        result = f"{first} {rest}"
+        for cut in (False, True):
+            with self.subTest(cut=cut):
+                terminal = asyncio.Event()
+                draft = [chunk(f"{first} "), chunk("There is another option."), terminal, chunk(finish="length")]
+                async with CallHarness(decision("delegate", ""), draft, decision("wait"), writer_reply(rest)) as call:
+                    await call.delegate("Compare Thursday and Friday.")
+                    call.port.answer("del_1", result)
+                    await call.until(
+                        lambda: any(
+                            line.audio_started and line.results for line in call.voice.spoken.in_flight_lines()
+                        ),
+                        "Writer audio before the model finishes",
+                    )
+                    self.assertFalse(terminal.is_set())
+                    if not cut:
+                        terminal.set()
+                        await call.until(
+                            lambda: bool(call.voice._incomplete_writer_items), "the incomplete result held for recovery"
+                        )
+                        await call.quiet()
+                        self.assertEqual(len(call.chat.requests), 2)
+                    await call.say("What about Friday?")
+                    terminal.set()
+                    await call.until(lambda: call.said() and call.said()[-1] == rest, "the missing detail")
+                    request = call.request(3)
+                    self.assertIn(result, last(request))
+                    self.assertTrue(
+                        any(first in row["content"] for row in request["messages"] if row["role"] == "assistant")
+                    )
+                    self.assertEqual(len(call.port.inputs), 1)
+                    self.assertEqual(sum(first in words for words in call.said()), 1)
+
+    async def test_unfinished_writer_discards_only_the_unsynthesized_tail_before_recovery(self):
+        first = "Thursday has an opening."
+        second = "It costs twenty dollars."
+        rest = "Friday costs twenty-five dollars"
+        worker_result = f"{first} {second} {rest}."
+
+        class Disconnect(asyncio.Event):
+            async def wait(self) -> bool:
+                await super().wait()
+                raise ConnectionError("The Writer stream disconnected.")
+
+        async def check_ending(terminal, final_chunks):
+            draft = [chunk(f"{first} "), chunk(f"{second} "), chunk("A third option near"), terminal, *final_chunks]
+            tts = build_tts({}, {"server": "magpie-tts:50051", "synthesis_mode": "per_sentence"})
+            synthesized = []
+
+            def synthesize(requests, metadata):
+                synthesized.extend(request.text for request in requests)
+                yield SimpleNamespace(audio=b"\x10\x10" * 2400)
+
+            stub = SimpleNamespace(GetRivaSynthesisConfig=lambda request: None, SynthesizeOnline=synthesize)
+            tts._service = SimpleNamespace(stub=stub, auth=SimpleNamespace(get_auth_metadata=lambda: ()))
+
+            async with CallHarness(
+                decision("delegate", ""),
+                draft,
+                decision("wait"),
+                writer_reply(rest),
+                tts=tts,
+                output=TransportOutput(chunk_ms=50),
+            ) as call:
+                await call.delegate("Compare Thursday and Friday.")
+                call.port.answer("del_1", worker_result)
+                try:
+                    await call.until(lambda: len(synthesized) >= 2, "both complete sentences reach TTS before terminal")
+                    self.assertEqual(synthesized, [first, second])
+                finally:
+                    terminal.set()
+
+                await call.until(
+                    lambda: bool(call.voice._incomplete_writer_items), "the incomplete result held for recovery"
+                )
+                await call.quiet()
+                self.assertEqual(synthesized, [first, second])
+                self.assertEqual(call.said(), [f"{first} {second}"])
+                self.assertTrue(call.voice.worknote.answer_ready())
+
+                await call.say("What about Friday?")
+                await call.hear(f"{first} {second}", rest)
+                self.assertIn(worker_result, last(call.request(3)))
+                self.assertEqual(synthesized, [first, second, rest])
+                await call.until(lambda: not call.voice.worknote.answer_ready(), "the recovered Writer result settled")
+
+        for ending, terminal, final_chunks in (
+            ("length", asyncio.Event(), [chunk(finish="length")]),
+            ("content_filter", asyncio.Event(), [chunk(finish="content_filter")]),
+            ("missing finish", asyncio.Event(), []),
+            ("disconnect", Disconnect(), []),
+        ):
+            with self.subTest(ending=ending):
+                await check_ending(terminal, final_chunks)
+
+    async def test_a_ready_outcome_supersedes_unreleased_writer_audio(self):
+        stale, latest = "The old train is running.", "I stopped checking trains."
+        draft = [chunk(f"{stale} "), chunk(finish="stop")]
+        tts, output = ToneTTS(word_ms=10), TransportOutput(chunk_ms=50)
+        async with CallHarness(decision("delegate", ""), draft, writer_reply(latest), tts=tts, output=output) as call:
+            entered, release = asyncio.Event(), asyncio.Event()
+            write = call.talker._write_with_line
+
+            async def pause_before_speech():
+                if call.voice.call is not None and call.voice.call.said.startswith(stale):
+                    entered.set()
+                    await release.wait()
+                await write()
+
+            call.talker._write_with_line = pause_before_speech
+            await call.delegate("Check my train and stop if there is an issue.")
+            call.port.answer("del_1", stale)
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                active = call.voice.call
+                call.voice.ready(ReadyResult("del_1", "stop-train", latest, source_outcome=True))
+                self.assertTrue(active.cut)
+            finally:
+                release.set()
+            await call.until(lambda: latest in call.said(), "the latest outcome")
+            self.assertFalse(any(stale in text for text in tts.spoken))
+
+    async def test_a_parked_outcome_does_not_block_an_independent_routing_question(self):
+        first = "I stopped checking trains."
+        question = "Which museum did you mean?"
+        outcome = ReadyResult("del_1", "stop-train", f"{first} Your booking is unchanged.", source_outcome=True)
+        terminal = asyncio.Event()
+        draft = [chunk(f"{first} "), terminal, chunk(finish="length")]
+        async with CallHarness(decision("delegate", ""), draft, writer_reply(question)) as call:
+            at_idle(call)
+            await call.delegate("Stop checking trains.")
+            call.voice.worknote.answered(outcome.delegation_id, item_id=outcome.item_id)
+            call.voice.worknote.ended(outcome.delegation_id)
+            call.voice.ready(outcome)
+            try:
+                await call.until(
+                    lambda: any(line.audio_started and line.results for line in call.voice.spoken.in_flight_lines()),
+                    "outcome audio before the Writer ends",
+                )
+            finally:
+                terminal.set()
+            await call.until(lambda: bool(call.voice._incomplete_writer_items), "the parked outcome")
+
+            call.voice.ready(ReadyResult("del_2", "museum-question", question, routing_question=True))
+            await call.hear(first, question)
+            self.assertEqual(len(call.chat.requests), 3)
+            self.assertEqual({item.said for item in call.voice._incomplete_writer_items}, {outcome})
 
     async def test_an_early_acknowledgement_carries_the_unheard_question_boundary(self):
         question = "Should I place the order?"
@@ -495,6 +648,17 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     call.port.answer("del_1", update)
                     await call.until(lambda words=words: call.tts.spoken == [words], "the Writer's exact wording")
                     await call.until(lambda: not call.voice.worknote.answer_ready(), "the actual Writer result settled")
+
+    async def test_trusted_tool_receipt_plays_without_writer(self):
+        receipt = "Your pickup order BB-42 has been placed."
+        async with CallHarness(decision("delegate", "")) as call:
+            await call.say("Place my order.")
+            await call.until(lambda: call.port.inputs, "the delegation")
+            call.voice.ready(
+                ReadyResult("del_1", "receipt", receipt, attribution=Attribution("order", "owner", 0, verbatim=True))
+            )
+            await call.hear(receipt)
+            self.assertEqual(len(call.chat.requests), 1)
 
     async def test_result_wording_uses_ready_answers_without_handoff_notes(self):
         first, second = "I'll check the trains.", "I'll check the fares."
@@ -730,7 +894,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             call.port.answer("del_1", "Teas: Earl Grey")
             await call.until(lambda: len(call.chat.requests) == 2, "the relay worded while the lead-in plays")
             relay = call.request(1)
-            self.assertFalse(relay["stream"])
+            self.assertTrue(relay["stream"])
             self.assertIsNone(relay.get("response_format"))
             self.assertNotIn("Let me check.", str(relay["messages"]))
             self.assertEqual(relay["messages"][1]["content"].splitlines()[0], "What teas?")
@@ -1243,11 +1407,12 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
                     messages = call.request(3)["messages"]
                     self.assertNotIn(played, messages[-1]["content"])
                     self.assertIn({"role": "assistant", "content": played}, messages)
-                    self.assertIn(
-                        TEXTS.writer_notes.unfinished.format(text=retry),
-                        messages[-1]["content"],
-                    )
-                    self.assertNotIn(TEXTS.update_label, messages[-1]["content"])
+                    if position == "before":
+                        self.assertIn(TEXTS.update_label, messages[-1]["content"])
+                        self.assertIn(answer_text, messages[-1]["content"])
+                    else:
+                        self.assertIn(TEXTS.writer_notes.unfinished.format(text=retry), messages[-1]["content"])
+                        self.assertNotIn(TEXTS.update_label, messages[-1]["content"])
                     await call.quiet()
                     self.assertEqual((len(call.chat.requests), len(call.port.inputs)), (4, 1))
 
@@ -1276,11 +1441,9 @@ class PlayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(TEXTS.empty_turn_note, last(call.request(2)))
             resumed = last(call.request(3))
             self.assertNotIn("Earlier speech stopped before any words were recorded.", str(call.request(3)["messages"]))
-            self.assertIn(
-                TEXTS.writer_notes.unfinished.format(text=answer),
-                resumed,
-            )
-            self.assertNotIn(TEXTS.update_label, resumed)
+            self.assertIn(TEXTS.update_label, resumed)
+            self.assertIn("Teas: Earl Grey, green", resumed)
+            self.assertNotIn(answer, resumed)
             self.assertFalse(call.voice.worknote.answer_ready())
 
 

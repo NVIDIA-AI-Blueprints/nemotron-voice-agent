@@ -4,22 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-<a id="unreleased"></a>
-
-## [Unreleased]
-
-### Changed
-
-- **Steadier sessions under heavy load.** A multi-worker server spreads new sessions evenly across its workers, including bursts of simultaneous connections. A worker full of sessions no longer refuses new clients with a health-check timeout, and new sessions no longer pause the ones already running. The Generic and Multilingual Assistants also use less CPU per session.
-
 <a id="v2-5-0"></a>
 
-## [2.5.0] - 2026-12-14
+## [2.5.0]
 
 ### Added
 
 - **Browser UI with several workers.** The browser UI now works with multiple server workers on both WebRTC and WebSocket.
 - **Vision Assistant Subagents.** A cascaded multi-agent vision example (`vision-assistant-subagents`) supporting live webcam vision, uploaded image/audio/video analysis, and reasoning escalation across Cloud, Server, and Single GPU (including Jetson Thor). Defaults to Nemotron 3.5 Bolt E4B, enables vision support for Nemotron 3.5 Bolt 74B, Nemotron 3.5 Super VL, and Nemotron 3 Nano Omni, adds optional **Text Decisions** (`nemotron-decision-8b`) on Single GPU for faster turn routing, and enables optional **Audio Decisions** (`dialog-dcn-1`) on Server and Single GPU for streaming turn detection and voice emotion adaptation.
+- **Standalone LiveKit gateway.** Run `nva-livekit-gateway` to connect an application to `/v1/live` over WebSocket or WebRTC. On Cloud, the frontend defaults to Nemotron 3.5 Lightning and the backend to Nemotron 3.5 Super VL. Both model roles default to Super VL on Server and Lightning on Single GPU. [Use the Live Gateway](docs/how-to/use-live-gateway.md#livekit)
+- **Frontend/Backend Café on LiveKit.** Set `LIVEKIT_FRONTEND_BACKEND=1` to enable **Bluebird Cafe** in the browser. For phone calls, enable SIP and map a number to the `cafe` scenario. The stock Server recipe with the Café enabled uses 3 GPUs. GPU 0 runs Lightning and the speech services, and GPUs 1 and 2 run Super VL. [Frontend/Backend Café](src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#frontendbackend-café)
 - **Generic Assistant audio decisions.** The Server and Single GPU recipes now include Audio Decision model turn detection and voice emotion detection, plus inline tool-call indicators in the conversation panel.
 - **Speech pause check-in for Frontend/Backend Live.** Backend work continues while speech is paused. Set `frontend.cascade.speech.pause_check_in_seconds` to change the 20 s check-in delay or to `null` to disable the check-in.
 
@@ -30,15 +24,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking change to Frontend/Backend Live imports and prompt paths.** Update imports from `nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core` to `nemotron_voice_agent.core.delegation` and from `nemotron_voice_agent.pipecat.runtime.gateways.live` to `nemotron_voice_agent.core.live`. Update any configuration that points to the old bundled Pipecat example `prompts.yaml` to use `src/nemotron_voice_agent/core/fbl_prompts.yaml`. [Configure Prompts](docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog)
 - **LiveKit upgraded to 1.9.2.** Updated `livekit-agents` and plugins (including PyPI `livekit-plugins-nvidia`, removing the git override) to `1.9.2`, `livekit-server` to `v1.14.0`, `livekit/sip` to `v1.28.0`, and LiveKit client packages (`livekit-client` `2.26.3`, `@livekit/components-react` `2.9.26`).
 - **Pipecat upgraded to 1.18.0.** Updated server (`pipecat-ai==1.18.0`, RTVI `2.4.0`) and `@pipecat-ai/*` client packages, migrating speaker diarization, G.711 codecs, word-TTS sequencing, and audio-level events to the 1.18 APIs.
 - **Updated NIM container images.** Updated Chatterbox TTS Multilingual to `1.1.1`, Nemotron ASR Streaming to `1.5.0`, Parakeet 1.1B CTC English ASR to `1.6.4`, Nemotron 3.5 Lightning NIM to `2.1.7`, Nemotron 3.5 Super VL NIM to `2.1.7`, and Nemotron 3 Nano Omni NIM to `2.1.7`. Consolidated Magpie TTS Zeroshot into `docker-compose.magpie-tts.yaml` using the `magpie-tts-multilingual:1.11.0` container image.
 - **Shared session secret.** Replicas behind one load balancer must set the same `SESSION_TICKET_SECRET`.
 - **Frontend/Backend Live Writer prompts.** The Writer returns a plain-text reply using conversation history, pending work, and ready results.
+- **Steadier sessions under heavy load.** A multi-worker server spreads new sessions evenly across its workers, including bursts of simultaneous connections. A worker full of sessions no longer refuses new clients with a health-check timeout, and new sessions no longer pause the ones already running. The Generic and Multilingual Assistants also use less CPU per session.
 
 ### Fixed
 
-- **Live delegation and playback.** Blocking questions wait for caller input. Results that finish as work pauses stay available when it resumes. With per-sentence synthesis, completed sentences stay in conversation history after interruptions. Earlier unplayed results wait while an update to the same work is pending.
+- **Pipecat Frontend/Backend Live results and holds.** Blocking questions wait for caller input. Results that finish as work pauses stay available after work resumes. Ready replies stay queued until the caller releases a speech hold.
+- **Pipecat Frontend/Backend Live speech and screen results.** When a reply needs format repair, verified screen details can accompany the original spoken answer.
+- **Pipecat Frontend/Backend Live playback.** With per-sentence synthesis, completed sentences stay in conversation history after an interruption. The frontend keeps the unplayed part of an interrupted reply separate from other ready results. If no words from an interrupted Writer draft were recorded, the original result stays available. Earlier unplayed results wait while an update to the same work is pending. If a Writer stream fails, for example after reaching an output limit or losing its connection, Pipecat drops text awaiting synthesis and plays queued audio.
+- **Pipecat Frontend/Backend Live reply order.** Ready outcomes for the latest accepted caller request, including cancellation confirmations, play before older queued replies. Unrelated replies stay available.
+- **Frontend/Backend Live Café receipts.** A checkout receipt stays available when work moves to a newer request. The worker can finish a step the caller requested after checkout without delaying the receipt.
+- **LiveKit Frontend/Backend Live reply recovery.** If speech synthesis fails again with a retryable error after part of the original reply played, the rest stays available for the next caller turn.
 
 <a id="v2-4-0"></a>
 

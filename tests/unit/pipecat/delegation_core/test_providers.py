@@ -13,25 +13,25 @@ import httpx
 from openai import APIError, APITimeoutError, BadRequestError
 from openai.types.completion_usage import CompletionUsage
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers import (
+from nemotron_voice_agent.core.delegation.backend.providers import (
     BrokenStreamError,
     ChatCompletionsBackend,
     OpenAIResponsesBackend,
     ProviderLimits,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers.retry import (
+from nemotron_voice_agent.core.delegation.backend.providers.retry import (
     StreamErrorEvent,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.providers.translation import (
+from nemotron_voice_agent.core.delegation.backend.providers.translation import (
     ChatResponseTranslator,
     responses_items_to_messages,
     to_chat_tools,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.tools.cafe.schemas import (
+from nemotron_voice_agent.core.delegation.backend.tools.cafe.schemas import (
     CAFE_TOOLS,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import is_user_message
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import (
+from nemotron_voice_agent.core.delegation.im.input import is_user_message
+from nemotron_voice_agent.core.delegation.items import (
     CallerDialogue,
     RoutedInput,
     WorkerAnswer,
@@ -39,7 +39,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     WorkerDraft,
     WorkRecords,
 )
-from nemotron_voice_agent.pipecat.shared.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from tests.unit.pipecat.core_helpers import FakeChat, FakeStream, Sleep, _timeout, chunk, tool_fragment
 from tests.unit.pipecat.delegation_core.helpers import (
     ENDPOINT,

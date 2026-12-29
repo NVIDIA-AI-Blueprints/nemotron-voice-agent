@@ -17,20 +17,20 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.control import (
+from nemotron_voice_agent.core.delegation.backend.control import (
     ControlVocabulary,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.hermes import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.hermes import (
     HermesAgent,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.updates import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.updates import (
     SessionUpdates,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.adapter import (
+from nemotron_voice_agent.core.delegation.backend.harness.adapter import (
     HarnessAdapter,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.bridge import Door
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.bridge import Door
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     CancelDispatch,
     HarnessCapabilities,
     McpServer,
@@ -43,14 +43,14 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core
     SessionBinding,
     ThoughtChunk,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.render import Renderer
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.retirement import (
+from nemotron_voice_agent.core.delegation.backend.harness.render import Renderer
+from nemotron_voice_agent.core.delegation.backend.harness.retirement import (
     Retirements,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.sessions import (
+from nemotron_voice_agent.core.delegation.backend.harness.sessions import (
     SessionPool,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.settings import (
+from nemotron_voice_agent.core.delegation.backend.harness.settings import (
     HarnessSettings,
 )
 from tests.unit.pipecat.delegation_core import helpers

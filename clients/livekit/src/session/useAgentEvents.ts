@@ -5,15 +5,16 @@ import { useCallback, useState } from "react";
 import { useDataChannel } from "@livekit/components-react";
 import type { Model, VoiceList } from "../api";
 import { EVENTS_TOPIC, decodeAgentEvent, describeAgentEvent } from "../lib/agentEvents";
-import type { EventItem } from "../lib/timeline";
+import { updateTask, type EventItem, type TaskItem } from "../lib/timeline";
 
 export interface AgentEventState {
   events: EventItem[];
+  tasks: TaskItem[];
   models: Model[] | null;
   voices: VoiceList | null;
 }
 
-const EMPTY: AgentEventState = { events: [], models: null, voices: null };
+const EMPTY: AgentEventState = { events: [], tasks: [], models: null, voices: null };
 
 /** Collect the events that the agent publishes on its data-channel topic. `clear` starts over for a new session. */
 export function useAgentEvents(): AgentEventState & { clear: () => void } {
@@ -24,6 +25,9 @@ export function useAgentEvents(): AgentEventState & { clear: () => void } {
     if (!event) return;
     const at = typeof event.ts === "number" ? event.ts * 1000 : Date.now();
     setState((previous) => {
+      if (event.type === "task_update") {
+        return { ...previous, tasks: updateTask(previous.tasks, event, at) };
+      }
       const entry = describeAgentEvent(event);
       const next = { ...previous };
       if (entry) {

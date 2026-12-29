@@ -47,6 +47,10 @@ from pipecat.workers.runner import WorkerRunner
 from starlette.websockets import WebSocketState
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation.tables import pick
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.core.live.protocol import AudioFormat
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.contract import ServiceStarting
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
@@ -54,8 +58,6 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.
     ModelEndpoint,
     ReliabilityConfig,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.tables import pick
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import (
     FrontendEdges,
     FrontendSpec,
@@ -63,9 +65,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.silent_lines import PlaybackOutput
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import LLM_SERVICES, RESPONSE_FORMATS
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import AudioFormat
 from tests.unit.pipecat.cascade_helpers import FakeSTT, scripted_talker, transcript_turns
 from tests.unit.pipecat.core_helpers import FakeChat, FakeStream, chunk, tool_fragment
 
@@ -589,8 +589,8 @@ class StubAdapter:
         self.args = args
 
     @classmethod
-    def from_config(cls, session, transport, connection, settings, catalog):
-        cls.built.append(cls(session, transport, connection, settings, catalog))
+    def from_config(cls, session, transport, connection, settings, catalog, prompts):
+        cls.built.append(cls(session, transport, connection, settings, catalog, prompts))
         return cls.built[-1]
 
     @classmethod
@@ -634,7 +634,14 @@ def stub_root(**changes) -> factory.Root:
     config = factory.example_config()
     core = factory.core_settings(config.core)
     settings = StubSettings({"display_label": core.delegation.display_label})
-    values = {"config": config, "core": core, "adapter": StubAdapter, "settings": settings, "catalog": CATALOG}
+    values = {
+        "config": config,
+        "core": core,
+        "adapter": StubAdapter,
+        "settings": settings,
+        "catalog": CATALOG,
+        "prompts": PROMPTS,
+    }
     return factory.Root(**{**values, "readiness": StubReadiness(), **changes})
 
 

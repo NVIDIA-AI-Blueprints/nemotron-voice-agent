@@ -37,10 +37,10 @@ class ActivityCheckConfig(TypedDict, total=False):
 class LiveHooks(TypedDict):
     """An example's ``live:`` block: its hooks, each a lazily imported ``module.path:callable``, and ``settings``."""
 
-    factory: str  # builds one live session's parts (``gateways.live.ports.AdapterFactory``)
+    factory: str  # builds one live session's parts (``core.live.ports.AdapterFactory``)
     describe: str  # the example's half of ``GET /v1/live/info``
     core: str  # builds the client of the process's one delegation core
-    settings: dict[str, int | list[str]]  # values for ``gateways.live.gateway.settings.LiveSettings``
+    settings: dict[str, int | list[str]]  # values for ``core.live.gateway.settings.LiveSettings``
 
 
 class ExampleEntry(TypedDict):
@@ -57,6 +57,7 @@ class ExampleEntry(TypedDict):
     defaults: dict[str, list[str] | str]
     welcome_message: bool
     bot: str
+    prompt_catalog: str | None
     ui_backend_tools: str | None  # optional callable that lists the browser bot's configured business tool schemas
     ui_prompt_layout: str | None
     live: LiveHooks | None
@@ -132,6 +133,12 @@ def example_module_file(example: EnrichedExample) -> Path:
     raise RuntimeError(f"Example {example['key']!r} bot module was not found: {example['bot']!r}")
 
 
+def example_prompt_source(example: EnrichedExample) -> Path:
+    """Return the catalog declared in the registry or the example's bot module."""
+    catalog = example.get("prompt_catalog")
+    return REPO_ROOT / catalog if catalog is not None else example_module_file(example)
+
+
 def _resolve_service_defaults(example: EnrichedExample) -> dict[str, list[dict]]:
     """Return the first available catalog entry per slot, self-hosted before NVIDIA Cloud."""
     sources = service_catalog_sources(example)
@@ -174,11 +181,11 @@ def _resolve_prompt_default(example: EnrichedExample, catalog: dict, prompt_key:
 
 
 def _resolve_prompt_defaults(example: EnrichedExample) -> list[PromptDefault]:
-    """Hydrate default prompt ids from the ``prompts.yaml`` beside the example's bot module."""
+    """Hydrate default prompt IDs from the example's catalog."""
     prompt_keys = example["defaults"].get("prompt", [])
     if not prompt_keys:
         return []
-    catalog = load_prompt_catalog(example_module_file(example))
+    catalog = load_prompt_catalog(example_prompt_source(example))
     return [_resolve_prompt_default(example, catalog, prompt_key) for prompt_key in prompt_keys]
 
 
@@ -366,6 +373,11 @@ def _parse_example(example_id: str, entry: Any) -> ExampleEntry:
     welcome_message = entry.get("welcome_message", True)
     if not isinstance(welcome_message, bool):
         raise RuntimeError(f"Example {example_id!r} welcome_message must be a boolean")
+    prompt_catalog = entry.get("prompt_catalog")
+    if prompt_catalog is not None and (
+        not isinstance(prompt_catalog, str) or Path(prompt_catalog).suffix not in (".yaml", ".yml")
+    ):
+        raise RuntimeError(f"Example {example_id!r} prompt_catalog must be a YAML file path")
     services = _parse_services(example_id, entry)
     return {
         "label": label,
@@ -379,6 +391,7 @@ def _parse_example(example_id: str, entry: Any) -> ExampleEntry:
         "defaults": _parse_defaults(example_id, entry),
         "welcome_message": welcome_message,
         "bot": bot_spec,
+        "prompt_catalog": prompt_catalog,
         "ui_backend_tools": _optional_hook(example_id, entry, "ui_backend_tools"),
         "ui_prompt_layout": _optional_hook(example_id, entry, "ui_prompt_layout"),
         "live": _parse_live(example_id, entry),

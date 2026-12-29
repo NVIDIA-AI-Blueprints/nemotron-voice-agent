@@ -21,18 +21,18 @@ from fastapi.testclient import TestClient
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.connection import LivePeer
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveGateway, LiveSettings
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.webrtc import create_webrtc_session, expire_unconnected
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import (
+from nemotron_voice_agent.core.live.gateway import LiveGateway, LiveSettings
+from nemotron_voice_agent.core.live.gateway.webrtc import create_webrtc_session, expire_unconnected
+from nemotron_voice_agent.core.live.gateway.websocket import (
     MAX_EVENT_BYTES,
     run_primary_websocket,
     validate_event_size,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.live.mount import mount_live
-from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import SessionParts
-from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import ProtocolError, SessionConfig
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import passthrough
+from nemotron_voice_agent.core.live.mount import mount_live
+from nemotron_voice_agent.core.live.ports import SessionParts
+from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
+from nemotron_voice_agent.core.live.server_delegation import passthrough
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.connection import LivePeer
 from tests.unit.pipecat.live_helpers import Collector, FakeAdapter, FakeWebSocket, Stream, response, responses_config
 
 SESSIONS, DELEGATE = "/v1/live/sessions", "/v1/live/delegate"
@@ -769,7 +769,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         for fails in (False, True):
             with (
                 self.subTest(fails=fails),
-                mock.patch("nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.gateway.logger") as logged,
+                mock.patch("nemotron_voice_agent.core.live.gateway.gateway.logger") as logged,
             ):
                 core, closes = FakeAdapter(), []
                 gateway = LiveGateway(adapter_factory, LiveSettings(), core=CountingCore(core=core))

@@ -10,10 +10,10 @@ import unittest
 from copy import deepcopy
 from unittest import mock
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     PromptEnded,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.worker import WorkerRun
+from nemotron_voice_agent.core.delegation.backend.harness.worker import WorkerRun
 from tests.unit.pipecat.delegation_core.harness.doubles import FakeHost, FakeTaskContext, settings, until
 from tests.unit.pipecat.delegation_core.helpers import finished_items, read_all
 

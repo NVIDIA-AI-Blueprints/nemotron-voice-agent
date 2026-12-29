@@ -22,15 +22,15 @@ from pipecat.metrics.metrics import TTFBMetricsData
 from pipecat.observers.base_observer import BaseObserver
 from pipecat.processors.frame_processor import FrameProcessor
 
+from nemotron_voice_agent.core.delegation.im.input import compose
+from nemotron_voice_agent.core.fbl_prompts import load_prompts
+from nemotron_voice_agent.core.live.gateway import LiveGateway, LiveSettings
+from nemotron_voice_agent.core.live.gateway.websocket import run_primary_websocket
+from nemotron_voice_agent.core.live.mount import mount_live
+from nemotron_voice_agent.core.live.server_delegation.passthrough import COMPOSED_SOURCE
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import CascadeAdapter
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment import export_attachment
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.im.input import compose
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.heard_log import Heard
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import load_prompts
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway import LiveGateway, LiveSettings
-from nemotron_voice_agent.pipecat.runtime.gateways.live.gateway.websocket import run_primary_websocket
-from nemotron_voice_agent.pipecat.runtime.gateways.live.mount import mount_live
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation.passthrough import COMPOSED_SOURCE
 from nemotron_voice_agent.pipecat.shared import audio_recorder
 from tests.unit.pipecat.cascade_helpers import (
     ENDPOINT,

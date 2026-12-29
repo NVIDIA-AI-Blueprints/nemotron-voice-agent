@@ -19,17 +19,20 @@ from pipecat.services.nvidia.tts import NvidiaTTSSettings
 from pipecat.workers.runner import WorkerRunner
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
+from nemotron_voice_agent.core.delegation.app import build_core, log_trace
+from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.items import message_text
+from nemotron_voice_agent.core.delegation.tables import pick
+from nemotron_voice_agent.core.fbl_prompts import PromptSet
+from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core, log_trace
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.items import message_text
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.tables import pick
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory import (
     adapter_block,
     backend_defaults,
     core_client,
     endpoint_lookup,
     example_config,
+    example_prompts,
     frontend_adapters,
     once,
     ui_bot_core,
@@ -47,9 +50,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.task_card
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns import SmartTurn
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompt_layout import backend_layout, frontend_layout
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompts import PromptSet, load_prompts
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import LLM_SERVICES, RESPONSE_FORMATS
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
     normalize_lang_code,
@@ -97,7 +98,7 @@ def ui_prompt_layout(*, llm_id: str = "") -> list[dict[str, Any]]:
     state = bot_root()
     entry = state.catalog.entry(state.cascade.slot, llm_id)
     style = state.cascade.style_of(str(entry.get("key") or ""))
-    return _prompt_layout(state, load_prompts().cascade, style)
+    return _prompt_layout(state, example_prompts().cascade, style)
 
 
 def _prompt_layout(state: BotRoot, prompts: PromptSet, style: str) -> list[dict[str, Any]]:
@@ -117,11 +118,11 @@ def _prompt_layout(state: BotRoot, prompts: PromptSet, style: str) -> list[dict[
 
 def _has_model_conductor(adapter: str, settings: dict[str, Any]) -> bool:
     if adapter == "llm-agent":
-        from .delegation_core.backend.agent.settings import AgentSettings
+        from nemotron_voice_agent.core.delegation.backend.agent.settings import AgentSettings
 
         return settings.get("max_running", AgentSettings.model_fields["max_running"].default) > 1
     if adapter == "harness":
-        from .delegation_core.backend.harness.settings import HarnessSettings
+        from nemotron_voice_agent.core.delegation.backend.harness.settings import HarnessSettings
 
         return settings.get("max_running", HarnessSettings.model_fields["max_running"].default) > 1
     return False
@@ -142,14 +143,15 @@ async def bot(runner_args: RunnerArguments) -> None:
     transport = await create_transport(runner_args)
     body = runner_args.body if isinstance(runner_args.body, dict) else {}
     welcome_enabled = examples_registry.welcome_message_enabled(body.get("pipeline_mode", ""))
-    state = await asyncio.to_thread(bot_root)
+    state, prompts = await asyncio.to_thread(lambda: (bot_root(), example_prompts()))
     cascade, catalog = state.cascade, state.catalog
 
-    prompt_key, talker_prompt = resolve_prompt(__file__, body.get("prompt_content", ""), body.get("prompt_key", ""))
+    prompt_key, talker_prompt = resolve_prompt(
+        prompts.path, body.get("prompt_content", ""), body.get("prompt_key", ""), catalog=prompts.entries
+    )
     selected = str(body.get("llm_id") or "")
     frontend_endpoint = catalog.model(cascade.slot, body)
     talker_style = cascade.style_of(frontend_endpoint.service_key)
-    prompts = load_prompts()
     if overrides := body.get("prompt_overrides"):
         layout = _prompt_layout(state, prompts.cascade, talker_style)
         editable = {

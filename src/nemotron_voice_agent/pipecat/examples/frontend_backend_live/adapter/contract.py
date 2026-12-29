@@ -9,9 +9,10 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.fbl_prompts import Prompts
+    from nemotron_voice_agent.core.live.ports import FrontendAdapter, MediaConnection
+    from nemotron_voice_agent.core.live.protocol import SessionConfig
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ModelEndpoint
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.ports import FrontendAdapter, MediaConnection
-    from nemotron_voice_agent.pipecat.runtime.gateways.live.protocol import SessionConfig
 
 
 class ServiceStarting(Exception):
@@ -27,7 +28,14 @@ class AdapterSettings(Protocol):
     """A frontend adapter class's own settings: a frozen dataclass of its ``frontend.<name>`` block."""
 
     @classmethod
-    def parse(cls, block: Mapping[str, Any], *, pick: Callable[..., Any], message_text: Callable[[dict], str]) -> Self:
+    def parse(
+        cls,
+        block: Mapping[str, Any],
+        *,
+        pick: Callable[..., Any],
+        message_text: Callable[[dict], str],
+        prompts: Prompts,
+    ) -> Self:
         """Validate ``block``, refusing unknown keys and wrong kinds.
 
         ``pick`` reads a name table and ``message_text`` a message item's text: the delegation core's copies, which
@@ -65,6 +73,7 @@ class FrontendAdapterClass(Protocol):
         connection: MediaConnection | None,
         settings: AdapterSettings,
         catalog: ServiceCatalog,
+        prompts: Prompts,
     ) -> FrontendAdapter:
         """Build one session's adapter from its startup settings and the class's settings; connect nothing.
 

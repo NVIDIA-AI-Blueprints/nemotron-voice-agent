@@ -13,7 +13,7 @@ from typing import Any
 from pipecat.frames.frames import Frame
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegations import Ending, ReadyResult
+from nemotron_voice_agent.core.fbl_delegations import Ending, ReadyResult
 
 CARD_MESSAGE = "agent-task-update"
 AGENT = "backend"

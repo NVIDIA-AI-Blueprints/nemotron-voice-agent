@@ -39,12 +39,13 @@ export function useServiceSlot(
   settings: Record<string, ServiceSettingValues>,
   customSpec: CustomFieldSpec | undefined,
   locked: boolean,
+  scenarioDefault?: string,
 ): SlotState {
   const entries = offered ?? EMPTY_ENTRIES;
   const [stored, setStored] = useState<CustomService[]>(() => parseStoredServices(readLSJson(storageKey(slot)), slot));
   const [chosenId, setChosenId] = useState("");
   const custom = customSpec ? stored : NO_CUSTOM;
-  const selectedId = effectiveServiceId(chosenId, entries, custom);
+  const selectedId = effectiveServiceId(chosenId, entries, custom, scenarioDefault);
   const editable = Boolean(customSpec) && !locked;
 
   const persist = useCallback((next: CustomService[]) => {

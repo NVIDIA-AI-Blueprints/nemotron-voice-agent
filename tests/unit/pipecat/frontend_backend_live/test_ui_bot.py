@@ -11,6 +11,7 @@ import unittest
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -26,14 +27,15 @@ from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.runner.types import RunnerArguments
 
+from nemotron_voice_agent.core.delegation.app import build_core
+from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
+from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory, pipeline
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import frontend as frontend_module
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.app import build_core
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import build_frontend
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import TalkerChat, TalkerTools
-from nemotron_voice_agent.pipecat.runtime.gateways.live.server_delegation import ServerDelegation
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.lifecycle import announce_response, finish_response
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
 from nemotron_voice_agent.pipecat.shared.audio_recorder import AudioDump
@@ -41,7 +43,7 @@ from tests.unit.pipecat import frontend_helpers
 from tests.unit.pipecat.cascade_helpers import FakeSTT, chat_adapters, transcript_turns
 from tests.unit.pipecat.core_helpers import chunk, tool_fragment
 
-PROMPTS_FILE = yaml.safe_load(Path(pipeline.__file__).with_name("prompts.yaml").read_text(encoding="utf-8"))
+PROMPTS_FILE = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
 
 
 class RecordingOutput(frontend_helpers.SpeakingOutput):
@@ -173,6 +175,26 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
 
 
 class GreetingTests(BotCase):
+    async def test_a_new_call_reads_the_edited_catalog_with_cached_settings(self):
+        catalog = Path(self.enterContext(TemporaryDirectory())) / "prompts.yaml"
+        contents = FBL_PROMPT_FILE.read_text(encoding="utf-8")
+        catalog.write_text(contents, encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"PROMPT_FILE_PATH": str(catalog)}))
+        pipeline.ui_prompt_layout()
+        entries = yaml.safe_load(contents)
+        entries["cafe"]["content"] = "Say hello from the refreshed café."
+        catalog.write_text(yaml.safe_dump(entries), encoding="utf-8")
+
+        self.body["prompt_key"] = "cafe"
+        self.chat.script.append(frontend_helpers.writer_reply("Hello."))
+
+        async def during_run(frontend):
+            await frontend.worker.rtvi.set_client_ready()
+            await self.until(lambda: self.tts.spoken, "the greeting")
+
+        await self.run_bot(during_run)
+        self.assertIn(entries["cafe"]["content"], self.chat.requests[0]["messages"][0]["content"])
+
     async def test_the_edited_cafe_seed_keeps_the_intro_and_routing_policy(self):
         self.chat.script.extend(
             [

@@ -11,14 +11,14 @@ from pathlib import Path
 
 import yaml
 
+from nemotron_voice_agent.core.delegation.backend.agent import AgentSettings
+from nemotron_voice_agent.core.delegation.backend.llm import LlmSettings
+from nemotron_voice_agent.core.delegation.config import CoreSettings
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ExampleConfig
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.agent import AgentSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.llm import LlmSettings
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.config import CoreSettings
 from tests.unit.pipecat.core_helpers import CORE_BLOCK, CORE_TEXTS, EXAMPLE_SETTINGS, core_block
 
 REPO = Path(__file__).resolve().parents[4]
-WHERE = r"comes from agent_prompts\.Core in the example's prompts\.yaml"
+WHERE = r"comes from agent_prompts\.Core in core/fbl_prompts\.yaml"
 
 
 class CoreSettingsTests(unittest.TestCase):

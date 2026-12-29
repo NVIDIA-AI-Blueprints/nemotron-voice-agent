@@ -12,7 +12,8 @@ deployment profiles when changing shared behavior.
 ## Sources of Truth
 
 - Use the root `pyproject.toml` and `uv.lock` for Python versions and dependencies. Each framework has its own
-  dependency group (`pipecat`, `livekit`), and the `nva-pipecat` and `nva-livekit` entry points start them.
+  dependency group (`pipecat`, `livekit`). `nva-pipecat` starts the Pipecat server. `nva-livekit` starts the
+  LiveKit room agent, and `nva-livekit-gateway` starts the standalone LiveKit `/v1/live` gateway.
 - Use `clients/pipecat/package.json` and `clients/pipecat/package-lock.json` for Pipecat client
   dependencies and scripts, and `clients/livekit/package.json` and `clients/livekit/package-lock.json` for the
   LiveKit client.
@@ -24,21 +25,24 @@ deployment profiles when changing shared behavior.
   editable service settings.
 - The Python package is `src/nemotron_voice_agent/`. Each framework folder (`pipecat/`, `livekit/`) has
   `runtime/` and `examples/`. `pipecat/runtime/` holds the server, gateways, and tracing. `livekit/runtime/` holds
-  LiveKit server credentials and phone (SIP) configuration. A framework adds `shared/` for
-  code that several of its examples use, as `pipecat/` does. `core/` holds code that both frameworks use,
+  LiveKit server credentials and phone (SIP) configuration. `livekit/shared/` holds model configuration, the
+  room scenario type, and common service and voice helpers. `core/` holds code that both frameworks use,
   such as the paths and loaders of `services.yaml` and `examples_registry.yaml`. `sidecars/` holds code that
-  runs inside the model containers, such as the vLLM Realtime server. A runtime never imports an example, one framework never imports another,
-  and `core/` and `sidecars/` import no framework. `tests/unit/core/test_layout_rules.py` checks these rules.
+  runs inside the model containers, such as the vLLM Realtime server. Keep runtime and shared code independent
+  of examples. Load sibling example providers through the registry. One framework never imports another.
+  `core/` and `sidecars/` import no framework. `tests/unit/core/test_layout_rules.py` checks these import boundaries.
 - Use each `src/nemotron_voice_agent/pipecat/examples/<example>/pipeline.py` and `prompts.yaml` for example
   behavior and configuration. Shared runtime behavior lives in `src/nemotron_voice_agent/pipecat/shared/` and
   `src/nemotron_voice_agent/pipecat/runtime/`, which holds `server.py`.
 - Use `src/nemotron_voice_agent/livekit/examples/generic_assistant/`, including its `run.sh`, for the Generic
   Assistant on LiveKit.
-- For the Frontend/Backend Live example, also use the `config` block of its
-  `examples_registry.yaml` entry, its `factory.py`, its `frontend.py`, which
-  builds the pipeline for the UI bot and live sessions, the Live gateway in
-  `src/nemotron_voice_agent/pipecat/runtime/gateways/live/`, and the delegation core in
-  `src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/delegation_core/`.
+- For Frontend/Backend Live on Pipecat, use the `config` block of its `examples_registry.yaml` entry,
+  its `factory.py`, and its `frontend.py`, which builds the pipeline for the UI bot and live sessions.
+  On LiveKit, use `livekit/examples/frontend_backend_live/gateway.py` for the standalone gateway and
+  `pipeline.py` in the same directory for the frontend shared by Café rooms and live sessions. The shared Live
+  gateway and delegation engine are in `src/nemotron_voice_agent/core/live/`
+  and `src/nemotron_voice_agent/core/delegation/`. The shared Frontend/Backend
+  Live prompt catalog is `src/nemotron_voice_agent/core/fbl_prompts.yaml`.
 - Use `docker-compose.yml` for Compose profiles. It includes
   `docker/pipecat/docker-compose.yaml` and `docker/livekit/docker-compose.yaml`, and their model
   services include or extend the files in `docker/sidecars/`. These files define service names, container
@@ -55,7 +59,9 @@ deployment profiles when changing shared behavior.
 - Select exactly one recipe profile for a Docker Compose deployment. Cloud
   profiles use `<example>`; local profiles use `<example>/<hardware>`.
   The Pipecat observability profiles `tracing` and `turn` are overlays. The LiveKit
-  `generic-assistant-livekit/sip` profile is an overlay for phone calls.
+  `generic-assistant-livekit/sip` overlay adds phone calls. The `generic-assistant-livekit/super` overlay
+  starts a local Super VL NIM with the LiveKit Server recipe. `run.sh up server` includes it when
+  `LIVEKIT_FRONTEND_BACKEND=1`.
 - Load `.agents/skills/nemotron-voice-agent-deploy/SKILL.md` for deployment, startup troubleshooting, or
   changes to `.env`, `examples_registry.yaml`, prompts, service catalogs, settings, transports, tracing, or
   audio settings.

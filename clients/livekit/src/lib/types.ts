@@ -69,6 +69,7 @@ export interface PromptEntry {
   content: string;
   tools: string[];
   default: boolean;
+  llm_defaults?: Record<string, string>;
 }
 
 /** A prompt that the UI offers: a use case from the server, or a custom one stored in this browser. */
@@ -81,6 +82,7 @@ export interface Prompt {
   tools: string[];
   default: boolean;
   builtIn: boolean;
+  llmDefaults?: Record<string, string>;
 }
 
 export interface Tool {

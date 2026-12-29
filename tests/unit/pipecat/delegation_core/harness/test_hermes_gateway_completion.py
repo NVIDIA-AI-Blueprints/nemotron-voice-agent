@@ -13,29 +13,29 @@ from unittest import mock
 from acp import RequestError
 from acp.schema import PromptResponse, Usage
 
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness import usage
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.client import (
+from nemotron_voice_agent.core.delegation.backend.harness import usage
+from nemotron_voice_agent.core.delegation.backend.harness.acp.client import (
     AcpSession,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.hermes import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.hermes import (
     HermesAgent,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.acp.updates import (
+from nemotron_voice_agent.core.delegation.backend.harness.acp.updates import (
     SessionUpdates,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.conductor import (
+from nemotron_voice_agent.core.delegation.backend.harness.conductor import (
     ConductorRoundFailed,
     HarnessConductor,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.protocol import (
+from nemotron_voice_agent.core.delegation.backend.harness.protocol import (
     MessageChunk,
     PromptEnded,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.harness.worker import (
+from nemotron_voice_agent.core.delegation.backend.harness.worker import (
     HarnessTurnError,
     WorkerRun,
 )
-from nemotron_voice_agent.pipecat.examples.frontend_backend_live.delegation_core.backend.port import (
+from nemotron_voice_agent.core.delegation.backend.port import (
     ConductorInput,
     DecisionRejected,
 )

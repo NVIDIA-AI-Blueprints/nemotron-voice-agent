@@ -7,25 +7,27 @@ from pathlib import Path
 
 import pytest
 
+from nemotron_voice_agent.core.catalog import NVCF_GRPC_SERVER, NVCF_LLM_BASE_URL, RECIPES, load_catalog
 from nemotron_voice_agent.livekit.examples.generic_assistant import config
+from nemotron_voice_agent.livekit.shared import config as shared_config
 
 CUSTOM_ON = {"LIVEKIT_UI_CUSTOM_ENDPOINTS": "1"}
-CATALOG = config.load_catalog(Path(__file__).resolve().parents[3] / "services.yaml")
+CATALOG = load_catalog(Path(__file__).resolve().parents[3] / "services.yaml")
 
 
 def test_cloud_recipe_uses_nvcf_endpoints():
     cfg = config.load_config("cloud", env={}, catalog=CATALOG)
     assert cfg.hosted
-    assert cfg.llm_base_url == config.NVCF_LLM_BASE_URL
-    assert cfg.asr_server == config.NVCF_GRPC_SERVER
-    assert cfg.tts_server == config.NVCF_GRPC_SERVER
+    assert cfg.llm_base_url == NVCF_LLM_BASE_URL
+    assert cfg.asr_server == NVCF_GRPC_SERVER
+    assert cfg.tts_server == NVCF_GRPC_SERVER
     assert cfg.asr_function_id == CATALOG["server"]["asr"]["nemotron-asr-streaming-english"]["nvcf"]["function_id"]
     assert cfg.tts_function_id == CATALOG["server"]["tts"]["magpie-multilingual-tts"]["nvcf"]["function_id"]
     assert cfg.asr_model == ""
 
 
 def test_every_cloud_asr_entry_lets_the_function_pick_its_model():
-    for key in config.available_services(CATALOG, "cloud")["asr"]:
+    for key in shared_config.available_services(CATALOG, "cloud")["asr"]:
         assert config.load_config("cloud", env={"ASR_SERVICE": key}, catalog=CATALOG).asr_model == "", key
 
 
@@ -36,7 +38,7 @@ def test_server_recipe_uses_compose_hostnames():
     assert cfg.asr_server == "nemotron-asr-streaming-english:50052"
     assert cfg.tts_server == "magpie-multilingual-tts-service:50051"
     assert cfg.asr_model == ""
-    assert cfg.tts_sample_rate == config.DEFAULT_TTS_SAMPLE_RATE
+    assert cfg.tts_sample_rate == shared_config.DEFAULT_TTS_SAMPLE_RATE
 
 
 def test_single_gpu_recipe_uses_nemo_speech():
@@ -44,7 +46,7 @@ def test_single_gpu_recipe_uses_nemo_speech():
     assert cfg.asr_server == "nemo-speech-asr:50052"
     assert cfg.tts_server == "nemo-speech:50051"
     assert cfg.llm_base_url == "http://nvidia-llm-vllm:8000/v1"
-    assert cfg.tts_sample_rate == config.SINGLE_GPU_TTS_SAMPLE_RATE
+    assert cfg.tts_sample_rate == shared_config.SINGLE_GPU_TTS_SAMPLE_RATE
 
 
 def test_recipe_defaults_to_environment_then_cloud():
@@ -83,28 +85,28 @@ def test_unknown_service_error_lists_the_choices():
 
 
 def test_available_services_follow_the_recipe():
-    cloud = config.available_services(CATALOG, "cloud")
+    cloud = shared_config.available_services(CATALOG, "cloud")
     assert "nemotron-bolt-4b" in cloud["llm"]  # has an nvcf key
     assert "magpie-zeroshot-tts" not in cloud["tts"]  # self-hosted only
-    server = config.available_services(CATALOG, "server")
+    server = shared_config.available_services(CATALOG, "server")
     assert "magpie-zeroshot-tts" in server["tts"]
-    single = config.available_services(CATALOG, "single-gpu")
+    single = shared_config.available_services(CATALOG, "single-gpu")
     assert single["asr"] == ["nemotron-asr-streaming-english", "nemotron-asr-streaming-multilingual"]
-    for recipe in config.RECIPES:
-        services = config.available_services(CATALOG, recipe)
+    for recipe in RECIPES:
+        services = shared_config.available_services(CATALOG, recipe)
         assert all(config.DEFAULT_SERVICES[slot] in services[slot] for slot in services)
 
 
 def test_transcribe_asr_is_rejected_because_the_plugin_speaks_riva_grpc():
     assert "nemotron-transcribe" in CATALOG["server"]["asr"]
-    assert "nemotron-transcribe" not in config.available_services(CATALOG, "server")["asr"]
+    assert "nemotron-transcribe" not in shared_config.available_services(CATALOG, "server")["asr"]
     with pytest.raises(ValueError, match="not available"):
         config.load_config("server", env={"ASR_SERVICE": "nemotron-transcribe"}, catalog=CATALOG)
 
 
 def test_every_listed_combination_resolves():
-    for recipe in config.RECIPES:
-        for slot, keys in config.available_services(CATALOG, recipe).items():
+    for recipe in RECIPES:
+        for slot, keys in shared_config.available_services(CATALOG, recipe).items():
             for key in keys:
                 config.load_config(recipe, env={f"{slot.upper()}_SERVICE": key}, catalog=CATALOG)
 
@@ -184,7 +186,7 @@ def test_llm_settings_split_into_client_arguments_and_the_body():
     choices = {"llm": {"key": "nemotron-super", "settings": {"temperature": 0.2, "max_tokens": 200}}}
     cfg = config.load_config("server", env={}, catalog=CATALOG, choices=choices)
     assert cfg.llm_options["temperature"] == 0.2 and cfg.llm_options["max_tokens"] == 200
-    assert not set(config.LLM_ARGUMENTS) & set(cfg.llm_extra_body)
+    assert not set(shared_config.LLM_ARGUMENTS) & set(cfg.llm_extra_body)
     assert cfg.llm_extra_body["chat_template_kwargs"]["enable_thinking"] is False
 
 
@@ -199,17 +201,17 @@ def test_a_custom_llm_gets_only_its_own_parameters_and_no_api_key():
     cfg = config.load_config("cloud", env=CUSTOM_ON, catalog=CATALOG, choices={"llm": {"custom": custom}})
     assert (cfg.llm_base_url, cfg.llm_model, cfg.llm_extra_body) == ("http://my-llm:8000/v1", "my/model", {"top_k": 5})
     assert not cfg.slot_hosted("llm") and cfg.slot_hosted("asr")
-    assert next(m for m in cfg.models() if m["kind"] == "LLM")["runs"] == config.CUSTOM_RUNTIME
+    assert next(m for m in cfg.models() if m["kind"] == "LLM")["runs"] == shared_config.CUSTOM_RUNTIME
 
 
 def test_a_custom_endpoint_on_nvidia_cloud_gets_tls_and_the_key():
-    nvcf_llm = {"base_url": config.NVCF_LLM_BASE_URL, "model_id": "m"}
+    nvcf_llm = {"base_url": NVCF_LLM_BASE_URL, "model_id": "m"}
     assert config.load_config(
         "server", env=CUSTOM_ON, catalog=CATALOG, choices={"llm": {"custom": nvcf_llm}}
     ).slot_hosted("llm")
-    tts = {"server": config.NVCF_GRPC_SERVER, "voice_id": "v", "function_id": "f"}
+    tts = {"server": NVCF_GRPC_SERVER, "voice_id": "v", "function_id": "f"}
     cfg = config.load_config("single-gpu", env=CUSTOM_ON, catalog=CATALOG, choices={"tts": {"custom": tts}})
-    assert cfg.slot_hosted("tts") and cfg.tts_sample_rate == config.DEFAULT_TTS_SAMPLE_RATE
+    assert cfg.slot_hosted("tts") and cfg.tts_sample_rate == shared_config.DEFAULT_TTS_SAMPLE_RATE
     asr = {"server": "my-asr:50051", "model": "my-model"}
     cfg = config.load_config("server", env=CUSTOM_ON, catalog=CATALOG, choices={"asr": {"custom": asr}})
     assert not cfg.slot_hosted("asr") and cfg.asr_model == "my-model"
@@ -235,7 +237,7 @@ def test_a_function_id_on_another_host_is_not_nvidia_cloud(slot):
     ],
 )
 def test_only_nvidia_cloud_over_tls_gets_the_api_key(slot, entry, hosted):
-    assert config.custom_on_nvidia_cloud(slot, entry) is hosted
+    assert shared_config.custom_on_nvidia_cloud(slot, entry) is hosted
 
 
 @pytest.mark.parametrize(
@@ -250,7 +252,7 @@ def test_only_nvidia_cloud_over_tls_gets_the_api_key(slot, entry, hosted):
 )
 def test_unusable_extra_params_are_an_error(extra_params, error):
     with pytest.raises(ValueError, match=error):
-        config.custom_entry("llm", {"base_url": "http://x:1/v1", "model_id": "m", "extra_params": extra_params})
+        shared_config.custom_entry("llm", {"base_url": "http://x:1/v1", "model_id": "m", "extra_params": extra_params})
 
 
 def test_custom_endpoints_are_off_unless_turned_on():
@@ -262,6 +264,6 @@ def test_custom_endpoints_are_off_unless_turned_on():
 
 def test_a_custom_endpoint_without_its_required_fields_is_an_error():
     with pytest.raises(ValueError, match="needs model_id"):
-        config.custom_entry("llm", {"base_url": "http://x:1/v1"})
+        shared_config.custom_entry("llm", {"base_url": "http://x:1/v1"})
     with pytest.raises(ValueError, match="JSON object"):
-        config.custom_entry("llm", {"base_url": "http://x:1/v1", "model_id": "m", "extra_params": "{not json"})
+        shared_config.custom_entry("llm", {"base_url": "http://x:1/v1", "model_id": "m", "extra_params": "{not json"})
