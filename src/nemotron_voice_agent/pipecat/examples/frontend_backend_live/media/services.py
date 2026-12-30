@@ -51,7 +51,7 @@ def speech_server(entry: Mapping[str, Any]) -> str:
     return str(entry.get("server") or NVCF_GRPC_SERVER)
 
 
-def build_stt(body: dict, default_asr: dict) -> NvidiaSTTService:
+def build_stt(body: dict, default_asr: dict, *, service: type[NvidiaSTTService] | None = None) -> NvidiaSTTService:
     """Build the streaming speech-to-text service from the catalog entry and body overrides."""
     server = body.get("asr_server", "") or speech_server(default_asr)
     kwargs: dict = {"api_key": nvidia_api_key(), "server": server, "use_ssl": is_nvcf(server)}
@@ -66,7 +66,7 @@ def build_stt(body: dict, default_asr: dict) -> NvidiaSTTService:
     if language:
         kwargs["settings"].language = language
     logger.info(f"ASR: server={server}, function_id={function_id or '(default)'}, language={language or '(default)'}")
-    stt = NvidiaSTTService(**kwargs, stop_history=320)
+    stt = (service or NvidiaSTTService)(**kwargs, stop_history=320)
 
     @stt.event_handler("on_before_push_frame")
     async def preserve_caller_transcript(_, frame: Frame) -> None:

@@ -4,9 +4,11 @@
 # ruff: noqa: D100, D101, D102, D107
 
 import sys
+import threading
 import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 
@@ -36,6 +38,9 @@ if "riva.client.proto.riva_asr_pb2" not in sys.modules:
     client = types.ModuleType("riva.client")
     proto = types.ModuleType("riva.client.proto")
     riva_asr_pb2 = types.ModuleType("riva.client.proto.riva_asr_pb2")
+    riva_tts_pb2 = types.ModuleType("riva.client.proto.riva_tts_pb2")
+    riva_tts_pb2.RivaSynthesisConfigRequest = object
+    sys.modules["riva.client.proto.riva_tts_pb2"] = riva_tts_pb2
 
     riva_asr_pb2.RivaSpeechRecognitionConfigRequest = _FakeRivaSpeechRecognitionConfigRequest
     sys.modules["riva"] = riva
@@ -85,27 +90,77 @@ class _FakeNvidiaSTTService:
 
 
 class SessionLanguageCatalogTests(unittest.TestCase):
-    def test_tts_prewarm_awaits_async_synthesis_config_in_worker(self) -> None:
+    def test_tts_prewarm_deadline_reaches_rpc_and_allows_retry(self) -> None:
+        calls = []
+
+        def fetch(_request, *, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise TimeoutError("catalog deadline")
+            return types.SimpleNamespace(model_config=[_FakeModelConfig("en-US")])
+
         class _FakeTTSService:
-            awaited = False
-
             def _initialize_client(self) -> None:
-                pass
+                self._service = types.SimpleNamespace(stub=types.SimpleNamespace(GetRivaSynthesisConfig=fetch))
 
-            async def _create_synthesis_config(self):
-                self.awaited = True
-                return types.SimpleNamespace(model_config=[_FakeModelConfig("en-US")])
-
-        service = _FakeTTSService()
         with (
-            patch("nemotron_voice_agent.pipecat.shared.prewarm._create_tts_service", return_value=service),
+            patch(
+                "nemotron_voice_agent.pipecat.shared.prewarm._create_tts_service",
+                side_effect=lambda *_: _FakeTTSService(),
+            ),
+            patch("nemotron_voice_agent.pipecat.shared.prewarm._TTS_PREWARM_RPC_TIMEOUT_SECS", 1),
             patch("nemotron_voice_agent.pipecat.shared.prewarm.config_store.get", return_value=None),
             patch("nemotron_voice_agent.pipecat.shared.prewarm.config_store.set"),
         ):
-            config = prewarm_tts("tts.example:443", "Voice")
+            failed = prewarm_tts("tts-retry.example:443", "Voice")
+            config = prewarm_tts("tts-retry.example:443", "Voice")
 
-        self.assertTrue(service.awaited)
+        self.assertIn("timed out", failed["error"])
+        self.assertEqual(calls, [1, 1])
         self.assertEqual(config["languages"], ["en-US"])
+
+    def test_concurrent_requests_share_one_tts_catalog_fetch(self) -> None:
+        fetch_started = threading.Event()
+        second_lookup = threading.Event()
+        release_fetch = threading.Event()
+        lookups = 0
+
+        class _BlockingTTS:
+            def _initialize_client(self) -> None:
+                fetch_started.set()
+                if not release_fetch.wait(2):
+                    raise RuntimeError("Timed out waiting for test to release fetch")
+
+                self._service = types.SimpleNamespace(stub=types.SimpleNamespace(GetRivaSynthesisConfig=self.fetch))
+
+            def fetch(self, _request, *, timeout):
+                return types.SimpleNamespace(model_config=[_FakeModelConfig("en-US")])
+
+        def cache_miss(_key):
+            nonlocal lookups
+            lookups += 1
+            if lookups == 2:
+                second_lookup.set()
+            return None
+
+        with (
+            patch(
+                "nemotron_voice_agent.pipecat.shared.prewarm._create_tts_service", return_value=_BlockingTTS()
+            ) as make,
+            patch("nemotron_voice_agent.pipecat.shared.prewarm.config_store.get", side_effect=cache_miss),
+            patch("nemotron_voice_agent.pipecat.shared.prewarm.config_store.set"),
+            ThreadPoolExecutor(max_workers=2) as callers,
+        ):
+            first = callers.submit(prewarm_tts, "coalesced-tts.example:443", "First")
+            try:
+                self.assertTrue(fetch_started.wait(1))
+                second = callers.submit(prewarm_tts, "coalesced-tts.example:443", "Second")
+                self.assertTrue(second_lookup.wait(1))
+            finally:
+                release_fetch.set()
+            self.assertEqual(first.result(timeout=1)["defaultVoiceId"], "First")
+            self.assertEqual(second.result(timeout=1)["defaultVoiceId"], "Second")
+            make.assert_called_once()
 
     def test_tts_prewarm_timeout_does_not_wait_for_worker_shutdown(self) -> None:
         class _SlowTTSService:

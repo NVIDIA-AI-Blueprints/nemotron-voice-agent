@@ -3,6 +3,7 @@
 
 # ruff: noqa: D100, D101, D102
 
+import asyncio
 import base64
 import io
 import unittest
@@ -12,9 +13,14 @@ from unittest.mock import AsyncMock, patch
 
 from pipecat.frames.frames import ErrorFrame, STTMetadataFrame, STTUpdateSettingsFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language
 
 import nemotron_voice_agent.pipecat.shared.nvidia_transcribe_stt as transcribe_module
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
+    RealtimeInputClearFrame,
+    RealtimeInputGeneration,
+)
 
 
 class TestNvidiaTranscribeSTTService(unittest.IsolatedAsyncioTestCase):
@@ -138,6 +144,35 @@ class TestNvidiaTranscribeSTTService(unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_closes_client(self):
         await self.service.cleanup()
         self.client.close.assert_awaited_once()
+
+    async def test_realtime_clear_discards_queued_asr_segments_and_cancels_its_request(self):
+        service = self.service
+        service._speech_buffer.start()
+        service._speech_buffer.append(b"\x01\x02" * 320)
+        service._segment_queue = asyncio.Queue()
+        await service._segment_queue.put((self.audio, 1))
+        old_task = asyncio.create_task(asyncio.Event().wait())
+        service._segment_task = old_task
+        clock = RealtimeInputGeneration(current=1)
+        clear = clock.stamp(RealtimeInputClearFrame(clock))
+
+        async def cancel(task):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        with (
+            patch.object(service, "cancel_task", side_effect=cancel),
+            patch.object(service, "create_task", side_effect=asyncio.create_task),
+            patch.object(SegmentedSTTService, "process_frame", new_callable=AsyncMock),
+        ):
+            await service.process_frame(clear, FrameDirection.DOWNSTREAM)
+            try:
+                self.assertTrue(old_task.cancelled())
+                self.assertIsNot(service._segment_task, old_task)
+                self.assertTrue(service._segment_queue.empty())
+                self.assertFalse(service._speech_buffer.stop())
+            finally:
+                await service._cancel_segment_task()
 
     def test_contextual_prompt(self):
         self.assertEqual(

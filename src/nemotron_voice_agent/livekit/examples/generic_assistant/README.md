@@ -111,6 +111,12 @@ Run every command from the repository root.
 
     For plain Compose, use `docker compose --profile <profile> down`. To remove LiveKit volumes too, refer to [Cleanup](#cleanup).
 
+## OpenAI Realtime WebSocket
+
+Run `nva-livekit-realtime` to connect an OpenAI Realtime client directly to the LiveKit cascade over `WS /v1/realtime`. The runner uses the LiveKit frontend service catalog and supports client functions, audio output, and text output. [Start the Realtime Gateway on LiveKit](../../../../../docs/how-to/use-realtime-gateway.md#livekit)
+
+If your application stops audio playback, report how much audio the caller heard. [Report a Playback Cut](../../../../../docs/how-to/use-realtime-gateway.md#report-a-playback-cut)
+
 ## Configuration
 
 The following table lists the main files in this example.

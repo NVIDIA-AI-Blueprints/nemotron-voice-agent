@@ -143,7 +143,7 @@ Run the Pipecat app directly with NVIDIA Cloud endpoints. You need Python 3.12 o
     test -f .env || cp .env.example .env
     ```
 
-5. Set `NVIDIA_API_KEY` and `SERVICE_RECIPE=cloud` in `.env`. This keeps the app on NVIDIA Cloud endpoints even when local model services are running.
+5. Set `NVIDIA_API_KEY` and `SERVICE_RECIPE=cloud` in `.env` to select NVIDIA Cloud endpoints. Values you set in the launcher environment take precedence over `.env`.
 6. Set `pipecat.selection` to `generic-assistant` in [`examples_registry.yaml`](../examples_registry.yaml) for this first run. The registry defaults to `all`, which exposes the example selector. An `EXAMPLE_SELECTION` environment override takes precedence. There is no example-selection command-line flag.
 7. Start the Pipecat server.
 

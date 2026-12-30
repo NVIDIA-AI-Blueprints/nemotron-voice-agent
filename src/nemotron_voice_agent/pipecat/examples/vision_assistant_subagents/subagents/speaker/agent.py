@@ -21,7 +21,7 @@ from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.bus.messages import BusCancelMessage
-from pipecat.frames.frames import ErrorFrame, Frame, LLMContextUserTurnFrame
+from pipecat.frames.frames import ErrorFrame, Frame, LLMContextFrame, LLMContextUserTurnFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -38,6 +38,14 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
     parse_fallback_envelope,
 )
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.vlm_client import with_thinking
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
+    RealtimeInputGeneration,
+    bind_manual_response,
+    bind_user_input,
+)
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import TurnAdmission
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.native_terminal import NativeRealtimeTerminal
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_float, parse_env_int
 from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
@@ -82,6 +90,7 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
     def __init__(
         self,
         *,
+        admit_turn: TurnAdmission | None = None,
         media_analysis_prompt_handler: Callable[[str, str, str, str], Awaitable[None]] | None = None,
         uploaded_attachment_available: Callable[[], bool] | None = None,
         attachment_pending: Callable[[], bool] | None = None,
@@ -99,6 +108,10 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
     ) -> None:
         """Wire the subagent dispatch callbacks, live-view providers, and decision client."""
         super().__init__(**kwargs)
+        self._admit_turn = admit_turn
+        self._realtime_turn = NativeRealtimeTerminal() if admit_turn is not None else None
+        if self._realtime_turn is not None:
+            self.add_extension(self._realtime_turn)
         self._media_analysis_prompt_handler = media_analysis_prompt_handler
         self._uploaded_attachment_available = uploaded_attachment_available
         self._attachment_pending = attachment_pending
@@ -126,6 +139,12 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Record each heard user turn before the context frame that answers it arrives."""
+        if self._admit_turn is not None and self._realtime_turn is not None and isinstance(frame, LLMContextFrame):
+            admitted, owner = await self._admit_turn(frame.speculation, frame.metadata.get(REALTIME_RESPONSE_OWNER))
+            if admitted:
+                with self._realtime_turn.track(owner):
+                    await super().process_frame(frame, direction)
+            return
         if isinstance(frame, LLMContextUserTurnFrame) and not frame.speculation:
             self._heard_turn = frame.text.strip()
             if self._heard_turn and self._user_turn_handler is not None:
@@ -134,6 +153,12 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
                 except Exception as exc:
                     logger.warning(f"Speaker user-turn handler failed: {exc}")
         await super().process_frame(frame, direction)
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+        """Carry Speaker response ownership across the worker bus."""
+        if self._realtime_turn is not None:
+            self._realtime_turn.tag(frame)
+        await super().push_frame(frame, direction)
 
     def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
         """Attach fresh live-camera context, voice emotion, or action directives to the user turn."""
@@ -208,6 +233,8 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
             self._turn_live_view = ""
             self._turn_voice_emotion = ""
             self._turn_json_mode = False
+        if self._realtime_turn is not None:
+            stream = self._realtime_turn.observe(stream)
         if use_envelope_fallback:
             return self._stream_fallback_envelope(stream, effective_transcript)
         if effective_transcript:
@@ -420,6 +447,8 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
             delta = chunk.choices[0].delta if chunk.choices else None
             if delta is not None and delta.content:
                 raw_parts.append(delta.content)
+        if self._realtime_turn is not None and self._realtime_turn.tool_dispatch_blocked:
+            return
         raw_text = "".join(raw_parts)
         spoken, action, media_action, query = parse_fallback_envelope(
             raw_text,
@@ -448,6 +477,8 @@ class SubagentsSpeakerVisionService(NvidiaLLMService):
 
     async def _dispatch(self, action: str, transcript: str, media_action: str) -> None:
         """Hand delegated work to its subagent; spoken-only actions start none."""
+        if self._realtime_turn is not None and self._realtime_turn.tool_dispatch_blocked:
+            return
         try:
             if action == "think" and self._thinking_handler is not None:
                 await self._thinking_handler(transcript, "")
@@ -475,6 +506,8 @@ class SpeakerVisionAgent(PipelineWorker):
         name: str | None = None,
         *,
         context: LLMContext,
+        admit_turn: TurnAdmission | None = None,
+        input_generation: RealtimeInputGeneration | None = None,
         api_key: str,
         base_url: str,
         model_id: str,
@@ -496,6 +529,7 @@ class SpeakerVisionAgent(PipelineWorker):
         """Initialize the bus-bridged Speaker agent with reasoning disabled for low latency."""
         speaker_llm = SubagentsSpeakerVisionService(
             api_key=api_key,
+            admit_turn=admit_turn,
             base_url=base_url,
             settings=NvidiaLLMSettings(
                 model=model_id,
@@ -527,6 +561,10 @@ class SpeakerVisionAgent(PipelineWorker):
                 )
             ),
         )
+        if input_generation is not None:
+            bind_user_input(user_aggregator, input_generation, streaming_asr=False)
+        elif admit_turn is not None:
+            bind_manual_response(user_aggregator)
         super().__init__(
             Pipeline([user_aggregator, speaker_llm]),
             name=name or self.AGENT_NAME,

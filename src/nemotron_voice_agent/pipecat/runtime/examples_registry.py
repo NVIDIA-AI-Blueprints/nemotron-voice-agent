@@ -189,9 +189,12 @@ def _resolve_prompt_defaults(example: EnrichedExample) -> list[PromptDefault]:
     return [_resolve_prompt_default(example, catalog, prompt_key) for prompt_key in prompt_keys]
 
 
-def prompt_default_key(example_key: str = "", *, ignore_lock: bool = False) -> str | None:
+def prompt_default_key(example_key: str = "", *, ignore_lock: bool = False, realtime: bool = False) -> str | None:
     """Return the configured default prompt key for an example, if any."""
     example = find(example_key, ignore_lock=ignore_lock)
+    override = example["defaults"].get("realtime_prompt")
+    if realtime and isinstance(override, str) and override:
+        return override
     prompt_keys = example["defaults"].get("prompt", [])
     return prompt_keys[0] if prompt_keys else None
 
@@ -286,7 +289,7 @@ def _parse_defaults(example_id: str, entry: dict) -> dict[str, list[str] | str]:
         raise RuntimeError(f"Example {example_id!r} defaults must be a mapping")
     parsed: dict[str, list[str] | str] = {}
     for field, value in defaults.items():
-        if field == "default_session_language":
+        if field in {"default_session_language", "realtime_prompt"}:
             if not isinstance(value, str):
                 raise RuntimeError(f"Example {example_id!r} defaults[{field!r}] must be a string")
             parsed[field] = value.strip()

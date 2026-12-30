@@ -66,6 +66,12 @@ This example runs with **Cloud**, **Server** (NIM, recommended for scaling), uni
 
 For a [host-native run](../../../../../docs/01-getting-started.md#optional-local-development-without-docker), use `multilingual-assistant` as `pipecat.selection`.
 
+## Realtime WebSocket
+
+With an HTTP chat completions LLM, you can register functions in `session.tools` on `WS /v1/realtime`. Your application runs those functions and sends the results back to continue the conversation. [Call Functions in Your Application](../../../../../docs/how-to/use-realtime-gateway.md#call-functions-in-your-application)
+
+If your application stops playback, report how much audio the caller heard. [Report a Playback Cut](../../../../../docs/how-to/use-realtime-gateway.md#report-a-playback-cut)
+
 ## Transcribe ASR
 
 For whole-turn transcription, follow [Run Transcribe With a Server Recipe](../../../../../docs/how-to/configure-asr.md#run-transcribe-with-a-server-recipe) or [Run Transcribe With a Single-GPU Recipe](../../../../../docs/how-to/configure-asr.md#run-transcribe-with-a-single-gpu-recipe). Choose the language you plan to speak in **Voice Settings** before connecting. The assistant sends that language with each Transcribe request.

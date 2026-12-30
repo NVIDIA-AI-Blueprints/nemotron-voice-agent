@@ -48,7 +48,9 @@ class PerTurnReminderProcessor(FrameProcessor):
         source = frame.context
         messages = self._append_reminder(list(source.get_messages()))
         new_context = LLMContext(messages, tools=source.tools, tool_choice=source.tool_choice)
-        return LLMContextFrame(context=new_context)
+        reminded = LLMContextFrame(context=new_context, speculation=frame.speculation)
+        reminded.metadata.update(frame.metadata)
+        return reminded
 
     def _append_reminder(self, messages: list) -> list:
         for i in range(len(messages) - 1, -1, -1):

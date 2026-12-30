@@ -33,6 +33,10 @@ my_prompt:
     ...
 ```
 
+Set `defaults.realtime_prompt` to a single preset key in `examples_registry.yaml` to choose the initial prompt for an example on Pipecat's Realtime gateway. If you omit it, the gateway uses the first entry in `defaults.prompt`. When neither setting supplies a key, the gateway checks `PROMPT_SELECTOR` before using the catalog default. If the selected key does not name a preset, the gateway uses the preset marked `default: true` or the first valid preset.
+
+For a preset that requires speaker labels, enable diarization and select an ASR service that supports it. Otherwise, the gateway uses the example's default prompt. Refer to [Enable Speaker Labels](enable-speaker-labels.md) for the requirements.
+
 ## Adding Built-In Prompts via `prompts.yaml`
 
 To make a prompt available as a built-in option for all users of an example, add an entry to that example's `prompts.yaml`, such as [`src/nemotron_voice_agent/pipecat/examples/generic/prompts.yaml`](../../src/nemotron_voice_agent/pipecat/examples/generic/prompts.yaml). The client loads built-in prompts for the active example. Refresh open browser tabs after editing YAML.

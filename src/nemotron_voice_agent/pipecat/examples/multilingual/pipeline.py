@@ -23,6 +23,7 @@ from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
@@ -44,6 +45,16 @@ from nemotron_voice_agent.pipecat.examples.multilingual.multilingual_processor i
     describe_language,
     get_lang_codes,
     with_reasoning,
+)
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import RealtimeToolResultPolicy
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import RealtimeNvidiaLLMService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import apply_realtime_generation_settings
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
+    bind_realtime_synthesis,
+    bind_realtime_user_input,
+    realtime_assistant_aggregator,
+    realtime_client_tools,
+    realtime_tool_turn_gate,
 )
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
@@ -84,7 +95,7 @@ from nemotron_voice_agent.pipecat.shared.prewarm import (
     validate_llm_session_language,
 )
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 CHAT_HISTORY_RECENT_TURNS = parse_env_int("CHAT_HISTORY_RECENT_TURNS", 10)
 DEFAULT_SESSION_LANGUAGE = "de-DE"
 
@@ -180,6 +191,7 @@ def _resolve_llm_supported_languages(body: dict, default_llm: dict):
 async def bot(runner_args: RunnerArguments) -> None:
     """Build and run the multilingual NVIDIA cascaded pipeline for a single session."""
     transport = await create_transport(runner_args)
+    client_tools = realtime_client_tools(transport)
     body = runner_args.body if isinstance(runner_args.body, dict) else {}
     welcome_enabled = examples_registry.welcome_message_enabled(body.get("pipeline_mode", ""))
     prompt_key, base_system_content = resolve_prompt(
@@ -267,24 +279,34 @@ async def bot(runner_args: RunnerArguments) -> None:
     if raw_temperature in ("", None):
         raw_temperature = default_llm.get("temperature", "")
     llm_temperature = float(raw_temperature) if raw_temperature not in ("", None) else None
-    temperature = base_extra.get("temperature", llm_temperature)
-
-    logger.info(
-        f"LLM: model={model_id}, base_url={base_url}, "
-        f"system_prompt={'<' + system_prompt + '>' if system_prompt else '(none)'}, "
-        f"temperature={'(default)' if temperature is None else temperature}, "
-        f"extra_params={base_extra or '(none)'}"
-    )
 
     llm_settings = NvidiaLLMSettings(model=model_id)
     if base_extra:
         llm_settings.extra = base_extra
     if llm_temperature is not None:
         llm_settings.temperature = llm_temperature
-    llm = NvidiaLLMService(
+    apply_realtime_generation_settings(llm_settings, body.get("realtime_session_view"))
+    temperature = llm_settings.extra.get("temperature", llm_temperature)
+
+    logger.info(
+        f"LLM: model={model_id}, base_url={base_url}, "
+        f"system_prompt={'<' + system_prompt + '>' if system_prompt else '(none)'}, "
+        f"temperature={'(default)' if temperature is None else temperature}, "
+        f"extra_params={llm_settings.extra or '(none)'}"
+    )
+
+    admit_turn = realtime_tool_turn_gate(transport)
+    llm_service = RealtimeNvidiaLLMService if admit_turn is not None else NvidiaLLMService
+    llm_kwargs = (
+        {"admit_turn": admit_turn, "parallel_tool_calls": body.get("parallel_tool_calls")}
+        if admit_turn is not None
+        else {}
+    )
+    llm = llm_service(
         api_key=nvidia_api_key(),
         base_url=base_url,
         settings=llm_settings,
+        **llm_kwargs,
     )
 
     summary_extra = with_reasoning(base_extra, True)
@@ -328,6 +350,8 @@ async def bot(runner_args: RunnerArguments) -> None:
         "text_transforms": [("*", nemotron_speech_text_transform)],
         "custom_dictionary": custom_dictionary,
     }
+    if admit_turn is not None:
+        tts_kwargs["stop_frame_timeout_s"] = parse_env_float("TTS_STOP_FRAME_TIMEOUT_S", 3.0, min_value=1.0)
     if tts_function_id or tts_model:
         tts_kwargs["model_function_map"] = {
             "function_id": tts_function_id,
@@ -336,6 +360,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     if tts_zero_shot_audio_prompt_file:
         tts_kwargs["zero_shot_audio_prompt_file"] = tts_zero_shot_audio_prompt_file
     tts = NvidiaTTSService(**tts_kwargs)
+    bind_realtime_synthesis(transport, tts)
 
     logger.info(
         f"TTS: server={tts_server}, ssl={tts_ssl}, voice={tts_voice}, "
@@ -355,7 +380,11 @@ async def bot(runner_args: RunnerArguments) -> None:
     )
 
     messages = build_context_messages(base_system_content, system_prompt)
-    context = LLMContext(messages)
+    if client_tools:
+        tools_schema = await client_tools.configure(llm, None)
+        context = LLMContext(messages, tools=tools_schema, tool_choice=body.get("tool_choice", "auto") or "auto")
+    else:
+        context = LLMContext(messages)
     preserve_prompt_messages = len(messages)
 
     user_params = await asyncio.to_thread(
@@ -364,7 +393,12 @@ async def bot(runner_args: RunnerArguments) -> None:
         vad_only=transcribe_asr,
         vad_stop_secs=asr_entry.get("vad_stop_secs", 0.5),
     )
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
+    if history := realtime_assistant_aggregator(transport, context):
+        user_aggregator = LLMUserAggregator(context, params=user_params)
+        assistant_aggregator = history
+    else:
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
+    bind_realtime_user_input(transport, user_aggregator, streaming_asr=not transcribe_asr)
     logger.info(
         f"Chat history summarization enabled: recent_turns={CHAT_HISTORY_RECENT_TURNS}, "
         f"preserve_prompt_messages={preserve_prompt_messages}"
@@ -382,6 +416,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             user_aggregator,
             reminder_processor,
             llm,
+            *([RealtimeToolResultPolicy(client_tools, assistant_aggregator)] if client_tools else []),
             tts,
             *audio_recorder.outputs,
             transport.output(),

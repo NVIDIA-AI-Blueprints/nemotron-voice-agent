@@ -73,13 +73,14 @@ pipecat:
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
         audio-decisions: [dialog-dcn-1]
       optional_services: [audio-decisions]
-      capabilities: [streaming_input, speaker_labels, audio_turns]
+      capabilities: [streaming_input, speaker_labels, audio_turns, realtime_client_tools]
       activity_check:
         first_warning_s: 480
         second_warning_s: 30
         warning_completion_timeout_s: 45
       defaults:
         prompt: [generic_assistant]
+        realtime_prompt: generic_assistant_without_tools
       bot: nemotron_voice_agent.pipecat.examples.generic.pipeline:bot
 
     multilingual-assistant:
@@ -88,7 +89,7 @@ pipecat:
         llm: [nemotron-lightning, nemotron-super, nemotron-bolt-74b, nemotron-bolt-4b, nemotron-lightning-dynamo]
         asr: [nemotron-asr-streaming-multilingual, parakeet-rnnt, nemotron-transcribe]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
-      capabilities: [session_languages]
+      capabilities: [session_languages, realtime_client_tools]
       agent_prompt_keys:
         - fixed_session_language_addon
       defaults:

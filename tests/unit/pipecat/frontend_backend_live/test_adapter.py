@@ -97,9 +97,9 @@ class ListingService:
         self.parameters = {"language_code": "en-US", "voice_name": prefix, "subvoices": voices}
 
     def _initialize_client(self):
-        pass
+        self._service = SimpleNamespace(stub=self)
 
-    async def _create_synthesis_config(self):
+    def GetRivaSynthesisConfig(self, _request, *, timeout):
         if not self.parameters["subvoices"]:
             raise RuntimeError("synthesis config unavailable")
         return SimpleNamespace(model_config=[SimpleNamespace(parameters=self.parameters)])

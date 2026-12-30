@@ -29,6 +29,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
@@ -48,6 +49,16 @@ from nemotron_voice_agent.pipecat.examples.generic.tools import (
     TOOL_HANDLERS,
     build_tools_schema,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import RealtimeToolResultPolicy
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import RealtimeNvidiaLLMService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import apply_realtime_generation_settings
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
+    bind_realtime_synthesis,
+    bind_realtime_user_input,
+    realtime_assistant_aggregator,
+    realtime_client_tools,
+    realtime_tool_turn_gate,
+)
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
     audio_turn_fallback,
@@ -60,6 +71,7 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     load_service_entry_by_id,
     normalize_lang_code,
     nvidia_api_key,
+    parse_env_float,
     parse_env_int,
     parse_json_dict,
     resolve_prompt,
@@ -103,7 +115,7 @@ from nemotron_voice_agent.pipecat.shared.speaker import (
     speaker_diarization_enabled,
 )
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 CHAT_HISTORY_RECENT_TURNS = parse_env_int("CHAT_HISTORY_RECENT_TURNS", 10)
 AUDIO_DECISION_QUESTIONS = (
     AudioDecisionQuestion(
@@ -137,6 +149,10 @@ class AddressedNvidiaLLMService(AddressedReplyMixin, NvidiaLLMService):
     """NvidiaLLMService that asks spoken turns for the multi-speaker JSON reply."""
 
 
+class AddressedRealtimeNvidiaLLMService(AddressedReplyMixin, RealtimeNvidiaLLMService):
+    """Use addressed replies with the Realtime client tool gate."""
+
+
 class AddressedNvidiaStreamingLLMService(AddressedReplyMixin, NvidiaStreamingLLMService):
     """NvidiaStreamingLLMService that asks spoken turns for the multi-speaker JSON reply."""
 
@@ -159,6 +175,7 @@ def session_intro_prompt(multi_speaker_support: bool) -> str:
 async def bot(runner_args: RunnerArguments) -> None:
     """Build and run the NVIDIA cascaded pipeline for a single session."""
     transport = await create_transport(runner_args)
+    client_tools = realtime_client_tools(transport)
     body = runner_args.body if isinstance(runner_args.body, dict) else {}
     welcome_enabled = examples_registry.welcome_message_enabled(body.get("pipeline_mode", ""))
     prompt_key, base_system_content = resolve_prompt(
@@ -254,15 +271,21 @@ async def bot(runner_args: RunnerArguments) -> None:
         llm_settings.temperature = llm_temperature
     if extra_params:
         llm_settings.extra = extra_params
-    temperature = extra_params.get("temperature", llm_temperature)
+    apply_realtime_generation_settings(llm_settings, body.get("realtime_session_view"))
+    temperature = llm_settings.extra.get("temperature", llm_temperature)
     logger.info(
         f"LLM: model={model_id}, base_url={base_url}, "
         f"system_prompt={'<' + system_prompt + '>' if system_prompt else '(none)'}, "
         f"temperature={'(default)' if temperature is None else temperature}, "
-        f"extra_params={extra_params or '(none)'}"
+        f"extra_params={llm_settings.extra or '(none)'}"
     )
     streaming = is_streaming_llm_url(base_url)
-    if multi_speaker_support:
+    admit_turn = realtime_tool_turn_gate(transport)
+    llm_kwargs = {"admit_turn": admit_turn} if admit_turn is not None else {}
+    if admit_turn is not None and not streaming:
+        llm_service = AddressedRealtimeNvidiaLLMService if multi_speaker_support else RealtimeNvidiaLLMService
+        llm_kwargs["parallel_tool_calls"] = body.get("parallel_tool_calls")
+    elif multi_speaker_support:
         llm_service = AddressedNvidiaStreamingLLMService if streaming else AddressedNvidiaLLMService
     else:
         llm_service = NvidiaStreamingLLMService if streaming else NvidiaLLMService
@@ -270,20 +293,21 @@ async def bot(runner_args: RunnerArguments) -> None:
         api_key=nvidia_api_key(),
         base_url=base_url,
         settings=llm_settings,
+        **llm_kwargs,
     )
 
-    tools_schema = None
-    registered_tools: list[str] = []
     tool_choice = body.get("tool_choice", "auto") or "auto"
     tools_available = resolve_tools_available(__file__, prompt_key)
     tools_schema, registered_tools = build_tools_schema(__file__, tools_available)
-    tools_enabled = tools_schema is not None
-    if tools_enabled:
+    if tools_schema is not None:
         for name in registered_tools:
             llm.register_function(name, TOOL_HANDLERS[name])
             logger.info(f"Registered tool handler: {name}")
     else:
         logger.info(f"Tool calling disabled for prompt_key={prompt_key!r} (no tools_available in prompts.yaml)")
+
+    if client_tools:
+        tools_schema = await client_tools.configure(llm, tools_schema, registered_tools)
 
     tts_server = body.get("tts_server", "") or default_tts.get("server", "grpc.nvcf.nvidia.com:443")
     tts_ssl = is_nvcf(tts_server)
@@ -315,6 +339,8 @@ async def bot(runner_args: RunnerArguments) -> None:
         "text_transforms": [("*", nemotron_speech_text_transform)],
         "custom_dictionary": custom_dictionary,
     }
+    if admit_turn is not None:
+        tts_kwargs["stop_frame_timeout_s"] = parse_env_float("TTS_STOP_FRAME_TIMEOUT_S", 3.0, min_value=1.0)
     if tts_function_id or tts_model:
         tts_kwargs["model_function_map"] = {
             "function_id": tts_function_id,
@@ -323,6 +349,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     if tts_zero_shot_audio_prompt_file:
         tts_kwargs["zero_shot_audio_prompt_file"] = tts_zero_shot_audio_prompt_file
     tts = NvidiaTTSService(**tts_kwargs)
+    bind_realtime_synthesis(transport, tts)
 
     logger.info(
         f"TTS: server={tts_server}, ssl={tts_ssl}, voice={tts_voice}, "
@@ -347,7 +374,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         else:
             messages.insert(0, {"role": "system", "content": AUDIO_EMOTION_GUIDANCE})
 
-    if tools_enabled:
+    if tools_schema is not None:
         context = LLMContext(messages, tools=tools_schema, tool_choice=tool_choice)
     else:
         context = LLMContext(messages)
@@ -413,11 +440,16 @@ async def bot(runner_args: RunnerArguments) -> None:
         )
     if speaker_processor and not multi_speaker_support:
         user_params.user_turn_strategies.start = [TranscriptionUserTurnStartStrategy(use_interim=False)]
+    realtime_assistant = realtime_assistant_aggregator(transport, context, playback_history=not streaming)
     if streaming:
         user_aggregator = StreamingLLMUserAggregator(context, params=user_params)
-        assistant_aggregator = LLMAssistantAggregator(context)
+        assistant_aggregator = realtime_assistant or LLMAssistantAggregator(context)
+    elif realtime_assistant is not None:
+        user_aggregator = LLMUserAggregator(context, params=user_params)
+        assistant_aggregator = realtime_assistant
     else:
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
+    bind_realtime_user_input(transport, user_aggregator, streaming_asr=not transcribe_asr)
     if speaker_processor and not multi_speaker_support:
         logger.info("Barge-in: final transcript from latched speaker only")
     logger.info(
@@ -450,6 +482,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             user_aggregator,
             *([emotion_injector] if emotion_injector else []),
             llm,
+            *([RealtimeToolResultPolicy(client_tools, assistant_aggregator)] if client_tools else []),
             *([emotion_tag_filter] if emotion_tag_filter else []),
             *([silent_reply_filter] if silent_reply_filter else []),
             tts,

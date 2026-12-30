@@ -93,6 +93,7 @@ class SpeakerVisionServiceTests(unittest.IsolatedAsyncioTestCase):
         service._camera_on_provider = lambda: camera_on
         service._media_findings_provider = lambda: ""
         service._user_turn_handler = AsyncMock()
+        service._realtime_turn = None
         service._decision_config = None
         service._voice_emotion_provider = None
         service._heard_turn = ""

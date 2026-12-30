@@ -10,7 +10,7 @@ Covers:
 * OpenAI Python SDK multi-turn (OpenAI session fields only)
 * Mapped fields: Magpie ``voice``, ``instructions``, ``temperature``,
   ``max_output_tokens``, Nemotron welcome gate, audio + transcript events
-* Ignores client ``session.tools``; catalog tools follow ``prompt.id`` / ``prompt_key``
+* Registers client ``session.tools`` on Generic Assistant alongside catalog tools
 * Soft voice fallback for unknown ids (e.g. ``alloy``); accepts transcription
   selectors as no-ops and rejects text-only modalities
 
@@ -40,7 +40,7 @@ pytestmark = pytest.mark.skipif(
 
 DEFAULT_WS_BASE = os.getenv("OPENAI_REALTIME_WS_BASE", "wss://127.0.0.1:7860/v1")
 DEFAULT_WS_URL = os.getenv("OPENAI_REALTIME_WS_URL", f"{DEFAULT_WS_BASE.rstrip('/')}/realtime")
-NEMOTRON_VOICE = "Magpie-Multilingual.EN-US.Aria"
+NEMOTRON_VOICE = os.getenv("OPENAI_REALTIME_TEST_VOICE", "Magpie-Multilingual.EN-US.Aria")
 DEFAULT_TEXTS = (
     "Say hello in one short sentence.",
     "What is two plus two? Reply with just the number.",
@@ -72,8 +72,6 @@ FEATURE_SESSION: dict[str, Any] = {
         "- When asked for a secret code word, reply with exactly: NEMO-SMOKE-OK\n"
     ),
     "voice": NEMOTRON_VOICE,
-    # Client-registered tools are ignored by the gateway; include a sample so we
-    # assert the public session does not activate them.
     "tools": SAMPLE_TOOLS,
     "tool_choice": "auto",
     "temperature": 0.8,
@@ -494,7 +492,7 @@ async def _run_feature_checks(
         assert voice_ok, session_obj
         assert session_obj.get("temperature") == 0.8, session_obj
         assert session_obj.get("max_output_tokens") == 4096, session_obj
-        assert session_obj.get("tools") == [], session_obj.get("tools")
+        assert session_obj.get("tools") == SAMPLE_TOOLS, session_obj.get("tools")
         summary["session"] = {
             "voice": session_obj.get("voice"),
             "temperature": session_obj.get("temperature"),
@@ -645,7 +643,7 @@ def test_realtime_mapped_fields_and_tools() -> None:
     assert summary.get("post_handoff_instructions_rejected") is True
     assert summary.get("response_override_rejected") is True
     assert summary.get("unknown_voice_soft_fallback") is True
-    assert summary.get("session", {}).get("tools") == []
+    assert summary.get("session", {}).get("tools") == SAMPLE_TOOLS
 
 
 def test_realtime_rejects_incompatible_session_fields() -> None:

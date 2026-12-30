@@ -7,12 +7,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from pipecat.services.nvidia.stt import NvidiaSTTService
+from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.nvidia.stt import AudioChunkIterator, NvidiaSTTService
 
-from nemotron_voice_agent.pipecat.shared.batched_stt import BatchedNvidiaSTTService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
+    RealtimeInputClearFrame,
+    RealtimeInputGeneration,
+    stale_input,
+)
+from nemotron_voice_agent.pipecat.shared.batched_stt import BatchedNvidiaSTTService, _riva_response_iterator
 
 SAMPLE_RATE = 16000
 FRAME = bytes(SAMPLE_RATE * 2 * 32 // 1000)
@@ -24,6 +32,7 @@ def _service() -> BatchedNvidiaSTTService:
     service._batch_ms = 160
     service._init_sample_rate = SAMPLE_RATE
     service._sample_rate = SAMPLE_RATE
+    service._realtime_input = None
     return service
 
 
@@ -61,6 +70,54 @@ class BatchedSttTests(unittest.IsolatedAsyncioTestCase):
         sent = await self.feed(_service(), frames)
 
         self.assertEqual(b"".join(sent), b"".join(frames))
+
+    async def test_realtime_clear_rotates_stream_and_invalidates_a_late_riva_response(self) -> None:
+        service = BatchedNvidiaSTTService(api_key="stub", batch_ms=160)
+        loop = asyncio.get_running_loop()
+        old_stream = AudioChunkIterator(loop)
+        service._audio_iterator = old_stream
+        service._stream_has_user_audio = True
+        service._pending_pcm.extend(b"uncleared")
+        clock = RealtimeInputGeneration()
+        old_frame = clock.stamp(InputAudioRawFrame(audio=FRAME, sample_rate=SAMPLE_RATE, num_channels=1))
+        clock.current += 1
+        sent = AsyncMock()
+
+        def close_unstarted(coroutine):
+            coroutine.close()
+
+        with (
+            patch.object(NvidiaSTTService, "process_frame", new_callable=AsyncMock) as native_process,
+            patch.object(NvidiaSTTService, "push_frame", sent),
+            patch.object(service, "get_event_loop", return_value=loop),
+            patch.object(service, "_create_keepalive_task"),
+            patch.object(service, "create_task", side_effect=close_unstarted),
+        ):
+            await service.process_frame(old_frame, FrameDirection.DOWNSTREAM)
+            native_process.assert_not_awaited()
+            clear = clock.stamp(RealtimeInputClearFrame(clock))
+            await service.process_frame(clear, FrameDirection.DOWNSTREAM)
+            native_process.assert_awaited_once_with(clear, FrameDirection.DOWNSTREAM)
+            self.assertTrue(old_stream.closed)
+            self.assertIsNot(service._audio_iterator, old_stream)
+            self.assertEqual(service._pending_pcm, b"")
+
+            late = _riva_response_iterator.set(old_stream)
+            try:
+                await service.push_frame(TranscriptionFrame(text="old", user_id="", timestamp=""))
+                sent.assert_not_awaited()
+            finally:
+                _riva_response_iterator.reset(late)
+
+            current = _riva_response_iterator.set(service._audio_iterator)
+            try:
+                transcript = TranscriptionFrame(text="fresh", user_id="", timestamp="")
+                await service.push_frame(transcript)
+                sent.assert_awaited_once_with(transcript, FrameDirection.DOWNSTREAM)
+                clock.current += 1
+                self.assertTrue(stale_input(transcript))
+            finally:
+                _riva_response_iterator.reset(current)
 
 
 if __name__ == "__main__":

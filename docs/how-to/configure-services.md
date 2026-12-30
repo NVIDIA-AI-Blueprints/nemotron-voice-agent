@@ -53,7 +53,7 @@ server:
 
 ## How the Active Recipe Selects Entries
 
-Most Pipecat Compose app services set `SERVICE_RECIPE` to `cloud`, `server`, or `single-gpu`. The Dynamo services (`generic-assistant-dynamo` and `multilingual-assistant-dynamo`) and host-native runs (`uv run nva-pipecat`) read this setting from the environment, including the repository's `.env`. They default to `auto`. When switching from Cloud to Dynamo, remove `SERVICE_RECIPE=cloud` from `.env` to restore automatic detection. With an explicit recipe, Pipecat skips detection and continues checking service status.
+Most Pipecat Compose app services set `SERVICE_RECIPE` to `cloud`, `server`, or `single-gpu`. The Dynamo services (`generic-assistant-dynamo` and `multilingual-assistant-dynamo`) and host-native runs (`uv run nva-pipecat`) read this setting from the environment. An explicit process environment value takes precedence over the repository's `.env`. When neither supplies `SERVICE_RECIPE`, Pipecat defaults to `auto`. To restore automatic detection when switching from Cloud to Dynamo, clear the explicit Cloud setting. With an explicit recipe, Pipecat skips detection and continues checking service status.
 
 In `auto`, Pipecat probes the `server` and `single-gpu` endpoints in parallel and caches reachability results for 5 seconds. It selects the section with the most reachable entries, preferring `server` on a tie. If a slot in that section has no reachable entries, Pipecat keeps all entries in that slot so the session readiness check can report the unavailable service.
 

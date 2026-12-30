@@ -14,6 +14,7 @@ dependencies = [
 nva-pipecat = "nemotron_voice_agent.pipecat.runtime.server:main"
 nva-livekit = "nemotron_voice_agent.livekit.examples.generic_assistant.agent:main"
 nva-livekit-gateway = "nemotron_voice_agent.livekit.examples.frontend_backend_live.gateway:main"
+nva-livekit-realtime = "nemotron_voice_agent.livekit.runtime.realtime.server:main"
 
 [build-system]
 requires = ["hatchling>=1.27.0"]

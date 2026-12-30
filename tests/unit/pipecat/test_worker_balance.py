@@ -118,6 +118,22 @@ class SlotTableTests(unittest.TestCase):
 
         self.assertEqual(mine.counts(), [2])
 
+    def test_stalled_peer_is_ignored_until_it_publishes_again(self) -> None:
+        mine, peer = self.table(), self.table()
+        mine.claim()
+        with patch.object(balance.os, "getpid", return_value=os.getppid()):
+            peer.claim()
+        mine.publish(5)
+        self.assertFalse(balance.should_accept(5, mine.counts()))
+
+        stalled_at = time.monotonic() + 0.6
+        with patch.object(balance.time, "monotonic", return_value=stalled_at):
+            mine.publish(5)
+            self.assertTrue(balance.should_accept(5, mine.counts()))
+            with patch.object(balance.os, "getpid", return_value=os.getppid()):
+                peer.publish(0)
+            self.assertFalse(balance.should_accept(5, mine.counts()))
+
     def test_release_leaves_a_slot_another_worker_now_owns(self) -> None:
         table = self.table(1)
         index = table.claim()

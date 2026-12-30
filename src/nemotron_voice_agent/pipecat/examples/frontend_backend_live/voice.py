@@ -201,9 +201,11 @@ class Routing:
 
     def finished(self, voice: Voice, call: TalkerCall, decision: TalkerDecision | None) -> str:
         """Carry the decision out; a hand-off reserves its work-note entry with nothing awaited before it."""
-        routing_failed = decision.diagnostics.get("recovery") in UNUSABLE
+        routing_failed = call.provider_cutoff or decision.diagnostics.get("recovery") in UNUSABLE
         if call.said:
             decision = TalkerDecision("speak", call.said, decision.diagnostics)
+        elif call.provider_cutoff:
+            decision = TalkerDecision("wait", diagnostics=decision.diagnostics)
         else:
             decision = floored(decision, work_open=self.work_open, holding=voice.lines.holding)
         voice.decided_by(self)

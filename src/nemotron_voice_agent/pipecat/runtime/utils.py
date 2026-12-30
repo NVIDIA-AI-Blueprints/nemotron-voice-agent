@@ -143,7 +143,7 @@ def load_tools_catalog(module_file: str | Path) -> dict:
     return load_yaml_file(resolve_tools_catalog_path(module_file))
 
 
-def resolve_tools_available(module_file: str | Path, prompt_key: str) -> list[str]:
+def resolve_tools_available(module_file: str | Path, prompt_key: str, *, catalog: Mapping | None = None) -> list[str]:
     """Return the list of tool names declared under a prompt's ``tools_available``.
 
     Returns an empty list when the prompt is missing from the example catalog
@@ -151,7 +151,8 @@ def resolve_tools_available(module_file: str | Path, prompt_key: str) -> list[st
     """
     if not prompt_key:
         return []
-    catalog = load_prompt_catalog(module_file)
+    if catalog is None:
+        catalog = load_prompt_catalog(module_file)
     entry = catalog.get(prompt_key)
     if not isinstance(entry, dict):
         return []
@@ -197,7 +198,8 @@ def resolve_prompt(
         raise KeyError(f"No prompts with content in {catalog_path}")
 
     requested = prompt_key or os.getenv("PROMPT_SELECTOR", "").strip() or fallback
-    if requested not in catalog:
+    requested_entry = catalog.get(requested)
+    if not isinstance(requested_entry, dict) or "content" not in requested_entry:
         logger.warning(f"Prompt '{requested}' not found in {catalog_path}; using '{fallback}'")
         requested = fallback
     logger.info(f"Loaded prompt from {catalog_path} [{requested}]")

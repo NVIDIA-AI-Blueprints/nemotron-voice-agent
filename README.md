@@ -22,7 +22,7 @@ The blueprint provides reference pipelines for building and evaluating voice age
 - **Multi-Agent and Tool Calling**: orchestrate cooperating agents that invoke external tools and functions for task-oriented workflows, while decoupling reasoning from response generation for lower perceived latency.
 - **Voice Agent Builder Skill**: quickly scaffold and refine cascaded or Omni voice agents from scratch with NVIDIA models using Pipecat or LiveKit.
 - **Edge Support**: deploy anywhere, from cloud and workstation to DGX Spark and edge devices like Jetson Thor, using self-contained deployment recipes.
-- **OpenAI Realtime–compatible gateway**: `WS /v1/realtime` alongside RTVI `/api/ws`. See [Use the Realtime Gateway](docs/how-to/use-realtime-gateway.md).
+- **OpenAI Realtime–compatible gateway**. Connect an application to `WS /v1/realtime` with client functions on Pipecat or LiveKit. [Use the Realtime Gateway](docs/how-to/use-realtime-gateway.md)
 
 ---
 
@@ -221,7 +221,7 @@ npx skills add .
 | Reference | [Evaluation & Performance](docs/04-evaluation-and-performance.md) | Accuracy and latency/scaling benchmarks |
 | Explanation | [Best Practices](docs/05-best-practices.md) | Production latency, UX, and scaling guidance |
 | How-to | [Troubleshooting](docs/06-troubleshooting.md) | Startup & deployment known issues |
-| How-to | [Realtime Gateway](docs/how-to/use-realtime-gateway.md) | OpenAI Realtime–compatible `WS /v1/realtime`: how it works and how to connect |
+| How-to | [Realtime Gateway](docs/how-to/use-realtime-gateway.md) | Connect OpenAI Realtime clients to Pipecat or LiveKit over `WS /v1/realtime` |
 | How-to | [Live Gateway](docs/how-to/use-live-gateway.md) | The `/v1/live` session API on Pipecat and LiveKit, including routes, delegation modes, and settings |
 | Tutorial | [Generic Assistant on LiveKit](src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md) | Deploy and configure the LiveKit example |
 | How-to | [Phone Calls (SIP)](src/nemotron_voice_agent/livekit/examples/generic_assistant/SIP.md) | Connect a phone number to the LiveKit example over SIP |

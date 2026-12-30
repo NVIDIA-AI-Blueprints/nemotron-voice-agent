@@ -51,12 +51,18 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns imp
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompt_layout import backend_layout, frontend_layout
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import LLM_SERVICES, RESPONSE_FORMATS
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
+    bind_realtime_synthesis,
+    bind_realtime_user_input,
+    realtime_deferred_speech,
+)
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
     normalize_lang_code,
     resolve_prompt,
 )
 from nemotron_voice_agent.pipecat.shared.audio_recorder import create_audio_recorder
+from nemotron_voice_agent.pipecat.shared.batched_stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     build_pipeline_params,
     create_transport,
@@ -67,7 +73,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
 )
 from nemotron_voice_agent.pipecat.shared.speaker import finalized_turn_payloads, send_rtvi_payloads
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 BACKEND_BODY_PREFIX = "thinker_"
 
@@ -170,8 +176,17 @@ async def bot(runner_args: RunnerArguments) -> None:
     )
     logger.info(f"Backend: adapter={core_settings.backend.adapter}, model={endpoints(None).model}")
     turn_end = SmartTurn(cascade.speech)
-    stt = build_stt(body, catalog.service("asr"))
+    deferred_speech = realtime_deferred_speech(transport)
+    stt = build_stt(
+        body,
+        catalog.service("asr"),
+        service=ResettableNvidiaSTTService if deferred_speech is not None else None,
+    )
     tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel == "cafe")
+    talker_service = talker.from_config(frontend_endpoint, cascade.reliability, response_format)
+    if deferred_speech is not None:
+        talker_service.bind_frame_scope(deferred_speech)
+        bind_realtime_synthesis(transport, tts)
 
     talker_entry = catalog.entry(cascade.slot, selected)
     system_prompt = body.get("system_prompt", "") or talker_entry.get("system_prompt", "")
@@ -236,7 +251,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     frontend = build_frontend(
         FrontendSpec(
             config=cascade,
-            talker=talker.from_config(frontend_endpoint, cascade.reliability, response_format),
+            talker=talker_service,
             prompts=prompts.cascade,
             lines=prompts.lines,
             seed=messages,
@@ -261,6 +276,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         ),
     )
     task, voice = frontend.worker, frontend.voice
+    bind_realtime_user_input(transport, frontend.user_aggregator, streaming_asr=True)
 
     voice_open = True
 

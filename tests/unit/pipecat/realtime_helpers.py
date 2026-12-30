@@ -15,7 +15,7 @@ from typing import Any
 class FakeWebSocket:
     """Minimal WebSocket stand-in for gateway unit tests."""
 
-    def __init__(self, client_messages: list[str]) -> None:
+    def __init__(self, client_messages: list[str | bytes]) -> None:
         """Queue outbound client frames; record server sends."""
         self._messages = list(client_messages)
         self.sent: list[dict[str, Any]] = []
@@ -35,12 +35,12 @@ class FakeWebSocket:
     async def send_text(self, data: str) -> None:
         self.sent.append(json.loads(data))
 
-    async def receive_text(self) -> str:
-        from fastapi import WebSocketDisconnect
-
+    async def receive(self) -> dict[str, Any]:
         if not self._messages:
-            raise WebSocketDisconnect()
-        return self._messages.pop(0)
+            return {"type": "websocket.disconnect", "code": 1000}
+        message = self._messages.pop(0)
+        kind = "text" if isinstance(message, str) else "bytes"
+        return {"type": "websocket.receive", kind: message}
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closed = True

@@ -103,11 +103,11 @@ def _materialize_manifest(manifest: Path, work_dir: Path) -> Path:
             raise ValueError(f"{manifest}: suite item #{index} must be a mapping")
         generated_item = dict(item)
         runner_body = generated_item.get("runner_body")
-        if runner_body and str(runner_body).endswith((".yaml", ".yml")):
+        if isinstance(runner_body, str) and runner_body.endswith((".yaml", ".yml")):
             body_key = str(generated_item.pop("runner_body_key", "") or "").strip()
             if not body_key:
                 raise ValueError(f"{manifest}: suite item #{index} uses YAML runner_body without runner_body_key")
-            body_path = Path(_resolve_relative_path(str(runner_body), base=manifest_base))
+            body_path = Path(_resolve_relative_path(runner_body, base=manifest_base))
             body = _runner_body_from_yaml(body_path, body_key)
             materialized_body = bodies_dir / f"{_slug(body_key)}.json"
             materialized_body.parent.mkdir(parents=True, exist_ok=True)
@@ -115,6 +115,10 @@ def _materialize_manifest(manifest: Path, work_dir: Path) -> Path:
             generated_item["runner_body"] = str(materialized_body)
         elif "runner_body_key" in generated_item:
             raise ValueError(f"{manifest}: suite item #{index} has runner_body_key without a YAML runner_body")
+        elif isinstance(runner_body, str):
+            generated_item["runner_body"] = _resolve_relative_path(runner_body, base=manifest_base)
+        elif isinstance(runner_body, dict) and isinstance(path := runner_body.get("path"), str):
+            generated_item["runner_body"] = {**runner_body, "path": _resolve_relative_path(path, base=manifest_base)}
         suite.append(generated_item)
 
     generated["suite"] = suite
