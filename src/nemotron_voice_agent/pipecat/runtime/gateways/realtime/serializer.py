@@ -157,6 +157,9 @@ class RealtimeFrameSerializer(FrameSerializer):
 
     async def serialize(self, frame: Frame) -> str | bytes | None:
         """Serialize outbound audio frames to Realtime JSON text."""
+        if isinstance(frame, InterruptionFrame):
+            await self._resampler.reset_downlink()
+            return None
         if self.should_ignore_frame(frame):
             return None
         if isinstance(frame, OutputAudioRawFrame):
@@ -593,6 +596,14 @@ class RealtimeFrameSerializer(FrameSerializer):
         if not pcm:
             return
 
+        if self._emit is None:
+            logger.warning("Realtime emit not configured; dropping output audio")
+            return
+
+        if self._conversation.response_status != "in_progress":
+            logger.debug("Realtime dropping output audio without an active response")
+            return
+
         try:
             client_pcm = await self._resampler.from_pipeline(
                 pcm,
@@ -603,12 +614,7 @@ class RealtimeFrameSerializer(FrameSerializer):
             logger.warning(f"Realtime output resample failed: {exc}")
             return
 
-        if self._emit is None:
-            logger.warning("Realtime emit not configured; dropping output audio")
-            return
-
-        if self._conversation.response_status != "in_progress":
-            logger.debug("Realtime dropping output audio without an active response")
+        if not client_pcm:
             return
 
         response_id, _created = await announce_response(self._conversation, self._emit)
@@ -624,7 +630,29 @@ class RealtimeFrameSerializer(FrameSerializer):
         )
         await self._emit_event(event)
 
+    async def flush_output_audio(self) -> None:
+        """Flush any buffered downlink resampler tail before a normal ``response.done``."""
+        tail = await self._resampler.flush_downlink()
+        if not tail or self._emit is None or self._conversation.response_status != "in_progress":
+            return
+        response_id, _created = await announce_response(self._conversation, self._emit)
+        item_id = self._conversation.assistant_item_id
+        event = server_event(
+            SERVER_OUTPUT_AUDIO_DELTA,
+            response_id=response_id,
+            item_id=item_id,
+            output_index=0,
+            content_index=0,
+            delta=encode_base64_audio(tail),
+        )
+        await self._emit_event(event)
+
+    async def discard_output_audio(self) -> None:
+        """Discard any buffered downlink resampler tail on failed/cancelled responses."""
+        await self._resampler.reset_downlink()
+
     async def _emit_cancelled_response(self, *, status_if_active: str = "cancelled") -> None:
+        await self._resampler.reset_downlink()
         if self._emit is None:
             return
         # Drain observer LLM text before finish so late TTSStopped cannot revive the turn.

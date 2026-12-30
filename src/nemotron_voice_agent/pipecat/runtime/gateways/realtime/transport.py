@@ -92,6 +92,8 @@ def realtime_lifecycle_observer(transport: Any) -> BaseObserver | None:
     observer = RealtimeLifecycleObserver(
         emit=serializer.emit,
         conversation=serializer.conversation,
+        flush_output_audio=serializer.flush_output_audio,
+        discard_output_audio=serializer.discard_output_audio,
     )
     serializer.set_on_response_cancel(observer.on_response_cancelled)
     serializer.set_response_telemetry_provider(observer.take_response_telemetry)
