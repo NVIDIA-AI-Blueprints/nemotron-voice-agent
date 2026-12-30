@@ -186,5 +186,6 @@ top-level event type or duplicate these values in `session.nvidia`.
 - Each server-VAD turn uses one item id and sample-based timestamps. The wire order is `speech_started`, `speech_stopped`, `committed`, `conversation.item.created`, and transcription completion.
 - Pipeline barge-in (`InterruptionFrame`) cancels the active Realtime response even when `TTSStopped` never arrives.
 - Non-empty `response.create.response` overrides return `unsupported_response_override`; omit the field or send `{}`.
+- Every WebSocket send has a time limit. It is the Pipecat `audio_out_write_timeout_secs` value, which is 10 seconds by default. If a send does not finish in that time, the gateway treats the client as stalled, logs a warning, and closes the connection with code 1011 and the reason `client stopped reading`. Healthy clients are not affected.
 
 Run `RUN_REALTIME_COMPAT=1 uv run pytest tests/integration/pipecat/test_realtime_openai_sdk_compat.py -v` for a live check. Refer to [`tests/integration/pipecat/README.md`](../../tests/integration/pipecat/README.md) for setup.

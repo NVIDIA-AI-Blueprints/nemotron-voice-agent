@@ -22,6 +22,9 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import Real
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_int
 
+# Longest wait for the close handshake of a client that stopped reading.
+_CLOSE_TIMEOUT_SECS = 1.0
+
 
 def _prefers_beta_event_names(websocket: WebSocket) -> bool:
     """Return whether the browser client explicitly requested the beta dialect."""
@@ -42,11 +45,29 @@ def create_realtime_transport(
     )
     emit_lock = asyncio.Lock()
     beta_event_names = _prefers_beta_event_names(websocket)
+    params = FastAPIWebsocketParams(
+        audio_in_enabled=True,
+        audio_in_sample_rate=16000,
+        audio_out_enabled=True,
+        audio_out_sample_rate=16000,
+        audio_out_10ms_chunks=parse_env_int("AUDIO_OUT_10MS_CHUNKS", 10),
+        add_wav_header=False,
+        serializer=serializer,
+    )
+    stalled = False
+
+    async def _close_stalled_client() -> None:
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT_SECS):
+                await websocket.close(code=1011, reason="client stopped reading")
+        except (TimeoutError, RuntimeError, WebSocketDisconnect) as exc:
+            logger.debug(f"Realtime close of a stalled client did not finish cleanly: {exc!r}")
 
     async def _emit(event: dict[str, Any]) -> None:
         # ``emit_with_aliases`` calls us with canonical then beta payloads.
         # Select exactly one dialect so GA clients never receive legacy events
         # and beta clients never receive duplicate audio.
+        nonlocal stalled
         event_type = event.get("type")
         if beta_event_names and event_type in BETA_EVENT_ALIASES:
             return
@@ -54,24 +75,25 @@ def create_realtime_transport(
             return
         try:
             async with emit_lock:
-                await websocket.send_text(json.dumps(event, default=str))
+                # Checked under the lock so sends queued behind a stalled send do not each wait again.
+                if stalled:
+                    return
+                # Same limit that Pipecat applies to each normal audio write.
+                async with asyncio.timeout(params.audio_out_write_timeout_secs):
+                    await websocket.send_text(json.dumps(event, default=str))
+        except TimeoutError:
+            stalled = True
+            logger.warning(
+                f"Realtime send did not finish within {params.audio_out_write_timeout_secs}s "
+                f"(event={event_type}); the client stopped reading, closing the connection"
+            )
+            await _close_stalled_client()
         except (RuntimeError, WebSocketDisconnect) as exc:
             logger.debug(f"Realtime emit skipped; websocket closed: {exc}")
 
     serializer.set_emit(_emit)
 
-    transport = FastAPIWebsocketTransport(
-        websocket=websocket,
-        params=FastAPIWebsocketParams(
-            audio_in_enabled=True,
-            audio_in_sample_rate=16000,
-            audio_out_enabled=True,
-            audio_out_sample_rate=16000,
-            audio_out_10ms_chunks=parse_env_int("AUDIO_OUT_10MS_CHUNKS", 10),
-            add_wav_header=False,
-            serializer=serializer,
-        ),
-    )
+    transport = FastAPIWebsocketTransport(websocket=websocket, params=params)
     transport._realtime_serializer = serializer  # type: ignore[attr-defined]
 
     @transport.event_handler("on_client_disconnected")
