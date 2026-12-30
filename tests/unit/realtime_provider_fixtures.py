@@ -97,11 +97,14 @@ def provider_app(*turns: ProviderTurn) -> tuple[FastAPI, list[dict]]:
 
 
 def provider_with_trailing_usage() -> tuple[FastAPI, list[dict]]:
-    """Return a malformed usage-only tail, followed by a turn with valid accounting."""
+    """Return malformed terminal accounting, then a turn with valid usage."""
 
-    def usage_packet(prompt_tokens: int | str, *, cached_tokens: int | bool = 3) -> str:
-        payload = json.loads(sse_chunk({}).removeprefix("data: "))
-        payload["choices"] = []
+    def usage_packet(
+        prompt_tokens: int | str, *, cached_tokens: int | bool = 3, choice_packet: str | None = None
+    ) -> str:
+        payload = json.loads((choice_packet or sse_chunk({})).removeprefix("data: "))
+        if choice_packet is None:
+            payload["choices"] = []
         payload["usage"] = {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": 7,
@@ -112,16 +115,22 @@ def provider_with_trailing_usage() -> tuple[FastAPI, list[dict]]:
         return f"data: {json.dumps(payload)}\n\n"
 
     stop = sse_chunk({}, "stop")
+    terminal_with_text = sse_chunk({"content": "The second reply plays."}, "stop")
+    late_choice = sse_chunk({"content": "Unexpected late text."}, "length")
     return provider_app(
         ProviderTurn(
             (
                 sse_chunk({"content": "The first reply plays."}),
                 stop,
                 usage_packet("invalid-token-count"),
-                usage_packet("9", cached_tokens=True),
+                usage_packet("9", cached_tokens=True, choice_packet=late_choice),
+                usage_packet("invalid-token-count", choice_packet=late_choice),
             )
         ),
-        ProviderTurn((sse_chunk({"content": "The next reply plays too."}), stop, usage_packet(9))),
+        ProviderTurn((usage_packet("invalid-token-count", choice_packet=terminal_with_text),)),
+        ProviderTurn(
+            (sse_chunk({"content": "The next reply plays too."}), stop, usage_packet(9, choice_packet=late_choice))
+        ),
     )
 
 
@@ -130,13 +139,13 @@ async def assert_trailing_usage_is_optional(connection) -> dict:
     await receive_until(connection, "session.created")
     await connection.session.update(session={"type": "realtime"})
     await receive_until(connection, "session.updated")
-    for answer in ("The first reply plays.", "The next reply plays too."):
+    for answer in ("The first reply plays.", "The second reply plays.", "The next reply plays too."):
         _, events = await completed_response(connection)
         terminal = events[-1]["response"]
-        assert terminal["status"] == "completed"
+        assert terminal["status"] == "completed", (answer, terminal)
         assert terminal["output"][0]["content"][0]["transcript"] == answer
         assert any(event["type"] == "response.output_audio.delta" for event in events)
-        if answer == "The first reply plays.":
+        if answer != "The next reply plays too.":
             assert terminal.get("usage") is None
     return terminal
 
@@ -231,6 +240,91 @@ async def completed_response(connection) -> tuple[str, list[dict]]:
     created = next(event["response"] for event in events if event["type"] == "response.created")
     assert created["id"] == events[-1]["response"]["id"]
     return created["id"], events
+
+
+def reasoning_summary_provider(*, cancel: bool = False) -> FastAPI:
+    """Send a displayable summary alongside non-displayable provider fields."""
+    summarized = ProviderTurn(
+        (
+            sse_chunk({"reasoning_summary": "Checked "}),
+            sse_chunk({"reasoning_content": "fixture internal detail", "reasoning_summary": 42}),
+            sse_chunk({"reasoning": "fixture separate detail"}),
+            sse_chunk({"reasoning_summary": "available options."}),
+            sse_chunk({"content": "The next reply plays."}, "stop"),
+            sse_chunk({"reasoning_summary": "late fixture summary"}),
+        )
+    )
+    if cancel:
+        interrupted = ProviderTurn(
+            (sse_chunk({"reasoning_summary": "Cancelled summary."}),),
+            heartbeat_tail=True,
+        )
+        return provider_app(interrupted, summarized)[0]
+    return provider_app(summarized)[0]
+
+
+async def verify_reasoning_summary(connection, *, enabled: bool, cancel: bool = False) -> None:
+    """Validate opt-in, cancellation recovery, and separation from spoken output."""
+    await receive_until(connection, "session.created", raw=True)
+    flag = "session.nvidia.reasoning_events"
+    await connection.send(
+        {"type": "session.update", "event_id": "bad-summary-flag", "session": {"nvidia": {"reasoning_events": "true"}}}
+    )
+    error = (await receive_until(connection, "error", raw=True))[-1]["error"]
+    assert (error["code"], error["param"], error["event_id"]) == ("invalid_session", flag, "bad-summary-flag")
+
+    patch = {"type": "realtime"}
+    if enabled:
+        patch["nvidia"] = {"reasoning_events": True}
+    await connection.session.update(session=patch)
+    session = (await receive_until(connection, "session.updated", raw=True))[-1]["session"]
+    if enabled:
+        assert session["nvidia"]["reasoning_events"] is True
+    else:
+        assert "reasoning_events" not in session.get("nvidia", {})
+    await connection.session.update(session={"type": "realtime", "nvidia": {"reasoning_events": enabled}})
+    await receive_until(connection, "session.updated", raw=True)
+    await connection.session.update(session={"type": "realtime", "nvidia": {"reasoning_events": not enabled}})
+    assert (await receive_until(connection, "error", raw=True))[-1]["error"][
+        "code"
+    ] == "unsupported_live_session_update"
+
+    retired_id = None
+    retired_reasoning = None
+    if cancel:
+        await connection.response.create()
+        start = await receive_until(connection, "nvidia.reasoning.delta", raw=True)
+        assert [event["type"] for event in start] == ["response.created", "nvidia.reasoning.delta"]
+        retired_id = start[0]["response"]["id"]
+        retired_reasoning = start[-1]["reasoning_id"]
+        assert start[-1]["response_id"] == retired_id
+        await connection.response.cancel(response_id=retired_id)
+        cancelled = await receive_until(connection, "response.done", raw=True)
+        assert cancelled[-1]["response"]["status"] == "cancelled"
+        assert not any(event["type"].startswith("nvidia.reasoning.") for event in cancelled)
+
+    await connection.response.create()
+    events = await receive_until(connection, "response.done", raw=True)
+    response = events[-1]["response"]
+    assert events[0]["type"] == "response.created"
+    assert response["status"] == "completed" and retired_id != response["id"]
+    assert response["output"][0]["content"][0]["transcript"] == "The next reply plays."
+    assert any(event["type"] == "response.output_audio.delta" for event in events)
+
+    summaries = [event for event in events if event["type"].startswith("nvidia.reasoning.")]
+    if not enabled:
+        assert not summaries
+        return
+    assert [event["type"] for event in summaries] == [
+        "nvidia.reasoning.delta",
+        "nvidia.reasoning.delta",
+        "nvidia.reasoning.done",
+    ]
+    assert [event["delta"] for event in summaries[:-1]] == ["Checked ", "available options."]
+    assert all(event["response_id"] == response["id"] for event in summaries)
+    reasoning_ids = {event["reasoning_id"] for event in summaries}
+    assert len(reasoning_ids) == 1 and retired_reasoning not in reasoning_ids
+    assert "delta" not in summaries[-1]
 
 
 async def verify_disabled_tools(connection) -> None:

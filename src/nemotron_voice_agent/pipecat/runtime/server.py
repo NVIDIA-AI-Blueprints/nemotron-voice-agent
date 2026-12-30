@@ -258,6 +258,16 @@ def _speaker_prompt_requires_fallback(prompt: object, config: dict, *, speaker_l
     )
 
 
+def _speaker_prompt_fallback_key(example_key: str, catalog: dict, *, realtime: bool) -> str | None:
+    """Prefer a usable Realtime default when a speaker-dependent preset cannot run."""
+    if realtime:
+        key = examples_registry.prompt_default_key(example_key, realtime=True)
+        prompt = catalog.get(key or "")
+        if isinstance(prompt, dict) and "content" in prompt and prompt.get("multi_speaker_support") is not True:
+            return key
+    return examples_registry.prompt_default_key(example_key)
+
+
 def _sanitize_session_config(data: dict, fallback_example_key: str = "", *, realtime: bool = False) -> dict:
     """Bind the catalog for the requested pipeline_mode and drop unknown slot keys."""
     if not isinstance(data, dict):
@@ -286,9 +296,10 @@ def _sanitize_session_config(data: dict, fallback_example_key: str = "", *, real
             isinstance(key, str) and isinstance(value, str) and value.strip() for key, value in overrides.items()
         ):
             raise ValueError("prompt_overrides must map prompt keys to non-empty text")
-    prompt = load_prompt_catalog(examples_registry.example_prompt_source(example)).get(config.get("prompt_key", ""), {})
+    catalog = load_prompt_catalog(examples_registry.example_prompt_source(example))
+    prompt = catalog.get(config.get("prompt_key", ""), {})
     if _speaker_prompt_requires_fallback(prompt, config, speaker_labels="speaker_labels" in capabilities):
-        fallback_key = examples_registry.prompt_default_key(example["key"])
+        fallback_key = _speaker_prompt_fallback_key(example["key"], catalog, realtime=realtime)
         if fallback_key:
             config["prompt_key"] = fallback_key
         config.pop("prompt_content", None)
@@ -772,8 +783,10 @@ def _create_realtime_router(fallback_example_key: str) -> APIRouter:
         readiness checks and the bot use that entry.
         """
         from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError
+        from nemotron_voice_agent.core.realtime.settings import REASONING_EVENTS_PARAM
         from nemotron_voice_agent.pipecat.runtime.gateways.realtime import handle_realtime_websocket
         from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import CLIENT_TOOLS_CAPABILITY
+        from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import REASONING_EVENTS_CAPABILITY
 
         def _sanitize_realtime_config(config: dict, *, fallback_example_key: str) -> dict:
             return _sanitize_session_config(config, fallback_example_key, realtime=True)
@@ -781,6 +794,15 @@ def _create_realtime_router(fallback_example_key: str) -> APIRouter:
         async def _ensure_ready(config: dict) -> None:
             example = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
             await _select_unnamed_slots(config, example)
+            if config.get("reasoning_events") and (
+                REASONING_EVENTS_CAPABILITY not in (example.get("capabilities") or ())
+                or is_streaming_llm_url(config.get("base_url") or _get_default_llm_base_url())
+            ):
+                raise RealtimeProtocolError(
+                    "This pipeline does not support Realtime reasoning summaries",
+                    "invalid_session",
+                    param=REASONING_EVENTS_PARAM,
+                )
             if (config.get("client_tools") or "parallel_tool_calls" in config) and is_streaming_llm_url(
                 config.get("base_url") or _get_default_llm_base_url()
             ):
@@ -798,8 +820,12 @@ def _create_realtime_router(fallback_example_key: str) -> APIRouter:
                 return None, []
             requested_key = config.get("prompt_key", "")
             prompt_content = config.get("prompt_content", "")
+            requested_prompt = catalog.get(requested_key)
+            selected_key = requested_key
+            if not prompt_content and (not isinstance(requested_prompt, dict) or "content" not in requested_prompt):
+                selected_key = examples_registry.prompt_default_key(example["key"], realtime=True) or requested_key
             try:
-                prompt_key, _ = resolve_prompt(source, prompt_content, requested_key, catalog=catalog)
+                prompt_key, _ = resolve_prompt(source, prompt_content, selected_key, catalog=catalog)
                 if (
                     not prompt_content
                     and prompt_key != requested_key
@@ -807,7 +833,7 @@ def _create_realtime_router(fallback_example_key: str) -> APIRouter:
                         catalog.get(prompt_key), config, speaker_labels="speaker_labels" in example["capabilities"]
                     )
                 ):
-                    fallback_key = examples_registry.prompt_default_key(example["key"])
+                    fallback_key = _speaker_prompt_fallback_key(example["key"], catalog, realtime=True)
                     if fallback_key:
                         prompt_key, _ = resolve_prompt(source, prompt_key=fallback_key, catalog=catalog)
             except KeyError:

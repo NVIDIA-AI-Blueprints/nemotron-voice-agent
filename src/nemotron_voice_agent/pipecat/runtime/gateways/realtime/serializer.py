@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from pipecat.audio.utils import create_file_resampler, pcm_to_wav
 from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
@@ -25,15 +26,15 @@ from pipecat.services.nvidia.tts import NvidiaTTSSettings
 
 from nemotron_voice_agent.core.realtime.commands import (
     audio_truncate,
-    decode_audio_append,
+    decode_pcm_audio,
     function_call_output,
     item_to_append,
+    parse_message_item,
     response_cancel_id,
-    user_item_text,
     validate_response_create,
 )
 from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError, parse_client_event
-from nemotron_voice_agent.core.realtime.settings import parse_parallel_tool_calls
+from nemotron_voice_agent.core.realtime.settings import parse_parallel_tool_calls, parse_reasoning_events
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.audio import (
     DEFAULT_CLIENT_PCM_RATE,
     MAX_PENDING_INPUT_BYTES,
@@ -90,6 +91,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import (
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.voice import resolve_realtime_tts_voice
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.realtime.lifecycle import SettleToolAnnouncements
     from nemotron_voice_agent.pipecat.runtime.gateways.realtime.history import RealtimeAssistantAggregator
 
 CancelHook = Callable[[], str]
@@ -97,7 +99,6 @@ TelemetryHook = Callable[[], RealtimeResponseTelemetry]
 
 _OUTPUT_RESET_DRAINED = "nva_realtime_output_reset_drained"
 
-# Bounded wait for released client tool outputs to reach the LLM context.
 _CLIENT_TOOL_CONTEXT_TIMEOUT_SECS = 5.0
 OUTPUT_PCM_RATE_FIELD = "_nva_output_pcm_rate"
 
@@ -133,6 +134,7 @@ class RealtimeFrameSerializer(FrameSerializer):
         self._take_response_telemetry: TelemetryHook | None = None
         self._client_tools: RealtimeClientTools | None = None
         self._on_protocol_failure: Callable[[], Awaitable[None]] | None = None
+        self.settle_tool_announcements: SettleToolAnnouncements | None = None
         self._assistant_history: RealtimeAssistantAggregator | None = None
         self._on_input_clear: Callable[[], Awaitable[None]] | None = None
         self._bytes_since_commit = 0
@@ -156,6 +158,11 @@ class RealtimeFrameSerializer(FrameSerializer):
     def emit(self) -> EmitFn | None:
         """Registered Realtime event emit callback, if any."""
         return self._emit
+
+    @property
+    def reasoning_events_enabled(self) -> bool:
+        """Return the summary opt-in negotiated before pipeline startup."""
+        return parse_reasoning_events(self._session_view)
 
     @property
     def resetting_response(self) -> str | None:
@@ -218,13 +225,12 @@ class RealtimeFrameSerializer(FrameSerializer):
         self._take_response_telemetry = hook
 
     def update_session_view(self, session_view: dict[str, Any]) -> None:
-        """Refresh rates / voice from the latest Realtime session object."""
+        """Refresh voice settings and reset resamplers when PCM rates change."""
         prev_in = self._client_in_rate
         prev_out = self._client_out_rate
         self._session_view = dict(session_view or {})
         self._client_in_rate = extract_client_pcm_rate(self._session_view)
         self._client_out_rate = extract_client_output_pcm_rate(self._session_view)
-        # Reset stream resamplers whenever client PCM rates change mid-session.
         if prev_in != self._client_in_rate or prev_out != self._client_out_rate:
             self._resampler.reset()
             logger.info(
@@ -277,7 +283,6 @@ class RealtimeFrameSerializer(FrameSerializer):
             return await self._deserialize_session_update(message, echo_id)
 
         if event_type == CLIENT_RESPONSE_CREATE:
-            # Welcome gate: reject until first assistant response.done (RTVI parity).
             if not self._conversation.assistant_has_responded:
                 logger.info("Rejecting response.create during welcome-message window")
                 await self._emit_event(
@@ -297,24 +302,26 @@ class RealtimeFrameSerializer(FrameSerializer):
             if self._emit is None:
                 logger.warning("Realtime emit not configured; rejecting response.create")
                 return None
-            if self._conversation.response_requested or self._conversation.response_status == "in_progress":
-                await self._emit_event(
-                    error_event(
-                        "A response is already in progress",
-                        code="conversation_already_has_active_response",
-                        event_id=echo_id,
-                        param="type",
-                    )
+            response_active = (
+                self._conversation.response_requested or self._conversation.response_status == "in_progress"
+            )
+            if not response_active and not await self._client_tool_outputs_ready(echo_id):
+                return None
+            if not response_active and self._conversation.request_response():
+                response_id, created = await announce_response_created(self._conversation, self._emit)
+                if created:
+                    run = LLMRunFrame()
+                    run.metadata[REALTIME_RESPONSE_OWNER] = response_id
+                    return run
+            await self._emit_event(
+                error_event(
+                    "A response is already in progress",
+                    code="conversation_already_has_active_response",
+                    event_id=echo_id,
+                    param="type",
                 )
-                return None
-            if not await self._client_tool_outputs_ready(echo_id) or not self._conversation.request_response():
-                return None
-            # The assistant item is announced on the first speech, so a reply
-            # that produces no speech finishes without an output item.
-            response_id, _ = await announce_response_created(self._conversation, self._emit)
-            run = LLMRunFrame()
-            run.metadata[REALTIME_RESPONSE_OWNER] = response_id
-            return run
+            )
+            return None
 
         if event_type == CLIENT_RESPONSE_CANCEL:
             try:
@@ -324,7 +331,6 @@ class RealtimeFrameSerializer(FrameSerializer):
                 return None
             active_id = self._conversation.response_id
             if self._conversation.response_status != "in_progress" or not active_id:
-                # OpenAI answers an idle cancel with this error; clients wait for it.
                 await self._emit_event(
                     error_event(
                         "Cancellation failed: no active response found.",
@@ -362,6 +368,7 @@ class RealtimeFrameSerializer(FrameSerializer):
         return None
 
     async def _deserialize_session_update(self, message: dict[str, Any], echo_id: str | None) -> Frame | None:
+        """Apply live settings and accept echoes of unchanged startup fields."""
         session_patch = message.get("session")
         if not isinstance(session_patch, dict):
             await self._emit_event(
@@ -375,6 +382,7 @@ class RealtimeFrameSerializer(FrameSerializer):
             return None
 
         try:
+            parse_reasoning_events(session_patch)
             validate_session_audio_config(session_patch)
             validate_input_transcription(session_patch)
             validate_server_vad(session_patch)
@@ -388,8 +396,6 @@ class RealtimeFrameSerializer(FrameSerializer):
             await self._emit_event(error_event(str(exc), code="invalid_session", event_id=echo_id, param="session"))
             return None
 
-        # Unchanged agent fields in full-session client echoes are ignored;
-        # real agent or turn-mode changes are rejected after validation.
         unsupported = unsupported_live_session_fields(session_patch, self._session_view)
         if unsupported:
             fields = ", ".join(unsupported)
@@ -438,7 +444,6 @@ class RealtimeFrameSerializer(FrameSerializer):
             if isinstance(output, dict) and isinstance(output.get("voice"), str):
                 voice = output["voice"].strip()
         if voice:
-            # Soft catalog check (same list path as RTVI UI); unknown → default.
             nvidia = self._runtime_config
             voice_config = {
                 "tts_voice_id": voice,
@@ -484,13 +489,11 @@ class RealtimeFrameSerializer(FrameSerializer):
         try:
             item_id, end_ms = audio_truncate(message)
             history = self._assistant_history
-            if history is None:
-                raise RealtimeProtocolError(
-                    "This pipeline does not support playback history edits", "unsupported_truncate", "type"
-                )
             await self._conversation.wait_for_playback_offset(item_id, end_ms)
-            history.check_item(item_id)
-            if self._conversation.truncate_audio(item_id, end_ms):
+            if history is not None:
+                history.check_item(item_id)
+            remove_transcript = self._conversation.truncate_audio(item_id, end_ms)
+            if history is not None and remove_transcript:
                 history.discard_unheard(item_id)
         except RealtimeProtocolError as exc:
             await self._emit_event(exc.with_event_id(echo_id).to_event())
@@ -548,7 +551,7 @@ class RealtimeFrameSerializer(FrameSerializer):
             return None
 
         try:
-            raw = decode_audio_append(message.get("audio"))
+            raw = decode_pcm_audio(message.get("audio"))
         except RealtimeProtocolError as exc:
             await self._emit_event(exc.with_event_id(echo_id).to_event())
             return None
@@ -595,18 +598,15 @@ class RealtimeFrameSerializer(FrameSerializer):
             return await self._deserialize_function_call_output(item, echo_id)
 
         try:
-            text = user_item_text(item)
+            history = parse_message_item(item, allow_audio=self._input_generation.model_transcribes_committed_audio)
         except RealtimeProtocolError as exc:
             await self._emit_event(exc.with_event_id(echo_id).to_event())
             return None
 
-        # Drop client text until the first assistant response when welcome is enabled.
-        # Audio append/commit is unaffected; paired response.create uses the same gate.
         if not self._conversation.assistant_has_responded:
-            logger.info(f"Dropping client user text before first assistant response (len={len(text)})")
             await self._emit_event(
                 error_event(
-                    "Client text is not accepted before the first assistant response",
+                    "Client history is not accepted before the first assistant response",
                     code="item_rejected_pre_intro",
                     event_id=echo_id,
                     param="item",
@@ -616,27 +616,34 @@ class RealtimeFrameSerializer(FrameSerializer):
 
         try:
             item_id = self._conversation.resolve_client_item_id(item.get("id"))
+            content: str | list[dict[str, Any]]
+            if isinstance(history.content, bytes):
+                pcm = await create_file_resampler().resample(history.content, self._client_in_rate, self._pipeline_rate)
+                if not pcm:
+                    raise RealtimeProtocolError(
+                        "Audio history must contain samples", "invalid_audio", "item.content[0].audio"
+                    )
+                wav = encode_base64_audio(pcm_to_wav(pcm, self._pipeline_rate))
+                content = [{"type": "input_audio", "input_audio": {"data": wav, "format": "wav"}}]
+            else:
+                content = history.content
         except RealtimeProtocolError as exc:
             await self._emit_event(exc.with_event_id(echo_id).to_event())
             return None
+        append = LLMMessagesAppendFrame(
+            messages=[{"role": history.role, "content": content}],
+            run_llm=False,
+        )
+        append.interruptible = False
         self._conversation.item_ids.add(item_id)
         await self._emit_event(
             server_event(
                 SERVER_ITEM_CREATED,
                 previous_item_id=None,
-                item={
-                    "id": item_id,
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": text}],
-                },
+                item={"id": item_id, **history.wire_item()},
             )
         )
-        # Match OpenAI: create does not auto-run; client sends response.create.
-        return LLMMessagesAppendFrame(
-            messages=[{"role": "user", "content": text}],
-            run_llm=False,
-        )
+        return append
 
     async def _deserialize_function_call_output(self, item: dict[str, Any], echo_id: str | None) -> Frame | None:
         if self._client_tools is None:
@@ -687,7 +694,9 @@ class RealtimeFrameSerializer(FrameSerializer):
                     return True, None
                 if response_id is not None:
                     return True, response_id
-                response_id, _ = await announce_response_created(self._conversation, self._emit)
+                response_id, created = await announce_response_created(self._conversation, self._emit)
+                if not created:
+                    return False, None
                 active = await self._wait_output_reset(response_id)
                 return active, response_id
             missing = self._client_tools.calls_missing_output()
@@ -731,7 +740,6 @@ class RealtimeFrameSerializer(FrameSerializer):
             )
             return False
         try:
-            # Outputs reach the context through the pipeline; this wait is short.
             await self._client_tools.wait_outputs_applied(timeout=_CLIENT_TOOL_CONTEXT_TIMEOUT_SECS)
         except RealtimeProtocolError as exc:
             await self._emit_event(exc.with_event_id(echo_id).to_event())
@@ -819,6 +827,7 @@ class RealtimeFrameSerializer(FrameSerializer):
                 self.finish_output_reset(frame)
 
     async def _emit_cancelled_response(self, *, status_if_active: str = "cancelled") -> bool:
+        """Drain observer text before finishing so late synthesis events cannot revive the turn."""
         if self._emit is None:
             return False
         generation = self._conversation.response_generation
@@ -826,7 +835,6 @@ class RealtimeFrameSerializer(FrameSerializer):
         await self.discard_output_audio(generation)
         if not self._conversation.is_active_generation(generation):
             return False
-        # Drain observer LLM text before finish so late TTSStopped cannot revive the turn.
         buffered = self._on_response_cancel() if self._on_response_cancel is not None else ""
         if buffered and not self._conversation.assistant_transcript:
             self._conversation.append_assistant_transcript(buffered)
@@ -836,6 +844,7 @@ class RealtimeFrameSerializer(FrameSerializer):
             self._emit,
             status=status_if_active,
             telemetry=telemetry,
+            settle_tool_announcements=self.settle_tool_announcements,
         )
         if finished and self._client_tools is not None:
             await self._client_tools.response_finished(response_id=response_id, status=status_if_active)

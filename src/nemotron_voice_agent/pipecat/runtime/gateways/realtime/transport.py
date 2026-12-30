@@ -34,9 +34,18 @@ from pipecat.transports.websocket.fastapi import (
 )
 
 from nemotron_voice_agent.core.realtime.events import (
+    REASONING_EVENTS,
     SERVER_FUNCTION_CALL_ARGUMENTS_DONE,
+    ConversationItemOrder,
     prefers_beta_dialect,
+    reasoning_event,
     socket_events,
+)
+from nemotron_voice_agent.core.realtime.lifecycle import (
+    ANNOUNCEMENT_WRITE_TIMEOUT,
+    AnnouncementReceipts,
+    is_audio_part_announcement,
+    track_assistant_announcement,
 )
 from nemotron_voice_agent.core.realtime.tool_calls import client_tool_timeout_secs
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import RealtimeClientTools
@@ -50,7 +59,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
     bind_user_input,
     stale_input,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import TurnAdmission
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import EmitReasoning, TurnAdmission
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.native_terminal import (
     DeferredRealtimeSpeech,
     SpeechAdmission,
@@ -64,7 +73,11 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import (
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_int
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pipecat.processors.aggregators.llm_context import LLMContext
+
+    from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import RealtimeInputGeneration
 
 _MAX_SYNTHESIS_OWNERS = 512
 
@@ -88,43 +101,110 @@ def create_realtime_transport(
         runtime_config=runtime_config,
     )
     emit_lock = asyncio.Lock()
+    item_order = ConversationItemOrder()
+    tool_announcements: dict[str, dict[tuple[str, str], str | None]] = {}
+    socket_failed = False
     beta_event_names = prefers_beta_dialect(websocket.headers)
+    response_events = REASONING_EVENTS | {SERVER_OUTPUT_AUDIO_DELTA, BETA_EVENT_ALIASES[SERVER_OUTPUT_AUDIO_DELTA]}
 
     async def _emit(event: dict[str, Any]) -> None:
         event_type = event.get("type")
         sample_rate = None
-        if OUTPUT_PCM_RATE_FIELD in event:
+        tool_response_id = None
+        if OUTPUT_PCM_RATE_FIELD in event or REALTIME_RESPONSE_OWNER in event:
             event = dict(event)
-            sample_rate = event.pop(OUTPUT_PCM_RATE_FIELD)
+            sample_rate = event.pop(OUTPUT_PCM_RATE_FIELD, None)
+            tool_response_id = event.pop(REALTIME_RESPONSE_OWNER, None)
         events = socket_events(event, beta=beta_event_names)
         if not events:
             return
+        audio_part = is_audio_part_announcement(event)
         try:
             async with emit_lock:
-                if event_type in (SERVER_OUTPUT_AUDIO_DELTA, BETA_EVENT_ALIASES[SERVER_OUTPUT_AUDIO_DELTA]) and (
+                if socket_failed:
+                    return
+                if tool_response_id is not None and (
+                    serializer.conversation.response_status != "in_progress"
+                    or serializer.conversation.response_id != tool_response_id
+                ):
+                    return
+                if event_type in response_events and (
                     serializer.resetting_response is not None
                     or serializer.conversation.response_status != "in_progress"
                     or event.get("response_id") != serializer.conversation.response_id
                 ):
                     return
+                if (
+                    tool_response_id is not None
+                    and event_type == SERVER_FUNCTION_CALL_ARGUMENTS_DONE
+                    and client_tools is not None
+                    and not client_tools.call_emitted(
+                        call_id=event["call_id"], name=event["name"], response_id=tool_response_id
+                    )
+                ):
+                    return
                 write = (
                     serializer.conversation.track_audio_write(event["item_id"], event["delta"], sample_rate)
                     if sample_rate is not None
+                    else track_assistant_announcement(serializer.conversation, event)
+                )
+                deadline = (
+                    asyncio.timeout(ANNOUNCEMENT_WRITE_TIMEOUT)
+                    if tool_response_id is not None or audio_part
                     else contextlib.nullcontext()
                 )
                 with write:
-                    for payload in events:
-                        await websocket.send_text(json.dumps(payload, default=str))
+                    async with deadline:
+                        for packet in events:
+                            with item_order.sending(packet) as payload:
+                                await websocket.send_text(json.dumps(payload, default=str))
+                if socket_failed:
+                    return
+                if tool_response_id is not None:
+                    item_id = event.get("item_id") or event.get("item", {}).get("id")
+                    if item_id:
+                        receipts = tool_announcements.setdefault(tool_response_id, {})
+                        receipts[(item_id, event_type)] = event.get("delta")
                 if event_type == SERVER_FUNCTION_CALL_ARGUMENTS_DONE and client_tools is not None:
                     client_tools.call_delivery_confirmed(event["call_id"])
-        except (RuntimeError, WebSocketDisconnect) as exc:
+        except (RuntimeError, WebSocketDisconnect, TimeoutError) as exc:
+            if tool_response_id is not None or (audio_part and isinstance(exc, TimeoutError)):
+                await _close_after_announcement_write_failure()
+            elif isinstance(exc, TimeoutError):
+                raise
             logger.debug(f"Realtime emit skipped; websocket closed: {exc}")
+
+    async def _settle_tool_announcements(response_id: str) -> AnnouncementReceipts | None:
+        """Collect the retired response's successful tool sends under the writer lock."""
+        try:
+            async with asyncio.timeout(ANNOUNCEMENT_WRITE_TIMEOUT), emit_lock:
+                if socket_failed:
+                    return None
+                return tool_announcements.pop(response_id, {})
+        except TimeoutError:
+            await _close_after_announcement_write_failure()
+            return None
+
+    async def _close_after_announcement_write_failure() -> None:
+        """Close when an in-flight announcement cannot be confirmed."""
+        nonlocal socket_failed
+        if socket_failed:
+            return
+        socket_failed = True
+        tool_announcements.clear()
+        serializer.close_output()
+        if client_tools is not None:
+            client_tools.shutdown()
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect, TimeoutError):
+            async with asyncio.timeout(ANNOUNCEMENT_WRITE_TIMEOUT):
+                await websocket.close(code=1011, reason="Realtime announcement delivery is unavailable")
 
     async def _close_after_protocol_failure() -> None:
         with contextlib.suppress(RuntimeError, WebSocketDisconnect):
             await websocket.close(code=1011, reason="Realtime tool context is unavailable")
 
     serializer.set_emit(_emit)
+    serializer.settle_tool_announcements = _settle_tool_announcements
     serializer.set_on_protocol_failure(_close_after_protocol_failure)
 
     tools = (session_view or {}).get("tools")
@@ -169,7 +249,6 @@ def create_realtime_transport(
 
 
 def _bind_output(transport: Any, serializer: RealtimeFrameSerializer) -> None:
-    # The example can select a playback-aware output while assembling the pipeline.
     output = transport.output()
 
     @output.event_handler("on_before_process_frame")
@@ -232,6 +311,7 @@ def realtime_lifecycle_observer(transport: Any) -> BaseObserver | None:
         client_tools=realtime_client_tools(transport),
         flush_output_audio=serializer.flush_output_audio,
         discard_output_audio=serializer.discard_output_audio,
+        settle_tool_announcements=serializer.settle_tool_announcements,
         reserve_output_reset=reserve_output_reset,
     )
     serializer.set_on_response_cancel(observer.on_response_cancelled)
@@ -248,7 +328,11 @@ def realtime_client_tools(transport: Any) -> RealtimeClientTools | None:
 
 
 def bind_realtime_synthesis(transport: Any, tts: TTSService) -> None:
-    """Carry an admitted response into the native synthesis context before output is queued."""
+    """Carry an admitted response into the native synthesis context before output is queued.
+
+    Pipecat can reuse the active synthesis context while it still plays an older turn.
+    The context keeps its original response ID while that audio is still playing.
+    """
     if not isinstance(tts, TTSService) or not isinstance(
         getattr(transport, "_realtime_serializer", None), RealtimeFrameSerializer
     ):
@@ -258,7 +342,6 @@ def bind_realtime_synthesis(transport: Any, tts: TTSService) -> None:
 
     def remember_synthesis_owner(service: TTSService, frame: LLMFullResponseStartFrame | LLMTextFrame) -> None:
         owner = frame.metadata.get(REALTIME_RESPONSE_OWNER)
-        # Pinned Pipecat's active context can still be playing an older turn.
         context_id = service._turn_context_id
         if not owner or not context_id:
             return
@@ -284,6 +367,27 @@ def bind_realtime_synthesis(transport: Any, tts: TTSService) -> None:
             frame.metadata.setdefault(REALTIME_RESPONSE_OWNER, owner)
 
 
+def realtime_input_generation(transport: Any) -> RealtimeInputGeneration | None:
+    """Return the input generation shared by the Realtime transport and its processors."""
+    serializer = getattr(transport, "_realtime_serializer", None)
+    return serializer.input_generation if isinstance(serializer, RealtimeFrameSerializer) else None
+
+
+def realtime_welcome_mute(transport: Any) -> Callable[[], bool] | None:
+    """Return the Realtime mute predicate for the initial assistant response."""
+    serializer = getattr(transport, "_realtime_serializer", None)
+    if isinstance(serializer, RealtimeFrameSerializer):
+        return lambda: not serializer.conversation.assistant_has_responded
+    return None
+
+
+def open_realtime_client_text(transport: Any) -> None:
+    """Open the Realtime client input gate when there is no welcome response."""
+    serializer = getattr(transport, "_realtime_serializer", None)
+    if isinstance(serializer, RealtimeFrameSerializer):
+        serializer.conversation.open_client_text()
+
+
 def bind_realtime_user_input(
     transport: Any,
     user_aggregator: LLMUserAggregator,
@@ -292,10 +396,10 @@ def bind_realtime_user_input(
     model_transcribes_committed_audio: bool = False,
 ) -> None:
     """Connect the cascade user aggregator to its Realtime audio input boundary."""
-    serializer = getattr(transport, "_realtime_serializer", None)
-    if isinstance(serializer, RealtimeFrameSerializer):
-        serializer.input_generation.model_transcribes_committed_audio = model_transcribes_committed_audio
-        bind_user_input(user_aggregator, serializer.input_generation, streaming_asr=streaming_asr)
+    clock = realtime_input_generation(transport)
+    if clock is not None:
+        clock.model_transcribes_committed_audio = model_transcribes_committed_audio
+        bind_user_input(user_aggregator, clock, streaming_asr=streaming_asr)
 
 
 def realtime_assistant_aggregator(
@@ -315,6 +419,21 @@ def realtime_tool_turn_gate(transport: Any) -> TurnAdmission | None:
     """Return provider-entry handling for the Pipecat Realtime transport."""
     serializer = getattr(transport, "_realtime_serializer", None)
     return serializer.admit_tool_turn if isinstance(serializer, RealtimeFrameSerializer) else None
+
+
+def realtime_reasoning_sink(transport: Any) -> EmitReasoning | None:
+    """Return a response-owned summary emitter when the client opted in."""
+    serializer = getattr(transport, "_realtime_serializer", None)
+    if not isinstance(serializer, RealtimeFrameSerializer) or not serializer.reasoning_events_enabled:
+        return None
+    emit = serializer.emit
+    if emit is None:
+        return None
+
+    async def emit_summary(response_id: str, reasoning_id: str, delta: str | None) -> None:
+        await emit(reasoning_event(response_id, reasoning_id, delta))
+
+    return emit_summary
 
 
 def realtime_deferred_speech(transport: Any) -> DeferredRealtimeSpeech | None:

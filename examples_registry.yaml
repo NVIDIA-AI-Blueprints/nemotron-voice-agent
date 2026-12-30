@@ -73,7 +73,7 @@ pipecat:
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
         audio-decisions: [dialog-dcn-1]
       optional_services: [audio-decisions]
-      capabilities: [streaming_input, speaker_labels, audio_turns, realtime_client_tools]
+      capabilities: [streaming_input, speaker_labels, audio_turns, realtime_client_tools, realtime_reasoning_events]
       activity_check:
         first_warning_s: 480
         second_warning_s: 30
@@ -89,7 +89,7 @@ pipecat:
         llm: [nemotron-lightning, nemotron-super, nemotron-bolt-74b, nemotron-bolt-4b, nemotron-lightning-dynamo]
         asr: [nemotron-asr-streaming-multilingual, parakeet-rnnt, nemotron-transcribe]
         tts: [magpie-multilingual-tts, chatterbox-multilingual-tts, magpie-zeroshot-tts]
-      capabilities: [session_languages, realtime_client_tools]
+      capabilities: [session_languages, realtime_client_tools, realtime_reasoning_events]
       agent_prompt_keys:
         - fixed_session_language_addon
       defaults:

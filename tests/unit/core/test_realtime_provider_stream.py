@@ -40,14 +40,16 @@ def fragment(index, name=None, call_id=None, arguments=""):
 
 
 class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
-    async def normalize(self, *packets, **policy):
+    async def normalize(self, *packets, emitted=None, **policy):
         async def replay():
             for packet in packets:
                 yield packet
 
         outcome = ProviderOutcome()
         calls = {"lookup_order", "lookup_shipping"}
-        normalized = [packet async for packet in normalize_tool_stream(replay(), outcome, calls.__contains__, **policy)]
+        normalized = [] if emitted is None else emitted
+        async for packet in normalize_tool_stream(replay(), outcome, calls.__contains__, **policy):
+            normalized.append(packet)
         return normalized, outcome
 
     async def test_interleaved_tools_replay_in_order_before_terminal_and_preserve_text_and_usage(self):
@@ -95,17 +97,18 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([choice.finish_reason for choice in choices if choice.finish_reason], ["stop"])
         self.assertEqual(outcome.finish_reason, "stop")
 
-    async def test_only_malformed_usage_only_packets_after_terminal_are_ignored(self):
+    async def test_malformed_optional_usage_after_terminal_is_ignored(self):
         malformed = CompletionUsage.model_construct(
             prompt_tokens=7,
             completion_tokens=9,
             total_tokens=16,
             prompt_tokens_details=PromptTokensDetails.model_construct(cache_write_tokens="invalid"),
         )
-        terminal = chunk({"content": "Complete."}, "stop").model_copy(update={"usage": malformed})
+        terminal = chunk({"content": "Complete."}, "stop")
         valid = chunk(usage={"prompt_tokens": 7, "completion_tokens": 9, "total_tokens": 16}).usage
         optional = [
-            chunk().model_copy(update={"usage": usage})
+            chunk(delta).model_copy(update={"usage": usage})
+            for delta in (None, {"content": "Unexpected late text."})
             for usage in (
                 malformed,
                 valid.model_copy(update={"prompt_tokens": "7"}),
@@ -118,11 +121,21 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
 
         packets, outcome = await self.normalize(terminal, *optional, chunk().model_copy(update={"usage": valid}))
         accounted = [packet.usage for packet in packets if packet.usage is not None]
-        self.assertEqual(len(accounted), 2)
-        self.assertIs(accounted[0], malformed)
-        self.assertIs(accounted[1], valid)
+        self.assertEqual(len(accounted), 1)
+        self.assertIs(accounted[0], valid)
         self.assertTrue(outcome.finished)
         self.assertEqual(packets[-1].choices[0].finish_reason, "stop")
+
+    async def test_malformed_usage_on_terminal_preserves_same_packet_text_and_outcome(self):
+        malformed = CompletionUsage.model_construct(prompt_tokens="invalid", completion_tokens=9, total_tokens=16)
+        terminal = chunk({"content": "Partial reply."}, "length").model_copy(update={"usage": malformed})
+
+        packets, outcome = await self.normalize(terminal)
+
+        self.assertTrue(all(packet.usage is None for packet in packets))
+        self.assertEqual(packets[0].choices[0].delta.content, "Partial reply.")
+        self.assertEqual(packets[-1].choices[0].finish_reason, "length")
+        self.assertTrue(outcome.finished)
 
     async def test_incomplete_terminals_never_replay_even_parseable_calls(self):
         for reason in ("length", "content_filter"):
@@ -143,8 +156,15 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
             fragment(1, "lookup_shipping", "ship", '{"city":'),
             fragment(1, "unavailable", "ship", "{}"),
         ):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                await self.normalize(chunk({"tool_calls": [first, invalid]}), chunk({}, "tool_calls"))
+            with self.subTest(invalid=invalid):
+                emitted = []
+                with self.assertRaises(ValueError):
+                    await self.normalize(
+                        chunk({"content": "Checking now.", "tool_calls": [first, invalid]}),
+                        chunk({}, "tool_calls"),
+                        emitted=emitted,
+                    )
+                self.assertFalse(any(choice.delta.tool_calls for packet in emitted for choice in packet.choices))
 
     async def test_stream_without_terminal_fails_before_replaying_calls(self):
         for packets in ((), (chunk({"tool_calls": [fragment(0, "lookup_order", "order", "{}")]}),)):
@@ -214,6 +234,37 @@ class ProviderStreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(closed.is_set())
                 self.assertEqual(error.exception.code, "provider_timeout")
                 self.assertEqual(outcome.saw_text, emit_text)
+
+    async def test_reasoning_summary_delivery_does_not_consume_the_next_output_budget(self):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        summaries = []
+        outcome = ProviderOutcome(deadlines=ProviderDeadlines(first_output=1, output_idle=1))
+
+        async def replay():
+            yield chunk({"reasoning_summary": "Checked available options."})
+            yield chunk({"content": "The reply is ready."}, "stop")
+
+        async def deliver(reasoning_id, delta):
+            nonlocal now
+            if delta is not None:
+                now += 2
+            summaries.append((reasoning_id, delta))
+
+        with patch.object(loop, "time", side_effect=lambda: now):
+            packets = [
+                packet
+                async for packet in normalize_tool_stream(
+                    replay(), outcome, lambda _name: False, reasoning_summary=deliver
+                )
+            ]
+
+        self.assertEqual([delta for _, delta in summaries], ["Checked available options.", None])
+        self.assertEqual(summaries[0][0], summaries[1][0])
+        self.assertEqual(packets[-2].choices[0].delta.content, "The reply is ready.")
+        self.assertEqual(packets[-1].choices[0].finish_reason, "stop")
+        self.assertTrue(outcome.finished)
+        self.assertIsNone(outcome.failure)
 
     async def test_valid_terminal_finishes_after_bounded_usage_drain_even_without_eof(self):
         closed = asyncio.Event()

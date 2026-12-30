@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from loguru import logger
@@ -16,7 +17,6 @@ from nemotron_voice_agent.core.realtime.protocol import server_event as server_e
 
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
 
-# Client → server
 CLIENT_SESSION_UPDATE = "session.update"
 CLIENT_AUDIO_APPEND = "input_audio_buffer.append"
 CLIENT_AUDIO_COMMIT = "input_audio_buffer.commit"
@@ -26,7 +26,6 @@ CLIENT_RESPONSE_CANCEL = "response.cancel"
 CLIENT_ITEM_CREATE = "conversation.item.create"
 CLIENT_ITEM_TRUNCATE = "conversation.item.truncate"
 
-# Server → client
 SERVER_SESSION_CREATED = "session.created"
 SERVER_SESSION_UPDATED = "session.updated"
 SERVER_ERROR = "error"
@@ -35,6 +34,7 @@ SERVER_SPEECH_STOPPED = "input_audio_buffer.speech_stopped"
 SERVER_AUDIO_COMMITTED = "input_audio_buffer.committed"
 SERVER_AUDIO_CLEARED = "input_audio_buffer.cleared"
 SERVER_ITEM_CREATED = "conversation.item.created"
+SERVER_ITEM_ADDED = "conversation.item.added"
 SERVER_ITEM_DONE = "conversation.item.done"
 SERVER_INPUT_TRANSCRIPT_DELTA = "conversation.item.input_audio_transcription.delta"
 SERVER_INPUT_TRANSCRIPT_COMPLETED = "conversation.item.input_audio_transcription.completed"
@@ -54,8 +54,10 @@ SERVER_FUNCTION_CALL_ARGUMENTS_DELTA = "response.function_call_arguments.delta"
 SERVER_FUNCTION_CALL_ARGUMENTS_DONE = "response.function_call_arguments.done"
 SERVER_NVIDIA_TOOL_STARTED = "nvidia.tool.started"
 SERVER_NVIDIA_TOOL_COMPLETED = "nvidia.tool.completed"
+SERVER_NVIDIA_REASONING_DELTA = "nvidia.reasoning.delta"
+SERVER_NVIDIA_REASONING_DONE = "nvidia.reasoning.done"
+REASONING_EVENTS = frozenset({SERVER_NVIDIA_REASONING_DELTA, SERVER_NVIDIA_REASONING_DONE})
 
-# GA names are canonical; dual-emit pre-GA aliases for older SDKs.
 BETA_EVENT_ALIASES: dict[str, str] = {
     SERVER_OUTPUT_AUDIO_DELTA: "response.audio.delta",
     SERVER_OUTPUT_AUDIO_DONE: "response.audio.done",
@@ -65,6 +67,52 @@ BETA_EVENT_ALIASES: dict[str, str] = {
     SERVER_OUTPUT_TEXT_DONE: "response.text.done",
 }
 _BETA_ITEM_PART_TYPES = {"output_audio": "audio", "output_text": "text"}
+
+
+class ConversationItemOrder:
+    """Track the predecessors of items sent through one ordered socket writer."""
+
+    def __init__(self) -> None:
+        """Start a conversation with no published items."""
+        self._last_item_id: str | None = None
+        self._pending: dict[str, str | None] = {}
+
+    @contextmanager
+    def sending(self, event: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        """Add the predecessor and record publication only after a successful write."""
+        kind = event["type"]
+        if kind == SERVER_AUDIO_COMMITTED:
+            item_id = event["item_id"]
+        elif kind in (SERVER_ITEM_ADDED, SERVER_ITEM_CREATED, SERVER_ITEM_DONE):
+            item_id = event["item"]["id"]
+        else:
+            yield event
+            return
+
+        if kind == SERVER_ITEM_DONE:
+            if item_id not in self._pending:
+                yield event
+                return
+            yield {**event, "previous_item_id": self._pending[item_id]}
+            del self._pending[item_id]
+            return
+
+        previous = self._pending.get(item_id, self._last_item_id)
+        yield {**event, "previous_item_id": previous}
+        if item_id not in self._pending:
+            self._last_item_id = item_id
+        if kind == SERVER_ITEM_CREATED:
+            self._pending.pop(item_id, None)
+        else:
+            self._pending[item_id] = previous
+
+
+def reasoning_event(response_id: str, reasoning_id: str, delta: str | None) -> dict[str, Any]:
+    """Publish a displayable summary fragment or its successful stream boundary."""
+    fields = {"response_id": response_id, "reasoning_id": reasoning_id}
+    if delta is None:
+        return server_event(SERVER_NVIDIA_REASONING_DONE, **fields)
+    return server_event(SERVER_NVIDIA_REASONING_DELTA, delta=delta, **fields)
 
 
 def new_event_id() -> str:

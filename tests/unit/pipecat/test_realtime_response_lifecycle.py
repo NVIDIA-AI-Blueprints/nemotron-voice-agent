@@ -40,6 +40,7 @@ from pipecat.services.tts_service import TTSService
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.utils.text.base_text_aggregator import TextType
 
+from nemotron_voice_agent.core.realtime.lifecycle import track_assistant_announcement
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import RealtimeLifecycleObserver
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
 
@@ -63,11 +64,12 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     def new_session(self) -> None:
         self.emitted: list[dict[str, Any]] = []
+        self.serializer = RealtimeFrameSerializer()
 
         async def emit(event: dict[str, Any]) -> None:
-            self.emitted.append(event)
+            with track_assistant_announcement(self.serializer.conversation, event):
+                self.emitted.append(event)
 
-        self.serializer = RealtimeFrameSerializer()
         self.serializer.set_emit(emit)
         self.serializer.conversation.open_client_text()
         self.observer = RealtimeLifecycleObserver(emit=emit, conversation=self.serializer.conversation)
@@ -85,7 +87,7 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def push_output_stop(self) -> None:
-        # The output transport re-pushes TTSStoppedFrame after its audio drains.
+        """Simulate the output transport re-pushing TTSStoppedFrame after audio drains."""
         await self.push(TTSStoppedFrame(), source=MagicMock(spec=BaseOutputTransport))
 
     async def response_create(self) -> Frame | None:
@@ -272,6 +274,7 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(await self.response_create(), LLMRunFrame)
 
     async def test_default_tool_follow_up_respects_pending_siblings_in_its_group(self) -> None:
+        """A default follow-up waits for its group. An explicit false result adds no run."""
         for sibling_group in (None, "same", "other"):
             for default_result_first in (True, False):
                 with self.subTest(sibling_group=sibling_group, default_result_first=default_result_first):
@@ -293,8 +296,6 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     for result in results if default_result_first else reversed(results):
                         await self.push(result)
 
-                    # Pipecat's default waits for the last result within a group.
-                    # An explicit false result does not itself request another run.
                     expects_follow_up = not (sibling_group == "same" and default_result_first)
                     if expects_follow_up:
                         self.assertEqual(self.done_events(), [])
@@ -475,6 +476,7 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.done_events()[0]["response"]["status"], "completed")
 
     async def test_delayed_applied_interruption_preserves_new_run_and_tools(self) -> None:
+        """Deliver the old interruption after the replacement turn starts."""
         for event_type in ("response.cancel", "conversation.item.truncate"):
             for has_tool in (False, True):
                 with self.subTest(event_type=event_type, has_tool=has_tool):
@@ -501,7 +503,6 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     await self.push(LLMFullResponseStartFrame())
                     if has_tool:
                         await self.push(tool_calls_started("new_call"))
-                    # The old cancellation reaches the observer after the new run starts.
                     await self.push(interruption)
                     await self.push(LLMFullResponseEndFrame())
                     if has_tool:
@@ -554,7 +555,7 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.done_events()[0]["response"]["status"], "completed")
 
     async def test_overlapping_voice_run_error_does_not_fail_client_response(self) -> None:
-        # A committed voice turn starts before the client requests another run.
+        """Start the committed voice turn before the client requests its response."""
         await self.push(LLMFullResponseStartFrame())
         await self.response_create()
         await self.push(LLMFullResponseStartFrame())
@@ -569,6 +570,7 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.done_events()[0]["response"]["status"], "completed")
 
     async def test_finished_turn_frames_at_later_edges_open_no_new_response(self) -> None:
+        """Replay the same text frame after the output transport finishes the turn."""
         tts_text = TTSTextFrame(text="Hi there.", text_type=TextType.SENTENCE)
         await self.push(LLMFullResponseStartFrame())
         await self.push(LLMTextFrame(text="Hi there."))
@@ -578,7 +580,6 @@ class RealtimeResponseLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.done_events()), 1)
 
         self.emitted.clear()
-        # The output transport forwards the same frame to the next processor.
         await self.push(tts_text)
         self.assertEqual(self.emitted, [])
         self.assertIsNone(self.serializer.conversation.response_id)

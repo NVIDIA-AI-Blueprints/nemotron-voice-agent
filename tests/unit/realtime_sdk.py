@@ -179,6 +179,7 @@ async def assert_conversation_item_is_atomic(connection: AsyncRealtimeConnection
             ("item_missing", content, "previous_item_id"),
             (None, [*content, {"type": "input_audio", "audio": "AAA="}], "item.content"),
             (None, [*content, {"type": "input_text", "text": 7}], "item.content"),
+            (None, [{"type": "output_text", "text": "Wrong role for output text."}], "item.content"),
         ]
     ):
         item_id = f"item_atomic_{index}"
@@ -194,6 +195,79 @@ async def assert_conversation_item_is_atomic(connection: AsyncRealtimeConnection
         accepted = await receive_until(connection, "conversation.item.done")
         _assert_item_lifecycle(accepted, item_id)
         assert accepted[-1]["item"]["content"] == content
+
+
+async def assert_text_history_seeding(
+    connection: AsyncRealtimeConnection, *, session: dict[str, Any] | None = None
+) -> list[dict[str, str]]:
+    """Seed ordered history, retry a rejected audio ID, and request an explicit reply."""
+    await receive_until(connection, "session.created")
+    await connection.session.update(session={"type": "realtime", **(session or {})})
+    await receive_until(connection, "session.updated")
+
+    history = [
+        {"role": "user", "content": "My earlier choice was blue."},
+        {"role": "assistant", "content": "I remember blue."},
+        {"role": "user", "content": "Which color did I choose?"},
+    ]
+    for index, message in enumerate(history):
+        item_id = f"item_seed_{index}"
+        if index == 2:
+            await connection.conversation.item.create(
+                item={
+                    "id": item_id,
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_audio", "audio": "AAA="}],
+                },
+                event_id="unsupported-seed-audio",
+            )
+            [error] = await receive_until(connection, "error")
+            assert (error["error"]["code"], error["error"]["event_id"], error["error"]["param"]) == (
+                "unsupported_item",
+                "unsupported-seed-audio",
+                "item.content",
+            )
+        role = message["role"]
+        content = [{"type": "output_text" if role == "assistant" else "input_text", "text": message["content"]}]
+        submitted = content
+        if role == "assistant":
+            submitted = [
+                {"type": "input_text", "text": "I "},
+                {"type": "output_text", "text": "remember "},
+                {"type": "text", "text": "blue."},
+            ]
+            await connection.send(
+                {
+                    "type": "conversation.item.create",
+                    "event_id": "bad-message-role",
+                    "item": {"id": item_id, "type": "message", "role": [], "content": submitted},
+                }
+            )
+            [rejected] = await receive_until(connection, "error")
+            error = rejected["error"]
+            assert (error["code"], error["event_id"], error["param"]) == (
+                "unsupported_item",
+                "bad-message-role",
+                "item",
+            )
+        await connection.conversation.item.create(
+            item={"id": item_id, "type": "message", "role": role, "content": submitted}
+        )
+        events = await receive_until(connection, "conversation.item.done")
+        assert [event["type"] for event in events] == ["conversation.item.added", "conversation.item.done"]
+        assert all(
+            (event["item"]["id"], event["item"]["role"], event["item"]["content"]) == (item_id, role, content)
+            for event in events
+        )
+
+    await connection.response.create()
+    reply = await receive_until(connection, "response.done")
+    assert reply[-1]["response"]["status"] == "completed"
+    assert any(
+        any(base64.b64decode(event["delta"])) for event in reply if event["type"] == "response.output_audio.delta"
+    )
+    return history
 
 
 async def assert_playback_history_truncate(connection: AsyncRealtimeConnection, unheard_text: str) -> None:
@@ -246,12 +320,29 @@ def _assert_item_lifecycle(events: list[dict[str, Any]], item_id: str) -> None:
     assert stages.index("conversation.item.added") < stages.index("conversation.item.done"), events
 
 
+def _assert_conversation_predecessors(events: list[dict[str, Any]]) -> None:
+    predecessors: dict[str, str | None] = {}
+    last_item = None
+    for event in events:
+        if event["type"] == "input_audio_buffer.committed":
+            item_id = event["item_id"]
+        elif event["type"] in ("conversation.item.added", "conversation.item.done"):
+            item_id = event["item"]["id"]
+        else:
+            continue
+        if item_id not in predecessors:
+            assert event["type"] != "conversation.item.done", event
+            predecessors[item_id] = last_item
+            last_item = item_id
+        assert event["previous_item_id"] == predecessors[item_id], event
+
+
 async def assert_client_tool_round(
     connection: AsyncRealtimeConnection,
     provider_requests: Callable[[], list[list[dict[str, Any]]]],
     *,
     session_patch: dict[str, Any] | None = None,
-    before_tool_output: Callable[[AsyncRealtimeConnection], Awaitable[None]] | None = None,
+    before_tool_output: Callable[[AsyncRealtimeConnection], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> bytes:
     """Verify the common GA client-tool round and return the continuation PCM."""
     created = (await receive_until(connection, "session.created"))[-1]["session"]
@@ -295,8 +386,9 @@ async def assert_client_tool_round(
     assert blocked["code"] == "tool_output_pending"
     assert blocked["event_id"] == "try-before-tool-output"
     assert len(provider_requests()) == 1
+    interleaved_items = []
     if before_tool_output is not None:
-        await before_tool_output(connection)
+        interleaved_items = await before_tool_output(connection)
         assert len(provider_requests()) == 1
 
     output_item = {
@@ -309,6 +401,7 @@ async def assert_client_tool_round(
     await connection.response.create()
     second = await receive_until(connection, "response.done")
     _assert_item_lifecycle(second, output_item["id"])
+    _assert_conversation_predecessors([*accepted_and_rejected, *first, *interleaved_items, *second])
     second_response = second[-1]["response"]
     assert second_response["status"] == "completed"
     assert second_response["id"] != first_response["id"]

@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,7 @@ from nemotron_voice_agent.core.realtime.events import (
     SERVER_CONTENT_PART_DONE,
     SERVER_FUNCTION_CALL_ARGUMENTS_DELTA,
     SERVER_FUNCTION_CALL_ARGUMENTS_DONE,
+    SERVER_ITEM_ADDED,
     SERVER_ITEM_CREATED,
     SERVER_ITEM_DONE,
     SERVER_OUTPUT_AUDIO_DONE,
@@ -34,6 +36,10 @@ from nemotron_voice_agent.core.realtime.events import (
     response_created_body,
     server_event,
 )
+
+ANNOUNCEMENT_WRITE_TIMEOUT = 3
+AnnouncementReceipts = Mapping[tuple[str, str], str | None]
+SettleToolAnnouncements = Callable[[str], Awaitable[AnnouncementReceipts | None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +57,31 @@ async def announce_response_created(conversation: ConversationState, emit: EmitF
     """
     async with conversation.announcement_lock:
         return await _announce_response_created(conversation, emit)
+
+
+def is_audio_part_announcement(event: dict[str, Any]) -> bool:
+    """Identify the event that makes an assistant item's audio part available."""
+    return event["type"] == SERVER_CONTENT_PART_ADDED and event["part"]["type"] == "audio"
+
+
+@contextmanager
+def track_assistant_announcement(conversation: ConversationState, event: dict[str, Any]) -> Iterator[None]:
+    """Record assistant item and audio part publication after a successful socket write."""
+    if is_audio_part_announcement(event):
+        with conversation.track_audio_write(event["item_id"]):
+            yield
+        return
+    yield
+    if event["type"] in (
+        SERVER_ITEM_CREATED,
+        SERVER_ITEM_ADDED,
+        SERVER_OUTPUT_ITEM_ADDED,
+        SERVER_OUTPUT_ITEM_DONE,
+        SERVER_ITEM_DONE,
+    ):
+        item = conversation.assistant_items.get(event["item"]["id"])
+        if item is not None:
+            item.published = True
 
 
 async def _announce_response_created(conversation: ConversationState, emit: EmitFn) -> tuple[str, bool]:
@@ -113,8 +144,6 @@ async def _announce_response(conversation: ConversationState, emit: EmitFn, *, m
         )
     if conversation.is_active_generation(generation) and not conversation.content_part_announced:
         conversation.content_part_announced = True
-        if modality == "audio" and item_id in conversation.assistant_items:
-            conversation.assistant_items[item_id].audio_announced = True
         await emit_with_aliases(
             emit,
             server_event(
@@ -218,7 +247,8 @@ async def finish_response(
     telemetry: RealtimeResponseTelemetry | None = None,
     modality: str = "audio",
     status_details: dict[str, Any] | None = None,
-    announcements: Mapping[tuple[str, str], str | None] | None = None,
+    announcements: AnnouncementReceipts | None = None,
+    settle_tool_announcements: SettleToolAnnouncements | None = None,
 ) -> bool:
     """Complete the in-flight response, emit the done sequence, then reset the slot.
 
@@ -231,11 +261,17 @@ async def finish_response(
     snap = conversation.complete_response(status)
     if snap is None:
         return False
-    await emit_finish_from_snapshot(
-        snap, emit, telemetry=telemetry, modality=modality, status_details=status_details, announcements=announcements
+    emitted = await emit_finish_from_snapshot(
+        snap,
+        emit,
+        telemetry=telemetry,
+        modality=modality,
+        status_details=status_details,
+        announcements=announcements,
+        settle_tool_announcements=settle_tool_announcements,
     )
     conversation.reset_response_slot(generation=snap.generation)
-    return True
+    return emitted
 
 
 async def emit_finish_from_snapshot(
@@ -245,14 +281,25 @@ async def emit_finish_from_snapshot(
     telemetry: RealtimeResponseTelemetry | None = None,
     modality: str = "audio",
     status_details: dict[str, Any] | None = None,
-    announcements: Mapping[tuple[str, str], str | None] | None = None,
-) -> None:
-    """Finish a snapshot, using egress receipts if cancellation stopped an announcement."""
+    announcements: AnnouncementReceipts | None = None,
+    settle_tool_announcements: SettleToolAnnouncements | None = None,
+) -> bool:
+    """Finish a snapshot, using egress receipts if cancellation stopped an announcement.
+
+    Publishing an audio item ID allows the client to report zero playback before any
+    audio arrives. Cancellation uses ``cancelled`` for the response and ``incomplete``
+    for its unfinished assistant item.
+    """
     item = snap.assistant_item
     terminal_egress = asyncio.Event() if item is not None else None
     if item is not None:
         item.terminal_egress = terminal_egress
     try:
+        tool_announcements = announcements
+        if settle_tool_announcements is not None and snap.function_call_items:
+            tool_announcements = await settle_tool_announcements(snap.response_id)
+            if tool_announcements is None:
+                return False
         await _emit_finish_events(
             snap,
             emit,
@@ -260,7 +307,9 @@ async def emit_finish_from_snapshot(
             modality=modality,
             status_details=status_details,
             announcements=announcements,
+            tool_announcements=tool_announcements,
         )
+        return True
     finally:
         if terminal_egress is not None:
             terminal_egress.set()
@@ -275,22 +324,23 @@ async def _emit_finish_events(
     telemetry: RealtimeResponseTelemetry | None,
     modality: str,
     status_details: dict[str, Any] | None,
-    announcements: Mapping[tuple[str, str], str | None] | None,
+    announcements: AnnouncementReceipts | None,
+    tool_announcements: AnnouncementReceipts | None,
 ) -> None:
     response_id = snap.response_id
     output = []
     for index, item in enumerate(snap.function_call_items):
         item_id = item["id"]
-        if announcements is None:
+        if tool_announcements is None:
             created = added = True
             arguments_done = output_done = item_done = item["status"] != "in_progress"
         else:
-            created = (item_id, SERVER_ITEM_CREATED) in announcements
-            added = (item_id, SERVER_OUTPUT_ITEM_ADDED) in announcements
-            arguments_done = (item_id, SERVER_FUNCTION_CALL_ARGUMENTS_DONE) in announcements
-            output_done = (item_id, SERVER_OUTPUT_ITEM_DONE) in announcements
-            item_done = (item_id, SERVER_ITEM_DONE) in announcements
-            arguments = announcements.get((item_id, SERVER_FUNCTION_CALL_ARGUMENTS_DELTA))
+            created = (item_id, SERVER_ITEM_CREATED) in tool_announcements
+            added = (item_id, SERVER_OUTPUT_ITEM_ADDED) in tool_announcements
+            arguments_done = (item_id, SERVER_FUNCTION_CALL_ARGUMENTS_DONE) in tool_announcements
+            output_done = (item_id, SERVER_OUTPUT_ITEM_DONE) in tool_announcements
+            item_done = (item_id, SERVER_ITEM_DONE) in tool_announcements
+            arguments = tool_announcements.get((item_id, SERVER_FUNCTION_CALL_ARGUMENTS_DELTA))
             if arguments is not None:
                 item = {**item, "arguments": arguments}
         item = {**item, "status": "completed" if arguments_done else "incomplete"}
@@ -316,9 +366,11 @@ async def _emit_finish_events(
         await _emit_response_done(emit, snap, output, telemetry, status_details)
         return
 
+    if modality == "audio" and snap.assistant_item is not None:
+        snap.assistant_item.terminal_audio = True
+
     transcript = snap.transcript
     output_index = snap.assistant_output_index
-    # Item statuses are in_progress|completed|incomplete; cancelled is response-only.
     item_status = "completed" if snap.status == "completed" else "incomplete"
 
     if content_added and modality == "audio" and not snap.audio_done_emitted:

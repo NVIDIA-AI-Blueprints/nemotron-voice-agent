@@ -49,6 +49,8 @@ class AssistantItem:
     """Playback state for a response's assistant item."""
 
     audio_announced: bool = False
+    published: bool = False
+    terminal_audio: bool = False
     audio_ticks: int = 0
     cutoff_ms: int | None = None
     transcript_removed: bool = False
@@ -88,8 +90,6 @@ class ConversationState:
     assistant_items: dict[str, AssistantItem] = field(default_factory=dict)
     response_items: dict[str, str] = field(default_factory=dict)
     function_call_items: list[dict] = field(default_factory=list)
-    # False during welcome window; True after first assistant response.done
-    # (or immediately when welcome is disabled).
     assistant_has_responded: bool = False
     applied_interruption_ids: set[int] = field(default_factory=set)
     _applied_interruption_order: deque[int] = field(default_factory=lambda: deque(maxlen=4096))
@@ -98,7 +98,7 @@ class ConversationState:
     _audio_write: tuple[str, asyncio.Event] | None = field(default=None, compare=False, repr=False, init=False)
 
     def open_client_text(self) -> None:
-        """Allow client user-text items."""
+        """Allow user text and explicit responses once welcome completes or is disabled."""
         self.assistant_has_responded = True
 
     def is_active_generation(self, generation: int) -> bool:
@@ -244,16 +244,25 @@ class ConversationState:
         item = self.assistant_items.get(item_id)
         if item is not None and item.cutoff_ms is None:
             pcm_bytes = (len(delta) * 3 // 4) - (len(delta) - len(delta.rstrip("=")))
+            if pcm_bytes >= 2:
+                item.audio_announced = True
             item.audio_ticks += (pcm_bytes // 2) * (_AUDIO_CLOCK_RATE // sample_rate)
 
     @contextmanager
-    def track_audio_write(self, item_id: str, delta: str, sample_rate: int) -> Iterator[None]:
-        """Track one serialized socket write and account for its audio on success."""
+    def track_audio_write(
+        self, item_id: str, delta: str | None = None, sample_rate: int = _AUDIO_CLOCK_RATE
+    ) -> Iterator[None]:
+        """Track a serialized audio part announcement or PCM write until it succeeds or fails."""
         written = asyncio.Event()
         self._audio_write = (item_id, written)
         try:
             yield
-            self.record_audio_sent(item_id, delta, sample_rate)
+            if delta is None:
+                item = self.assistant_items.get(item_id)
+                if item is not None:
+                    item.audio_announced = True
+            else:
+                self.record_audio_sent(item_id, delta, sample_rate)
         finally:
             self._audio_write = None
             written.set()
@@ -267,16 +276,18 @@ class ConversationState:
             and pending[0] == item_id
             and item is not None
             and item.cutoff_ms is None
-            and end_ms > item.audio_end_ms
+            and (not item.audio_announced or end_ms > item.audio_end_ms)
         ):
             await pending[1].wait()
 
     def truncate_audio(self, item_id: str, end_ms: int) -> bool:
         """Apply a playback boundary and report whether the unaligned transcript was removed."""
         item = self.assistant_items.get(item_id)
-        if item is None or not item.audio_announced:
+        if item is None or not (item.audio_announced or (item.published and item.terminal_audio)):
             raise RealtimeProtocolError("Unknown assistant audio item", "invalid_truncate", "item_id")
-        limit_ms = item.audio_end_ms if item.cutoff_ms is None else item.cutoff_ms
+        limit_ms = item.audio_end_ms if item.audio_announced else 0
+        if item.cutoff_ms is not None:
+            limit_ms = item.cutoff_ms
         if end_ms > limit_ms:
             raise RealtimeProtocolError("audio_end_ms exceeds available audio", "invalid_truncate", "audio_end_ms")
         item.cutoff_ms = end_ms

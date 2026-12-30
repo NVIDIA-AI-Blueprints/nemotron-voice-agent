@@ -32,6 +32,7 @@ class _RecognizeTurns(riva_asr_pb2_grpc.RivaSpeechRecognitionServicer):
     def __init__(self, first_turn: str) -> None:
         self.first_turn = first_turn
         self.first_final_received = asyncio.Event()
+        self.first_draining = asyncio.Event()
         self.release_first = asyncio.Event()
 
     async def StreamingRecognize(self, request_iterator, context):  # noqa: N802
@@ -49,6 +50,7 @@ class _RecognizeTurns(riva_asr_pb2_grpc.RivaSpeechRecognitionServicer):
             yield self._result(_SECOND_FINAL, final=True)
             return
         if self.first_turn == "late":
+            self.first_draining.set()
             await self.release_first.wait()
         if self.first_turn != "split_preflush":
             yield self._result(_FIRST_FINAL, final=True)
@@ -182,6 +184,91 @@ def test_native_asr_final_stays_with_its_own_turn(server_vad: bool, first_turn: 
     asyncio.run(run())
 
 
+def test_clear_retires_a_pending_native_vad_commit() -> None:
+    """A caller can clear during the native ASR drain and commit fresh audio."""
+
+    async def run() -> None:
+        speech = _RecognizeTurns("late")
+        riva = grpc.aio.server()
+        riva_asr_pb2_grpc.add_RivaSpeechRecognitionServicer_to_server(speech, riva)
+        port = riva.add_insecure_port("127.0.0.1:0")
+        await riva.start()
+        try:
+            recognizer = RealtimeNvidiaSTT(server=f"127.0.0.1:{port}", use_ssl=False, inference_mode="streaming")
+            recognizer.capabilities.manual_flush = True
+            tts = ScriptedTTS()
+            native = AgentSession(stt=recognizer, tts=tts, turn_handling={"turn_detection": "manual"})
+            model = ScriptedModel(scripted_deltas(llm.ChoiceDelta(content="Okay.")))
+            adapter = LiveKitRealtimeAdapter()
+            feed_audio = adapter.feed_audio
+            audio_fed = asyncio.Event()
+
+            async def observe_audio(pcm: bytes) -> None:
+                await feed_audio(pcm)
+                audio_fed.set()
+
+            async def detect_turn(connection, sample: int) -> str:
+                audio_fed.clear()
+                pcm = sample.to_bytes(2, "little", signed=True) * 4800
+                await connection.input_audio_buffer.append(audio=base64.b64encode(pcm).decode("ascii"))
+                await audio_fed.wait()
+                await adapter._input.drain()
+                native.emit("user_state_changed", UserStateChangedEvent(old_state="listening", new_state="speaking"))
+                native.emit("user_state_changed", UserStateChangedEvent(old_state="speaking", new_state="listening"))
+                events = await receive_until(connection, "input_audio_buffer.speech_stopped", raw=True)
+                assert [event["type"] for event in events] == [
+                    "input_audio_buffer.speech_started",
+                    "input_audio_buffer.speech_stopped",
+                ]
+                return events[-1]["item_id"]
+
+            with (
+                patch(
+                    "nemotron_voice_agent.livekit.runtime.realtime.adapter.create_services",
+                    return_value=(native, model, tts),
+                ),
+                patch.object(adapter, "feed_audio", observe_audio),
+            ):
+                async with realtime_sdk_connection(create_app(lambda: adapter)) as connection, asyncio.timeout(8):
+                    await receive_until(connection, "session.created")
+                    await connection.session.update(
+                        session={
+                            "type": "realtime",
+                            "output_modalities": ["text"],
+                            "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
+                        }
+                    )
+                    await receive_until(connection, "session.updated")
+
+                    retired_id = await detect_turn(connection, -1600)
+                    await speech.first_draining.wait()
+                    commit = native._activity._audio_recognition._commit_user_turn_atask
+                    assert commit is not None and not commit.done()
+                    await connection.input_audio_buffer.clear()
+                    cleared = await asyncio.wait_for(receive_until(connection, "input_audio_buffer.cleared"), 1)
+                    assert [event["type"] for event in cleared] == ["input_audio_buffer.cleared"]
+                    assert commit.done()
+                    speech.release_first.set()
+
+                    next_id = await detect_turn(connection, 1600)
+                    assert next_id != retired_id
+                    events = await receive_until(connection, "conversation.item.input_audio_transcription.completed")
+                    committed_ids = [
+                        event["item_id"] for event in events if event["type"] == "input_audio_buffer.committed"
+                    ]
+                    assert committed_ids == [next_id]
+                    assert (events[-1]["item_id"], events[-1]["transcript"]) == (next_id, _SECOND_FINAL)
+                    await connection.response.create()
+                    done = (await receive_until(connection, "response.done"))[-1]
+                    assert done["response"]["status"] == "completed"
+                    assert [item.raw_text_content for item in model.calls[-1]["chat_ctx"].messages()] == [_SECOND_FINAL]
+        finally:
+            speech.release_first.set()
+            await riva.stop(0)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("clear_after_restart", [False, True], ids=["continue_turn", "clear_turn"])
 def test_native_asr_keeps_final_segments_across_stream_replacement(clear_after_restart: bool) -> None:
     """An SDK stream restart preserves finalized speech only for the same caller turn."""
@@ -308,11 +395,10 @@ def test_asr_drain_cannot_release_another_native_commit(lose_owner: str) -> None
                 recognition = SimpleNamespace(_stt_pipeline=SimpleNamespace(_recognize_stream=stream))
                 adapter = LiveKitRealtimeAdapter()
                 adapter._started = True
-                adapter._session = SimpleNamespace(_activity=SimpleNamespace(_audio_recognition=recognition))
                 future = asyncio.get_running_loop().create_future()
                 adapter._commit_future = future
                 recognizer.settle_on_commit(future)
-                adapter._reserve_native_asr_commit(future, 0)
+                adapter._reserve_native_asr_commit(recognition, future, 0)
                 if lose_owner == "input_closed":
                     stream.end_input()
                 else:
@@ -331,7 +417,7 @@ def test_asr_drain_cannot_release_another_native_commit(lose_owner: str) -> None
                     recognizer.clear_turn()
                 queued_commit = lose_owner in {"queued_flush", "queued_final"}
                 if queued_commit:
-                    adapter._reserve_native_asr_commit(adapter._commit_future, 0)
+                    adapter._reserve_native_asr_commit(recognition, adapter._commit_future, 0)
                     stream.flush()
                 stream._input_ch.recv_nowait()
                 if lose_owner == "failed":

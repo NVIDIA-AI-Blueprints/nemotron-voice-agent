@@ -33,11 +33,15 @@ The runner uses the `livekit.frontend_services` catalog in [`examples_registry.y
 
 ### Runtime Capabilities
 
+Choose a runtime that supports the media, playback controls, and session settings your application needs.
+
 | Capability | Pipecat | LiveKit |
 | --- | --- | --- |
 | Output modality | Audio with transcript | Audio with transcript, or text only with `output_modalities: ["text"]` |
 | Audio input | Server voice activity detection (VAD) | Server VAD, or manual commit with `audio.input.turn_detection: null` |
-| Playback history | Cut an assistant audio item in Generic Assistant and Multilingual Assistant with an HTTP chat completions LLM. | Cut an assistant audio item in an audio session. |
+| Playback cuts | Report a cutoff for a published assistant audio item. Generic Assistant and Multilingual Assistant with HTTP chat completions also support model history edits. | Report a cutoff for a published assistant audio item and update model history in audio sessions. |
+| Seeded conversation history | Append user and assistant text. Omni Assistant also accepts a user audio item. | Append user and assistant text. |
+| [Reasoning summary events](#receive-provider-reasoning-summaries) | Opt in on Generic Assistant or Multilingual Assistant with a compatible HTTP model provider. | Opt in with a compatible HTTP model provider. |
 | Functions | Client functions on Generic Assistant and Multilingual Assistant with an HTTP chat completions LLM. Selected prompts can also enable catalog tools. | Client functions using the deployment's HTTP chat completions LLM. |
 | Model and prompt selection | Deployment configuration, `session.nvidia` catalog keys, `prompt.id`, and `instructions` | Deployment service catalog and `instructions` |
 | Live configuration | You can update voice and PCM settings. Change PCM sample rates between responses. | You can update supported session settings between responses. |
@@ -69,7 +73,11 @@ async def main():
 asyncio.run(main())
 ```
 
-Wait for `session.updated` before sending conversation items or audio. A rejected update returns an `error`. Correct the configuration and send another `session.update` on the open socket.
+Wait for `session.updated` before sending conversation items or audio. A rejected update returns an `error`. Correct the configuration and send another `session.update` while the socket remains open.
+
+By default, both gateways use one 60 s deadline for waits during startup, starting after they send `session.created`. Retries share that deadline. An update already being processed can finish after the deadline.
+
+LiveKit closes after 32 rejected startup events. Pipecat counts malformed or unsupported events separately from failed `session.update` attempts and closes when either count reaches 32 by default. On Pipecat, `REALTIME_SESSION_UPDATE_TIMEOUT_SECS` and `REALTIME_MAX_REJECTED_EVENTS` configure these limits, with minimum values of 5 s and 1 event. When a startup deadline or rejection limit closes the socket, the close code is `1008`. Reconnect and send `session.update` again.
 
 A `services_not_ready` error means the gateway could not prepare a configured service. Check the deployment logs and retry the update after the service becomes ready. If a Pipecat pipeline fails after `session.updated`, the gateway sends a correlated `runtime_error` and closes the socket with code `1011`. Reconnect to start a new session.
 
@@ -136,7 +144,7 @@ Use a configured HTTP chat completions LLM. In Pipecat, select Generic Assistant
 
 You can register up to 128 tools in 256 KiB of JSON. Use names of 1 to 64 ASCII letters, digits, underscores, or hyphens. Every name must be unique within the session. On Pipecat, it must also differ from the selected prompt's catalog tool names. If you include `parameters.required`, use an array of property names. An empty array is valid. With client functions, set `tool_choice` to `auto` or `none`. Invalid schemas and unavailable client-tool capabilities return `invalid_session` so you can correct the update. The gateway echoes accepted schemas in `session.updated`. You can include the same schemas in later updates. Start a new session to change them.
 
-The gateway uses your registered tool schemas in model requests, even when the provider's extra request parameters specify tools.
+The gateway uses your registered tool schemas in model requests, even when the provider's extra request parameters specify tools. On LiveKit, the gateway filters `tools`, `tool_choice`, and `parallel_tool_calls` out of provider extras, including for fields you leave unset in the session.
 
 Set `parallel_tool_calls` to `false` to allow at most one call per model completion. Omit the field to keep the provider's default behavior. A model completion that violates the selected tool policy fails with `provider_tool_policy_violation` before its calls are published or executed. Pipecat Generic Assistant and Multilingual Assistant set `parallel_tool_calls` at session startup.
 
@@ -170,13 +178,15 @@ Wait for the calling response's `response.done` and submit all its client tool o
 
 The gateway keeps accepted results for the next model request if the calling response takes longer to finish, is cancelled, or fails.
 
+A cancelled response includes a function call in `response.done.response.output` if the gateway sent its `response.output_item.added` event. A listed call has status `completed` if the gateway sent `response.function_call_arguments.done`, and `incomplete` otherwise.
+
 The client tool deadline limits how long you have to submit an output after the gateway sends `response.function_call_arguments.done`. It defaults to 120 s on both runtimes. Set `REALTIME_CLIENT_TOOL_TIMEOUT_SECONDS` on the server to change it. Values below 1 s use 1 s. After the calling response ends, the gateway can use a timeout result for a call that received no output by the deadline.
 
 If the gateway cannot apply a result to the model context, it sends `client_tool_context_unavailable` or `client_tool_context_timeout` and closes the WebSocket with code `1011`. Reconnect to start a new session.
 
 Pipecat catalog tools run on the server. Inspect them through `session.nvidia.server_tools`, `nvidia.tool.started`, and `nvidia.tool.completed`. Send `function_call_output` only for a client-executed function.
 
-With HTTP chat completions, Pipecat Generic Assistant and Multilingual Assistant allow up to eight automatic catalog tool rounds in one response. The gateway reports `server_tool_round_limit` if the model requests another round.
+With HTTP chat completions, Pipecat Generic Assistant and Multilingual Assistant allow up to 8 automatic catalog tool rounds in one response. The gateway reports `server_tool_round_limit` if the model requests another round.
 With Generic Assistant and Streaming Input, an automatic catalog tool follow-up keeps the response ID of the turn that requested the tool.
 Late catalog tool results from a cancelled response do not start another automatic reply. If a late result arrives during another tool round, the active response continues when its own tool results are ready. In Pipecat, a recoverable catalog tool error can be followed by a `completed` response when the model delivers a spoken reply.
 
@@ -192,7 +202,7 @@ The gateway maps the following session fields to the cascade.
 | `tool_choice` | Use `auto` or `none` when the session has client functions. |
 | `parallel_tool_calls` | Set a boolean. `false` limits each model completion to one tool call. On Pipecat, set this at startup with Generic Assistant or Multilingual Assistant and an HTTP chat completions LLM. |
 | `max_output_tokens` | Use a positive integer. LiveKit accepts integers from 1 to 4,096. Use `"inf"` to leave the limit to the deployment. |
-| `temperature` | Pipecat accepts a finite nonnegative number. LiveKit accepts a number from 0 to 2. |
+| `temperature` | Pipecat accepts a finite nonnegative number. LiveKit accepts a number from 0 to 2. Both gateways echo an accepted value in `session.updated`. |
 | `prompt.id` | Select a Pipecat catalog prompt. On LiveKit, set `instructions` directly. |
 | `model` | Session events report `nvidia/nemotron-voice-agent`. The deployment configuration selects the language model. |
 | `audio.*.format` / rate | Set the PCM format and sample rate on the wire. |
@@ -200,7 +210,7 @@ The gateway maps the following session fields to the cascade.
 | `audio.input.transcription` | The runtime's configured ASR supplies transcription. The selector does not choose a different speech model. |
 | `output_modalities` / `modalities` | Pipecat uses audio output. LiveKit accepts `["audio"]` or `["text"]`. |
 
-On supported HTTP chat completions paths, an explicit temperature or token limit takes precedence over conflicting provider extras. Leave these fields unset to use the deployment's defaults.
+On supported HTTP chat completions paths, an explicit temperature or token limit takes precedence over conflicting provider extras. On Pipecat, set these overrides in the initial `session.update`. They configure the Speaker in Vision Assistant Subagents and the Talker model service in Frontend/Backend Live. Leave these fields unset to use the deployment's defaults.
 
 Transcription selectors accept `null` or an object. For non-null selector fields, use strings for `model`, `language`, and `prompt`, and arrays of strings for `keywords` and `languages`. Use `minimal`, `low`, `medium`, `high`, or `xhigh` for `delay`. Invalid values return `invalid_session` and you can correct the update on the same connection.
 
@@ -208,9 +218,11 @@ Transcription selectors accept `null` or an object. For non-null selector fields
 
 The Pipecat gateway uses the deployment's example selection. Generic Assistant defaults to `generic_assistant_without_tools` for Realtime sessions. To enable the built-in server tools, set `prompt.id` to `generic_assistant` in the initial `session.update`. For registry overrides and fallback order, refer to [Changing the Default Prompt](configure-prompts.md#changing-the-default-prompt).
 
+If you omit the catalog prompt ID or supply an unknown ID, the gateway uses the selected example's configured Realtime default when available. If the example has no Realtime override, the gateway uses its regular configured default when available.
+
 The gateway reports the resolved default prompt in `session.created`. An initial update reports the same `nvidia.prompt_key` in `session.updated` when it keeps the example, prompt, and speech recognition settings.
 
-When an initial `session.update` selects a catalog prompt, an unknown ID sends a correlated `error` event with code `unknown_prompt_id`. The following `session.updated` reports the actual fallback in `nvidia.prompt_key` and in `prompt.id` if supplied. Custom `instructions` supply the prompt contents directly.
+When an initial `session.update` selects a catalog prompt, an unknown ID sends a correlated `error` event with code `unknown_prompt_id`. The gateway also sends this warning when it replaces a requested prompt that requires unavailable speaker labels. In that case, it prefers a Realtime default that works without speaker labels. The following `session.updated` reports the actual fallback in `nvidia.prompt_key` and in `prompt.id` if supplied. Custom `instructions` supply the prompt contents directly.
 
 Use `session.nvidia` for the following Nemotron-only catalog and routing keys: `pipeline_mode`, `llm_id`, `asr_id`, `tts_id`, `asr_language_code`, `model_id`, `extra_params`, ASR/TTS `*_model`, and `tts_synthesis_mode`.
 
@@ -224,6 +236,66 @@ The public service selection in `session.updated` contains catalog IDs.
 
 Changing `tts_id` / `tts_model` at connect time re-lists voices for that TTS selection only when that routing key is not already cached (same catalog path as RTVI `GET /api/tts-config`), then re-resolves `voice` against the cached list.
 
+## Receive Provider Reasoning Summaries
+
+If your HTTP model provider supplies a public summary in `choices[0].delta.reasoning_summary`, you can receive it as NVIDIA extension events. In Pipecat, use Generic Assistant or Multilingual Assistant with HTTP chat completions. LiveKit also supports the HTTP path.
+
+Set the boolean `session.nvidia.reasoning_events` to `true` in the initial `session.update`. The setting defaults to `false`. When enabled, the gateway echoes `nvidia.reasoning_events: true` in `session.updated`. Reconnect to change it. Configure any model thinking controls separately. An opt-in on an unsupported Pipecat path or a non-boolean value returns `invalid_session`.
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "type": "realtime",
+    "nvidia": { "reasoning_events": true }
+  }
+}
+```
+
+Read these events as JSON. They arrive after `response.created` and travel separately from the visible reply. Use `response_id` to identify the response and append the `delta` strings for each `reasoning_id`. If a response includes multiple model requests, each can produce a separate summary.
+
+```json
+{
+  "type": "nvidia.reasoning.delta",
+  "response_id": "resp_123",
+  "reasoning_id": "rsum_123",
+  "delta": "Checked the requested date."
+}
+```
+
+The gateway sends `nvidia.reasoning.done` for a completed summary after it validates the provider's terminal outcome.
+
+```json
+{
+  "type": "nvidia.reasoning.done",
+  "response_id": "resp_123",
+  "reasoning_id": "rsum_123"
+}
+```
+
+Use `response.done` to clear any open summary if the response ends with cancellation or failure. The gateway uses only the dedicated public summary field. Requests to providers without that field follow the normal response lifecycle.
+
+## Seed Conversation History
+
+Send prior messages with `conversation.item.create` in chronological order. Start after `session.updated` and wait for any welcome response to finish. Send `response.create` separately when you want the model to reply.
+
+Both runtimes accept `input_text` in a user message. For assistant history, send `output_text`, `input_text`, or the legacy `text` part. The gateway acknowledges assistant text as `output_text`. The legacy `text` part is also accepted for a user message. The following event appends a prior assistant reply.
+
+```json
+{
+  "type": "conversation.item.create",
+  "item": {
+    "type": "message",
+    "role": "assistant",
+    "content": [{ "type": "output_text", "text": "Your appointment is on Friday." }]
+  }
+}
+```
+
+On Pipecat Omni Assistant, you can append a user message with a single `input_audio` part. Set its `audio` field to Base64-encoded, mono, 16-bit PCM at the negotiated input sample rate. The decoded limit is 1,920,000 bytes per item. You can include a `transcript` string in the part. The audio part in the acknowledgment contains its type and the transcript metadata.
+
+The gateway adds the audio item directly to model history for the next `response.create`. To send audio for a new voice turn, use [the input audio buffer](#audio).
+
 ## Realtime API Reference (v1)
 
 ### Client Events
@@ -236,16 +308,16 @@ Clients can send the following events.
 
 | Event | Notes |
 |-------|--------|
-| `session.update` | Configure the session before sending other events. Recoverable configuration errors leave the socket open. |
+| `session.update` | Configure the session before sending other events. Retry recoverable errors within the startup limits. |
 | `input_audio_buffer.append` | Send a Base64 PCM chunk. |
 | `input_audio_buffer.commit` | For a manual LiveKit turn, set `audio.input.turn_detection` to `null` before using this event. LiveKit returns `unsupported_audio_commit` if server VAD is enabled. A commit with an empty buffer returns `input_audio_buffer_commit_empty`. |
 | `input_audio_buffer.clear` | Discard uncommitted input audio. Wait for `input_audio_buffer.cleared` before sending the next utterance. |
-| `conversation.item.create` | Append a user text item or submit the result of an outstanding client function with `function_call_output`. |
+| `conversation.item.create` | [Seed conversation history](#seed-conversation-history) or submit the result of an outstanding client function with `function_call_output`. |
 | `conversation.item.truncate` | Record where your client stopped playing an assistant audio item. Refer to [Report a Playback Cut](#report-a-playback-cut). |
-| `response.create` | Start a model turn. Omit `response` or send `{}`. A request during an active response returns `conversation_already_has_active_response`. |
+| `response.create` | Start a model turn. Omit `response` or send `{}`. If a response is already active when the gateway tries to start the turn, it returns `conversation_already_has_active_response`. Wait for that response's `response.done` before retrying. |
 | `response.cancel` | Cancel the active response. If you send `response_id`, use the ID from its `response.created` event. A malformed ID or a mismatch with the active response returns `invalid_value` with `error.param` set to `response_id`. An idle cancellation returns `response_cancel_not_active`. |
 
-For `conversation.item.create`, omit `previous_item_id` or set it to `null`. A non-null value returns `unsupported_item`. Use only `input_text` or `text` parts in a user item's content array. If any part is invalid, the gateway rejects the entire item with `invalid_item`.
+For `conversation.item.create`, omit `previous_item_id` or set it to `null`. A non-null value returns `unsupported_item`. Invalid text parts return `invalid_item`. Unsupported audio history returns `unsupported_item`. Invalid PCM returns `invalid_audio`, and audio above the item limit returns `input_buffer_overflow`. An error rejects the entire item.
 
 Conversation item delete/retrieve operations are not supported. There are no response-level instruction, tool, modality, audio, or generation overrides.
 
@@ -264,6 +336,9 @@ The gateway can emit the following events.
 | `response.function_call_arguments.delta` / `response.function_call_arguments.done` | Arguments and call ID for client-executed functions. |
 | `response.*` | Response, audio, and transcript events. LiveKit text output uses `response.output_text.*`. |
 | `nvidia.tool.started` / `nvidia.tool.completed` | Observation of internally executed Pipecat catalog tools. |
+| `nvidia.reasoning.delta` / `nvidia.reasoning.done` | [Provider reasoning summaries](#receive-provider-reasoning-summaries) for sessions that enable them. |
+
+In GA, `conversation.item.added`, `conversation.item.done`, and `input_audio_buffer.committed` use `previous_item_id` to report the preceding item. In Beta, `conversation.item.created` and `input_audio_buffer.committed` report it. The first item reports `null`. Events for the same item report the same predecessor.
 
 Each connection receives one event dialect. If your Pipecat client listens for legacy events such as `response.audio.delta`, request the Beta dialect or switch to GA event names. GA clients receive `response.output_audio.*` and `response.output_audio_transcript.*`.
 
@@ -291,11 +366,19 @@ can appear on the later response that delivers the spoken reply.
 - On Pipecat, wait for `response.done` before changing the input or output sample rate. A rate change during an active response returns `invalid_session` with `error.param` set to `session.audio.input.format.rate` or `session.audio.output.format.rate`. The gateway uses the previously negotiated rates after rejection. Updates that repeat those rates are accepted.
 - Use `server_vad` for automatic turn detection. Both runtimes use their configured VAD settings. LiveKit accepts `create_response` and `interrupt_response` as behavior toggles. Threshold, silence, and other tuning fields return `invalid_session`.
 
-In Pipecat Frontend/Backend Live and Vision Assistant Subagents, clearing the input buffer also discards transcripts buffered for uncommitted audio. Completed transcripts remain in the conversation. If a clear resets a Pipecat cascade's speech recognizer, a committed item's pending transcription can fail with `input_audio_buffer_cleared`. When Omni Assistant transcribes committed audio in the model, a pending transcript can still arrive under its original item ID.
+On LiveKit, clearing uncommitted input also discards any pending transcription for the cleared turn.
+
+In Pipecat Frontend/Backend Live and Vision Assistant Subagents, clearing the input buffer also discards transcripts buffered for uncommitted audio. Completed transcripts remain in the conversation. If a clear resets a Pipecat cascade's speech recognizer before a committed item's final transcript is available, the gateway sends `conversation.item.input_audio_transcription.failed` with code `input_audio_buffer_cleared`. When Omni Assistant transcribes committed audio in the model, a pending transcript can still arrive under its original item ID.
 
 ### Report a Playback Cut
 
-Send `conversation.item.truncate` when you stop playback. Use the `item_id` from the audio delta event and set `content_index` to `0`. Set `audio_end_ms` to the whole milliseconds your client played from the start of the item. The cutoff must be within the delivered audio. After the gateway acknowledges a cutoff, you can keep it or shorten it. The following event records 320 ms of played audio.
+Send `conversation.item.truncate` when you stop playback. Set `content_index` to `0` and use the published assistant audio item's ID. Use `item_id` from `response.content_part.added` for an audio part or from an audio delta. You can also use `id` on an audio item in `response.done.response.output`.
+
+Set `audio_end_ms` to the whole milliseconds your client played from the start of the item. Use `0` if playback never started. The cutoff must be within the delivered audio. After the gateway acknowledges a cutoff, you can keep it or shorten it.
+
+If an audio response ends before the gateway sends its first audio part, wait for `response.done`. Use the published assistant item's `id` to report a cutoff of `0`. You can find that item in `response.output_item.added`, `conversation.item.added` (GA), or `conversation.item.created` (Beta).
+
+The following event records 320 ms of played audio.
 
 ```json
 {
@@ -306,17 +389,17 @@ Send `conversation.item.truncate` when you stop playback. Use the `item_id` from
 }
 ```
 
-The gateway acknowledges the cutoff with `conversation.item.truncated`. If the cutoff depends on audio still being sent, the gateway waits for that send to finish before it validates the cutoff.
+The gateway acknowledges the cutoff with `conversation.item.truncated`. When the cutoff depends on an audio part announcement or audio delta that is still being sent, the gateway waits for that WebSocket write before validating the cutoff.
 
 A cut to the active audio item cancels its response and discards any speech still queued for that item. The item's final response events precede the cutoff acknowledgment. You can send the cutoff after the response completes or is cancelled. Cutting an older item leaves the current response active.
 
-On active interruption or partial playback, the gateway removes the item's transcript from future model requests because it lacks word-level playback timing. Tool calls and results remain in the conversation history.
+LiveKit audio sessions and Pipecat Generic Assistant and Multilingual Assistant with HTTP chat completions can apply playback cuts to model history. In those sessions, the gateway removes the item's transcript from future model requests after an active interruption or a partial or zero cutoff. The transcript lacks word-level playback timing. Tool calls and results remain in the conversation history.
 
 ### Session Lifecycle Notes
 
 - On Pipecat, start your first turn after `session.updated` if the welcome message is disabled. If a greeting starts, wait for its `response.done` before sending audio, text, or `response.create`. A successful cancellation ends the greeting with status `cancelled`.
 - Completed spoken turns send queued audio before `response.done`. Use `response_id`, `item_id`, and `output_index` to correlate the audio, transcript, and function events with their items.
-- LiveKit stops generating speech on interruption and waits briefly for an in-flight response announcement before sending terminal events. If the gateway cannot confirm delivery in that time, it closes the socket with code `1011`. Reconnect to start a new session.
+- LiveKit stops generating speech on interruption and waits briefly for an in-flight response announcement before sending terminal events. Pipecat applies this wait to client function announcements during cancellation. If the gateway cannot confirm the announcement write in time, it closes the WebSocket with code `1011`. Reconnect to start a new session.
 - With HTTP model endpoints, Pipecat Realtime drops queued audio and transcripts from cancelled responses in Generic Assistant, Multilingual Assistant, Omni Assistant, and the Vision Assistant Subagents Speaker path. Generic Assistant also supports this behavior with Streaming Input. The gateway drops late output even after the next response starts.
 - Correlate each committed input item with its transcription by item ID. Pipecat can send `conversation.item.input_audio_transcription.failed` when a turn ends without a final transcript. Its server VAD input times come from the input sample count.
 - For manual commits and server VAD, LiveKit waits for speech recognition to finish the turn. If recognition restarts during the turn, LiveKit keeps the transcript segments it has finalized. If the wait times out, the gateway uses the transcript it has received and discards late results from that turn.
@@ -327,7 +410,7 @@ On active interruption or partial playback, the gateway removes the item's trans
 
 ### Model Response Deadlines
 
-With HTTP chat completions, LiveKit and Pipecat Generic Assistant and Multilingual Assistant allow 20 s for the first model output and 15 s between output updates. The gateway allows up to 2 s to read trailing usage after the model reports its terminal outcome. If the window expires or trailing usage is malformed, the gateway keeps the reported outcome.
+With HTTP chat completions, LiveKit and Pipecat Generic Assistant and Multilingual Assistant allow 20 s for the first model output and 15 s between output updates. If you enable summary events, the gateway renews the model output deadline after sending each `nvidia.reasoning.delta`. The gateway allows up to 2 s to read trailing usage after the model reports its terminal outcome. The gateway keeps the reported outcome if this window expires or the provider sends malformed usage in the terminal update or later.
 
 If the model misses an output deadline, `response.done` reports `failed` with `status_details.error.code` set to `provider_timeout`. The code is `provider_stream_incomplete` for a missing or unsupported terminal outcome. It also covers a tool-only outcome without calls, an invalid call index, or a call missing its argument JSON. After either error, you can start another turn on the same connection. The gateway preserves text or audio you already received.
 

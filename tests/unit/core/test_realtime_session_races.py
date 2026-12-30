@@ -110,6 +110,20 @@ class RealtimeSocketRaceTests(unittest.IsolatedAsyncioTestCase):
                             for item in response["output"]
                         )
                     )
+                    self.assertNotIn("response.output_audio.delta", types)
+                    item_id = next(
+                        event["item"]["id"] for event in events if event["type"] == "conversation.item.added"
+                    )
+                    session = adapter.start.await_args.args[1]
+                    self.assertEqual(
+                        session.state.assistant_items[item_id].audio_announced, "response.content_part.added" in types
+                    )
+                    socket.event("conversation.item.truncate", item_id=item_id, content_index=0, audio_end_ms=0)
+                    cut = json.loads((await socket.next_packet())["text"])
+                    self.assertEqual(
+                        (cut["type"], cut.get("item_id"), cut.get("audio_end_ms")),
+                        ("conversation.item.truncated", item_id, 0),
+                    )
                 finally:
                     release.set()
                     await socket.close()

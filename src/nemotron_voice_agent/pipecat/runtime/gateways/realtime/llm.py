@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from openai import DefaultAsyncHttpxClient
@@ -45,6 +46,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REAL
 
 REALTIME_PROVIDER_OUTCOME = "nva_realtime_provider_outcome"
 TurnAdmission = Callable[[bool, str | None], Awaitable[tuple[bool, str | None]]]
+EmitReasoning = Callable[[str, str, str | None], Awaitable[None]]
 _OWNED_FRAMES = (
     ErrorFrame,
     FunctionCallCancelFrame,
@@ -74,11 +76,19 @@ _provider_turn: ContextVar[_ProviderTurn | None] = ContextVar("realtime_provider
 class RealtimeNvidiaLLMService(NvidiaLLMService):
     """Own the Realtime turn and normalize the HTTP model stream."""
 
-    def __init__(self, *, admit_turn: TurnAdmission, parallel_tool_calls: bool | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        admit_turn: TurnAdmission,
+        parallel_tool_calls: bool | None = None,
+        emit_reasoning: EmitReasoning | None = None,
+        **kwargs: Any,
+    ) -> None:
         """Wire the Realtime session's provider-entry check."""
         super().__init__(**kwargs)
         self._admit_turn = admit_turn
         self._parallel_tool_calls = parallel_tool_calls
+        self._emit_reasoning = emit_reasoning
         self._tool_round_owner: str | None = None
         self._tool_rounds = 0
 
@@ -129,6 +139,9 @@ class RealtimeNvidiaLLMService(NvidiaLLMService):
             tool_choice=turn.tool_choice,
             parallel_tool_calls=turn.parallel_tool_calls,
             authorize_batch=self._authorize_tool_batch,
+            reasoning_summary=partial(self._emit_reasoning, turn.response_id)
+            if self._emit_reasoning is not None and turn.response_id is not None
+            else None,
         )
 
     def build_chat_completion_params(self, params_from_context: Any) -> dict[str, Any]:

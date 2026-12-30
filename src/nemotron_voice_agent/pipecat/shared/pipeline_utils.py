@@ -213,10 +213,9 @@ def register_session_start_handlers(
 
     if runner_protocol(runner_args) == "realtime":
         if not welcome_enabled:
-            serializer = getattr(transport, "_realtime_serializer", None)
-            conversation = getattr(serializer, "conversation", None)
-            if conversation is not None:
-                conversation.open_client_text()
+            from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import open_realtime_client_text
+
+            open_realtime_client_text(transport)
 
         @transport.event_handler("on_client_connected")
         async def _on_realtime_connected(transport_obj, client):  # noqa: ARG001

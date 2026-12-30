@@ -424,19 +424,36 @@ class RealtimeSessionHandoffSDKTests(unittest.IsolatedAsyncioTestCase):
         unknown = "prompt-that-does-not-exist"
         catalog = load_prompt_catalog(test_realtime_provider_policy.pipeline.__file__)
         for patch_fields, warning_param, expected_key in (
+            ({}, None, DEFAULT_PROMPT_KEY),
             (
-                {"prompt": {"id": unknown}, "nvidia": {"prompt_key": DEFAULT_PROMPT_KEY}},
+                {"prompt": {"id": unknown}},
                 "session.prompt.id",
-                "generic_assistant",
+                DEFAULT_PROMPT_KEY,
             ),
-            ({"nvidia": {"prompt_key": unknown}}, "session.nvidia.prompt_key", "generic_assistant"),
+            (
+                {"prompt": {"id": unknown}, "nvidia": {"prompt_key": "generic_assistant"}},
+                "session.prompt.id",
+                DEFAULT_PROMPT_KEY,
+            ),
+            ({"nvidia": {"prompt_key": unknown}}, "session.nvidia.prompt_key", DEFAULT_PROMPT_KEY),
+            (
+                {
+                    "prompt": {"id": "multi_speaker_assistant"},
+                    "nvidia": {"asr_speaker_diarization": "false"},
+                },
+                "session.prompt.id",
+                DEFAULT_PROMPT_KEY,
+            ),
+            ({"prompt": {"id": "generic_assistant"}}, None, "generic_assistant"),
             ({"prompt": {"id": DEFAULT_PROMPT_KEY}}, None, DEFAULT_PROMPT_KEY),
         ):
             with self.subTest(patch_fields=patch_fields):
+                expected_tools = catalog[expected_key].get("tools_available", [])
                 provider, requests = provider_app(ProviderTurn((sse_chunk({"content": "Ready."}, "stop"),)))
                 fixture = test_realtime_provider_policy.PipecatProviderPolicyTests()
                 async with fixture.connected_provider(provider) as connection:
-                    await receive_until(connection, "session.created")
+                    [created] = await receive_until(connection, "session.created", raw=True)
+                    self.assertEqual(created["session"]["nvidia"]["prompt_key"], DEFAULT_PROMPT_KEY)
                     await connection.send(
                         {
                             "type": "session.update",
@@ -450,13 +467,12 @@ class RealtimeSessionHandoffSDKTests(unittest.IsolatedAsyncioTestCase):
                             (warning["code"], warning["event_id"], warning["param"]),
                             ("unknown_prompt_id", "select-prompt", warning_param),
                         )
+                        self.assertIn(expected_key, warning["message"])
                     session = (await receive_until(connection, "session.updated", raw=True))[-1]["session"]
                     self.assertEqual(session["nvidia"]["prompt_key"], expected_key)
                     if "prompt" in patch_fields:
                         self.assertEqual(session["prompt"]["id"], expected_key)
-                    self.assertEqual(
-                        session["nvidia"]["server_tools"], catalog[expected_key].get("tools_available", [])
-                    )
+                    self.assertEqual(session["nvidia"]["server_tools"], expected_tools)
                     _, events = await completed_response(connection)
                     self.assertEqual(events[-1]["response"]["status"], "completed")
                 self.assertTrue(
@@ -465,6 +481,8 @@ class RealtimeSessionHandoffSDKTests(unittest.IsolatedAsyncioTestCase):
                         for message in requests[0]["messages"]
                     )
                 )
+                tool_names = [tool["function"]["name"] for tool in requests[0].get("tools", [])]
+                self.assertCountEqual(tool_names, expected_tools)
 
     async def test_invalid_instructions_and_temperature_leave_setup_retryable(self) -> None:
         provider, requests = provider_app(ProviderTurn((sse_chunk({"content": "Ready."}, "stop"),)))

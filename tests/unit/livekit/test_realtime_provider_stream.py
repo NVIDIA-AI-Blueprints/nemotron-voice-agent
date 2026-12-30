@@ -33,6 +33,7 @@ from tests.unit.realtime_provider_fixtures import (
     prematurely_closed_provider,
     provider_app,
     provider_with_trailing_usage,
+    reasoning_summary_provider,
     serial_tools_provider,
     sse_chunk,
     tool_packet,
@@ -42,6 +43,7 @@ from tests.unit.realtime_provider_fixtures import (
     verify_malformed_provider_tools,
     verify_meaningful_output_deadlines,
     verify_provider_failure,
+    verify_reasoning_summary,
     verify_serial_tools,
 )
 from tests.unit.realtime_sdk import TOOL, TOOL_NAME, loopback_server, realtime_sdk_connection, receive_until
@@ -93,12 +95,19 @@ class LiveKitRealtimeProviderStreamTests(unittest.IsolatedAsyncioTestCase):
                 async with realtime_sdk_connection(create_app()) as connection:
                     yield connection
 
+    async def test_reasoning_summary_is_opt_in_and_response_owned(self) -> None:
+        """Keep provider summaries scoped to opted-in responses."""
+        for enabled, cancel in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, cancel=cancel):
+                async with self.connected_provider(reasoning_summary_provider(cancel=cancel)) as connection:
+                    await verify_reasoning_summary(connection, enabled=enabled, cancel=cancel)
+
     async def test_malformed_trailing_usage_does_not_fail_spoken_replies(self) -> None:
         """Native accounting must allow an already completed provider reply through."""
         provider, requests = provider_with_trailing_usage()
         async with self.connected_provider(provider) as connection:
             await assert_trailing_usage_is_optional(connection)
-        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(requests), 3)
 
     async def test_provider_cannot_publish_a_disabled_tool(self) -> None:
         """Verify the actual provider request and recover on the same socket."""
@@ -111,16 +120,28 @@ class LiveKitRealtimeProviderStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([request["provider_fixture"] for request in requests], ["kept", "kept"])
 
     async def test_provider_extras_preserve_the_negotiated_tool_catalog(self) -> None:
-        """Catalog defaults cannot replace the registered function schemas."""
-        provider, requests = provider_app(ProviderTurn((sse_chunk({"content": "Ready."}), sse_chunk({}, "stop"))))
-        async with self.connected_provider(provider, extra_body={"tools": [], "provider_fixture": "kept"}) as conn:
-            await begin_tool_session(conn, choice="auto")
-            _, events = await completed_response(conn)
-            self.assertEqual(events[-1]["response"]["status"], "completed")
+        """Keep provider extras from adding or overriding session-owned tool fields."""
+        extras = {
+            "tools": [{"type": "function", "function": {"name": "unregistered_tool"}}],
+            "tool_choice": "required",
+            "parallel_tool_calls": True,
+            "provider_fixture": "kept",
+        }
+        registered = {"type": "function", "function": {key: value for key, value in TOOL.items() if key != "type"}}
+        for tools, expected in (([], {}), ([TOOL], {"tools": [registered], "tool_choice": "auto"})):
+            with self.subTest(has_tools=bool(tools)):
+                provider, requests = provider_app(ProviderTurn((sse_chunk({"content": "Ready."}, "stop"),)))
+                async with self.connected_provider(provider, extra_body=extras) as connection:
+                    await begin_tool_session(connection, choice="auto", tools=tools)
+                    _, events = await completed_response(connection)
+                    self.assertEqual(events[-1]["response"]["status"], "completed")
 
-        expected = {"type": "function", "function": {key: value for key, value in TOOL.items() if key != "type"}}
-        self.assertEqual(requests[0]["tools"], [expected])
-        self.assertEqual(requests[0]["provider_fixture"], "kept")
+                [request] = requests
+                policy = {
+                    key: request[key] for key in ("tools", "tool_choice", "parallel_tool_calls") if key in request
+                }
+                self.assertEqual(policy, expected)
+                self.assertEqual(request["provider_fixture"], "kept")
 
     async def test_native_synthesis_skips_punctuation_only_segments(self) -> None:
         """Retire silent audio replies without changing text or speech punctuation."""
@@ -191,23 +212,28 @@ class LiveKitRealtimeProviderStreamTests(unittest.IsolatedAsyncioTestCase):
         provider, requests = provider_app(turn, turn, turn)
         defaults = {"temperature": 0.1, "max_completion_tokens": 500, "max_tokens": 700, "provider_fixture": "kept"}
         async with self.connected_provider(provider, extra_body=defaults) as conn:
-            await receive_until(conn, "session.created")
-            for patch in (
-                {"output_modalities": ["text"]},
-                {"temperature": 0.9},
-                {"max_output_tokens": 16},
+            created = (await receive_until(conn, "session.created", raw=True))[-1]["session"]
+            self.assertNotIn("temperature", created)
+            for patch, expected_temperature in (
+                ({"output_modalities": ["text"]}, None),
+                ({"temperature": 0.0}, 0.0),
+                ({"max_output_tokens": 16}, 0.0),
             ):
                 await conn.session.update(session={"type": "realtime", **patch})
-                await receive_until(conn, "session.updated")
+                session = (await receive_until(conn, "session.updated", raw=True))[-1]["session"]
+                if expected_temperature is None:
+                    self.assertNotIn("temperature", session)
+                else:
+                    self.assertEqual(session["temperature"], expected_temperature)
                 _, events = await completed_response(conn)
                 self.assertEqual(events[-1]["response"]["status"], "completed")
 
         self.assertEqual({key: requests[0][key] for key in defaults}, defaults)
         self.assertEqual(
             {key: requests[1][key] for key in defaults},
-            {**defaults, "temperature": 0.9},
+            {**defaults, "temperature": 0.0},
         )
-        self.assertEqual(requests[2]["temperature"], 0.9)
+        self.assertEqual(requests[2]["temperature"], 0.0)
         self.assertEqual(requests[2]["max_completion_tokens"], 16)
         self.assertNotIn("max_tokens", requests[2])
         self.assertEqual(requests[2]["provider_fixture"], "kept")

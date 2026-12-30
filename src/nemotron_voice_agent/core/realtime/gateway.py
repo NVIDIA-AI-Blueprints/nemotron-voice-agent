@@ -21,22 +21,28 @@ from nemotron_voice_agent.core.realtime.adapter import RealtimeAdapter, Response
 from nemotron_voice_agent.core.realtime.commands import (
     MAX_AUDIO_BYTES,
     audio_truncate,
-    decode_audio_append,
+    decode_pcm_audio,
     function_call_output,
     item_to_append,
+    parse_message_item,
     response_cancel_id,
-    user_item_text,
     validate_response_create,
 )
 from nemotron_voice_agent.core.realtime.conversation import ConversationState
 from nemotron_voice_agent.core.realtime.events import (
     BETA_EVENT_ALIASES,
+    REASONING_EVENTS,
     SERVER_ERROR,
     SERVER_FUNCTION_CALL_ARGUMENTS_DONE,
+    ConversationItemOrder,
     emit_with_aliases,
     prefers_beta_dialect,
+    reasoning_event,
     server_event,
     socket_events,
+)
+from nemotron_voice_agent.core.realtime.lifecycle import (
+    ANNOUNCEMENT_WRITE_TIMEOUT as _ANNOUNCEMENT_WRITE_TIMEOUT,
 )
 from nemotron_voice_agent.core.realtime.lifecycle import (
     announce_function_call,
@@ -44,6 +50,8 @@ from nemotron_voice_agent.core.realtime.lifecycle import (
     announce_response_created,
     emit_finish_from_snapshot,
     finish_response,
+    is_audio_part_announcement,
+    track_assistant_announcement,
 )
 from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError, parse_client_event
 from nemotron_voice_agent.core.realtime.provider_stream import ProviderFailure
@@ -53,18 +61,19 @@ from nemotron_voice_agent.core.realtime.response_outcome import (
     incomplete_model_output_details,
     provider_error_details,
 )
-from nemotron_voice_agent.core.realtime.settings import DEFAULT_REALTIME_MODEL, RealtimeSettings
+from nemotron_voice_agent.core.realtime.settings import DEFAULT_REALTIME_MODEL, REASONING_EVENTS_PARAM, RealtimeSettings
 from nemotron_voice_agent.core.realtime.tool_calls import ClientToolCalls
 from nemotron_voice_agent.core.realtime.websocket import receive_client_message
 
 _MAX_EVENT_BYTES = 4 * 1024 * 1024
 _MAX_PENDING_EVENTS = 32
 _SESSION_UPDATE_TIMEOUT = 60
-_ANNOUNCEMENT_WRITE_TIMEOUT = 3
 _MAX_REJECTED_UPDATES = 32
-_MEDIA_EVENTS = frozenset(
-    {"response.output_audio.delta", "response.output_audio_transcript.delta", "response.output_text.delta"}
-)
+_RESPONSE_DELTA_EVENTS = REASONING_EVENTS | {
+    "response.output_audio.delta",
+    "response.output_audio_transcript.delta",
+    "response.output_text.delta",
+}
 _AUDIO_CLOCK_RATE = 48000
 
 
@@ -120,6 +129,11 @@ class _Output:
         await self._announce()
         if self.session.state.is_active_generation(self.generation):
             await self._emit_delta("response.output_audio.delta", base64.b64encode(pcm).decode("ascii"))
+
+    async def reasoning_summary(self, reasoning_id: str, delta: str | None) -> None:
+        """Send a summary independently of media and model context."""
+        if self.session.settings.reasoning_events:
+            await self.session.emit(reasoning_event(self.response_id, reasoning_id, delta))
 
     async def function_call(self, call_id: str, name: str, arguments: str) -> None:
         """Publish a registered function and retain its owning response in context."""
@@ -242,6 +256,7 @@ class _Session:
         self.response_task: asyncio.Task[None] | None = None
         self.output: _Output | None = None
         self.write_lock = asyncio.Lock()
+        self._item_order = ConversationItemOrder()
         self.turn_lock = asyncio.Lock()
         self.buffered_audio = 0
         self.socket_failed = False
@@ -259,7 +274,7 @@ class _Session:
             if announcement is not None and not self.state.is_active_generation(announcement.generation):
                 return
             canonical = next((key for key, alias in BETA_EVENT_ALIASES.items() if event_type == alias), event_type)
-            if canonical in _MEDIA_EVENTS and (
+            if canonical in _RESPONSE_DELTA_EVENTS and (
                 self.state.response_status != "in_progress" or event.get("response_id") != self.state.response_id
             ):
                 return
@@ -270,11 +285,16 @@ class _Session:
             audio_write = (
                 self.state.track_audio_write(event["item_id"], event["delta"], self.settings.output_rate)
                 if canonical == "response.output_audio.delta"
-                else nullcontext()
+                else track_assistant_announcement(self.state, event)
+            )
+            deadline = (
+                asyncio.timeout(_ANNOUNCEMENT_WRITE_TIMEOUT) if is_audio_part_announcement(event) else nullcontext()
             )
             with audio_write:
-                for packet in packets:
-                    await self.socket.send_text(json.dumps(packet, ensure_ascii=True))
+                async with deadline:
+                    for packet in packets:
+                        with self._item_order.sending(packet) as payload:
+                            await self.socket.send_text(json.dumps(payload, ensure_ascii=True))
             if announcement is not None:
                 announcement.announcement_sent(event)
 
@@ -294,6 +314,10 @@ class _Session:
             "tool_choice": config.tool_choice,
             "max_output_tokens": config.max_output_tokens or "inf",
         }
+        if config.temperature is not None:
+            public["temperature"] = config.temperature
+        if config.reasoning_events:
+            public["nvidia"] = {"reasoning_events": True}
         if config.parallel_tool_calls is not None:
             public["parallel_tool_calls"] = config.parallel_tool_calls
         if self.beta:
@@ -327,7 +351,7 @@ class _Session:
         elif kind == "conversation.item.truncate":
             await self._truncate(message)
         elif kind == "input_audio_buffer.append":
-            pcm = decode_audio_append(message.get("audio"))
+            pcm = decode_pcm_audio(message.get("audio"))
             if not self.settings.server_vad and self.buffered_audio + len(pcm) > MAX_AUDIO_BYTES:
                 raise RealtimeProtocolError("Input audio buffer is full", "input_buffer_overflow", "audio")
             self.buffered_audio += len(pcm)
@@ -371,6 +395,12 @@ class _Session:
                     raise RealtimeProtocolError("Realtime services are not ready", "services_not_ready") from exc
                 self.adapter = adapter
             elif candidate != self.settings:
+                if candidate.reasoning_events != self.settings.reasoning_events:
+                    raise RealtimeProtocolError(
+                        "Reconnect to change reasoning events",
+                        "unsupported_live_session_update",
+                        REASONING_EVENTS_PARAM,
+                    )
                 if self.state.response_status == "in_progress":
                     raise RealtimeProtocolError(
                         "Wait for the current response before updating the session", "invalid_session"
@@ -396,9 +426,9 @@ class _Session:
                 self.output.confirm_tool_delivery(call_id)
             wire = {"type": "function_call_output", "call_id": call_id, "output": output}
         else:
-            text = user_item_text(item)
-            self.messages.append({"role": "user", "content": text})
-            wire = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+            message = parse_message_item(item)
+            self.messages.append({"role": message.role, "content": message.content})
+            wire = message.wire_item()
         self.state.item_ids.add(item_id)
         await self._publish_item(item_id, wire)
 
@@ -437,6 +467,7 @@ class _Session:
                 temperature=settings.temperature,
                 max_output_tokens=settings.max_output_tokens,
                 parallel_tool_calls=settings.parallel_tool_calls,
+                reasoning_events=settings.reasoning_events,
             )
             response_id, _ = await announce_response_created(self.state, self.emit)
             item_id = self.state.response_items[response_id]

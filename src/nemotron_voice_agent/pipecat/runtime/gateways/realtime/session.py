@@ -37,8 +37,8 @@ if TYPE_CHECKING:
 
 DEFAULT_PIPELINE_MODE = "generic-assistant"
 DEFAULT_PROMPT_KEY = "generic_assistant_without_tools"
+REASONING_EVENTS_CAPABILITY = "realtime_reasoning_events"
 
-# Flat keys owned by OpenAI top-level session fields — not accepted under ``session.nvidia``.
 _OPENAI_MAPPED_FLAT_KEYS = frozenset(
     {
         "prompt_content",
@@ -51,7 +51,6 @@ _OPENAI_MAPPED_FLAT_KEYS = frozenset(
     }
 )
 
-# Endpoints / function ids — accepted under ``session.nvidia`` but redacted from public echo.
 _NVIDIA_INTERNAL_KEYS = frozenset(
     {
         "base_url",
@@ -74,12 +73,8 @@ def _nvidia_keys_from_slot_config() -> frozenset[str]:
     return frozenset(keys)
 
 
-# Client ``session.nvidia`` allowlist: catalog / routing ids only. Endpoints and
-# function ids are not accepted from the client (SSRF); sanitize/hydrate fills
-# them from the selected catalog entries.
 _NVIDIA_SESSION_KEYS = _nvidia_keys_from_slot_config() - _NVIDIA_INTERNAL_KEYS
-# Echoed on session.created/updated. ``server_tools`` is server-generated only.
-_NVIDIA_PUBLIC_KEYS = _NVIDIA_SESSION_KEYS | {"server_tools"}
+_NVIDIA_PUBLIC_KEYS = _NVIDIA_SESSION_KEYS | {"server_tools", "reasoning_events"}
 
 _DEFAULT_AUDIO = {
     "input": {
@@ -194,7 +189,6 @@ def _map_tool_choice(raw: Any) -> Any:
         if isinstance(function, dict) and isinstance(function.get("name"), str):
             name = function["name"].strip() or None
         elif isinstance(raw.get("name"), str):
-            # OpenAI Realtime shape: {"type":"function","name":"..."}
             name = raw["name"].strip() or None
         if not name:
             raise ValueError("session.tool_choice function name is required")
@@ -253,10 +247,11 @@ def map_session_update_to_flat_config(
     """Map a Realtime ``session.update`` payload to flat session-config keys.
 
     OpenAI top-level fields (``instructions``, ``voice``, ``temperature``, …) map onto
-    the cascaded pipeline. ``session.nvidia`` holds catalog fields with no OpenAI
-    equivalent. OpenAI ``model`` is ignored. ``tools`` become ``client_tools``:
-    client-executed functions offered to the LLM alongside the catalog tools
-    that follow ``prompt.id`` / ``prompt_key``.
+    the cascaded pipeline. ``session.nvidia`` accepts catalog fields with no
+    OpenAI equivalent. Service endpoints and function IDs come from the server
+    catalog to prevent client-directed requests to arbitrary hosts. The gateway
+    ignores OpenAI ``model`` and maps ``tools`` to client-executed functions
+    offered alongside the catalog tools selected by ``prompt.id`` or ``prompt_key``.
     """
     if not isinstance(session_patch, dict):
         raise ValueError("session must be a JSON object")
@@ -346,7 +341,10 @@ def map_session_update_to_flat_config(
 
 def nvidia_public_view(nvidia: dict[str, Any]) -> dict[str, Any]:
     """Return a client-safe ``session.nvidia`` object (no internal service endpoints)."""
-    return {key: value for key, value in nvidia.items() if key in _NVIDIA_PUBLIC_KEYS}
+    public = {key: value for key, value in nvidia.items() if key in _NVIDIA_PUBLIC_KEYS}
+    if not public.get("reasoning_events"):
+        public.pop("reasoning_events", None)
+    return public
 
 
 def unnamed_slot_ids(services: Collection[str]) -> dict[str, str]:
@@ -390,7 +388,7 @@ class RealtimeSession:
         self.flat_config: dict[str, Any] = {"pipeline_mode": default_pipeline_mode}
 
     def public_session(self) -> dict[str, Any]:
-        """Return the session object embedded in created/updated events."""
+        """Return the session view with server-generated tool names and public settings."""
         return copy.deepcopy(self.view)
 
     def apply_update(
@@ -478,11 +476,10 @@ class RealtimeSession:
         return self.public_session()
 
 
-# Post-handoff live keys only; unchanged agent fields may be echoed by clients.
 _LIVE_SESSION_KEYS = frozenset(
     {
         "type",
-        "model",  # ignored no-op (same as connect)
+        "model",
         "voice",
         "turn_detection",
         "input_audio_transcription",
@@ -505,7 +502,7 @@ def _jsonish_equal(left: Any, right: Any) -> bool:
 
 
 def live_session_patch(session_patch: dict[str, Any]) -> dict[str, Any]:
-    """Return only the subset of a session patch that can take effect live."""
+    """Return live settings from a patch. A model echo leaves the active model in place."""
     out: dict[str, Any] = {}
     for key in session_patch:
         if key in _LIVE_SESSION_KEYS and key not in {"audio", "model", "turn_detection"}:
@@ -543,7 +540,7 @@ def unsupported_live_session_fields(
 
     When ``current`` is omitted, any non-live key is treated as unsupported
     (strict mode for unit tests). With ``current``, identical re-sends of the
-    active session are allowed; only differing non-live values are returned.
+    active session are allowed. Compare echoed tool schemas after normalization.
     """
     bad: list[str] = []
     current = current or {}
@@ -571,18 +568,18 @@ def unsupported_live_session_fields(
                 bad.append("nvidia")
                 continue
             cur_n = dict(current.get("nvidia") or {})
+            if current:
+                cur_n.setdefault("reasoning_events", False)
             for nkey, nval in value.items():
-                if nkey not in _NVIDIA_SESSION_KEYS:
+                if nkey not in _NVIDIA_SESSION_KEYS and nkey != "reasoning_events":
                     continue
                 if nkey not in cur_n or not _jsonish_equal(nval, cur_n[nkey]):
                     bad.append(f"nvidia.{nkey}")
             continue
         if key not in current:
-            # Newly introduced non-live field after handoff — reject (do not silent-drop).
             bad.append(key)
             continue
         if key == "tools":
-            # Compare normalized tools so a client echo of its own schemas matches.
             try:
                 if not _jsonish_equal(normalize_client_tools(value), normalize_client_tools(current[key])):
                     bad.append(key)
@@ -613,7 +610,6 @@ def unsupported_live_session_fields(
                 if key not in _LIVE_AUDIO_OUTPUT_KEYS:
                     bad.append(f"audio.output.{key}")
 
-    # Deduplicate while preserving order.
     seen: set[str] = set()
     ordered: list[str] = []
     for item in bad:

@@ -16,8 +16,8 @@ from pipecat.processors.aggregators.llm_response_universal import LLMUserAggrega
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.nvidia.llm import NvidiaLLMSettings
 
-import nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm as streaming_llm
-from nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm import (
+import nemotron_voice_agent.pipecat.runtime.gateways.realtime.nvidia_streaming_llm as streaming_llm
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.nvidia_streaming_llm import (
     NvidiaStreamingLLMService,
     StreamingLLMInputFrame,
     StreamingLLMUserAggregator,

@@ -10,7 +10,7 @@ import contextvars
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -53,6 +53,7 @@ from nemotron_voice_agent.pipecat.shared.json_stream import JsonStringFieldStrea
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
+    from pipecat.services.nvidia.llm import NvidiaLLMSettings
 
     from nemotron_voice_agent.core.fbl_prompts import PromptSet
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
@@ -713,16 +714,21 @@ class TalkerChat(DecisionReplyMixin, NvidiaLLMService):
 
     @classmethod
     def from_config(
-        cls, endpoint: ModelEndpoint, reliability: ReliabilityConfig, response_format: RoutingFormat
+        cls,
+        endpoint: ModelEndpoint,
+        reliability: ReliabilityConfig,
+        response_format: RoutingFormat,
+        *,
+        configure_settings: Callable[[NvidiaLLMSettings], None] | None = None,
     ) -> TalkerChat:
         """Return the talker on a services entry's model endpoint, with the frontend's reliability settings."""
-        extra = dict(endpoint.extra_params)
         settings = cls.Settings(
             model=endpoint.model,
             temperature=0.0,
-            # The entry's own sampling and reasoning settings win.
-            extra=extra,
+            extra=dict(endpoint.extra_params),
         )
+        if configure_settings is not None:
+            configure_settings(settings)
         return cls(
             reliability=reliability,
             response_format=response_format,

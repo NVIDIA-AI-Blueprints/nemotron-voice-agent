@@ -41,7 +41,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services 
     build_stt,
     build_tts,
 )
-from nemotron_voice_agent.pipecat.shared.batched_stt import ResettableNvidiaSTTService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.nemotron_speech_text_filter import nemotron_speech_markdown_text_transform
 
 MAGPIE = {"server": "magpie-tts:50051", "synthesis_mode": "per_sentence"}

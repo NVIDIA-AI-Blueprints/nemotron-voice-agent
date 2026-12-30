@@ -17,7 +17,10 @@ from nemotron_voice_agent.livekit.shared.services import SwitchableTTS, api_key
 def create_services(
     config: AgentConfig, *, detector: RealtimeVAD | None = None
 ) -> tuple[AgentSession, RealtimeChatModel, SwitchableTTS]:
-    """Use the NVIDIA ASR and TTS with independent LiveKit chat streaming."""
+    """Use NVIDIA ASR and TTS with independent LiveKit chat streaming.
+
+    Advertise manual flush so LiveKit uses the flush sentinels supported by NVIDIA ASR.
+    """
     hosted_asr = config.slot_hosted("asr")
     speech_to_text = RealtimeNvidiaSTT(
         model=config.asr_model,
@@ -30,7 +33,6 @@ def create_services(
         api_key=api_key(config, "asr"),
         endpointing=nvidia.EndpointingConfig(mode="low_latency") if hosted_asr else None,
     )
-    # The NVIDIA plugin handles flush sentinels but does not advertise manual flush.
     speech_to_text.capabilities.manual_flush = True
     text_to_speech = RealtimeNvidiaTTS(
         voice=config.tts_voice,

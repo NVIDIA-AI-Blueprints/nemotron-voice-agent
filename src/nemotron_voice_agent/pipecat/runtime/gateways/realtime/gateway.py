@@ -15,6 +15,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from loguru import logger
 
 from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError, parse_client_event
+from nemotron_voice_agent.core.realtime.settings import parse_reasoning_events
 from nemotron_voice_agent.core.realtime.websocket import receive_client_message
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.events import (
     CLIENT_SESSION_UPDATE,
@@ -39,7 +40,6 @@ StartBotFn = Callable[[WebSocket, dict[str, Any], dict[str, Any]], Awaitable[Non
 ResolveSessionPromptFn = Callable[[dict[str, Any]], tuple[str | None, list[str]]]
 ClientToolsValidationFn = Callable[[dict[str, Any]], None]
 
-# Pre-handoff: disconnect idle / abusive clients before session.update succeeds.
 _DEFAULT_SESSION_UPDATE_TIMEOUT_SECS = 60
 _DEFAULT_MAX_REJECTED_EVENTS = 32
 
@@ -47,7 +47,7 @@ _DEFAULT_MAX_REJECTED_EVENTS = 32
 def _select_realtime_subprotocol(websocket: WebSocket) -> str | None:
     """Echo a negotiated ``Sec-WebSocket-Protocol`` so browser clients can connect.
 
-    Prefer ``realtime`` when offered; otherwise echo the first non-meta token.
+    Prefer ``realtime`` when offered. Exclude offered authentication and Beta tokens.
     """
     protocols = websocket.headers.get("sec-websocket-protocol") or ""
     parts = [p.strip() for p in protocols.split(",") if p.strip()]
@@ -58,7 +58,6 @@ def _select_realtime_subprotocol(websocket: WebSocket) -> str | None:
     for part in parts:
         if not part.startswith("openai-insecure-api-key.") and not part.startswith("openai-beta."):
             return part
-    # Never negotiate an API-key / beta token as the subprotocol (would echo secrets).
     return None
 
 
@@ -80,14 +79,10 @@ async def handle_realtime_websocket(
 ) -> None:
     """Accept a Realtime WebSocket, configure session, then hand off to a pipeline.
 
-    Pre-handoff: only ``session.update`` is accepted (plus errors for anything else).
-    After a successful update + readiness check, ``start_bot`` owns the socket
-    (RealtimeFrameSerializer handles audio events).
-
-    Readiness failures emit ``error`` and **keep the WebSocket open** so the client
-    can fix config and retry ``session.update``.
+    During setup, accept ``session.update`` and bound idle time and retries.
+    Readiness failures emit ``error`` and allow the client to retry the update.
+    After a successful update and readiness check, ``start_bot`` owns the socket.
     """
-    # Browser clients negotiate Sec-WebSocket-Protocol; echo or the handshake fails.
     subprotocol = _select_realtime_subprotocol(websocket)
     if subprotocol:
         await websocket.accept(subprotocol=subprotocol)
@@ -171,10 +166,7 @@ async def handle_realtime_websocket(
                     fallback_example_key=fallback_example_key,
                 )
                 if started:
-                    # Bot owns the WebSocket receive loop now.
                     return
-                # Valid session.update that failed sanitize/readiness: keep open for
-                # retry, but bound failed handoff attempts.
                 failed_updates += 1
                 if failed_updates >= max_rejected:
                     logger.info(
@@ -215,7 +207,11 @@ async def _handle_session_update(
     resolve_session_prompt: ResolveSessionPromptFn | None = None,
     validate_client_tools: ClientToolsValidationFn | None = None,
 ) -> bool:
-    """Validate then apply session.update. Return True if the pipeline was started."""
+    """Validate a session update and report whether the pipeline started.
+
+    Client tool sessions accept ``auto`` or ``none`` so the model can answer
+    after a tool result. Run cold voice catalog resolution off the event loop.
+    """
     client_event_id = message.get("event_id")
     echo_id = client_event_id if isinstance(client_event_id, str) else None
     session_patch = message.get("session")
@@ -233,6 +229,7 @@ async def _handle_session_update(
 
     prompt_warning = None
     try:
+        reasoning_events = parse_reasoning_events(session_patch)
         flat = map_session_update_to_flat_config(
             session_patch,
             default_pipeline_mode=session.default_pipeline_mode,
@@ -247,18 +244,19 @@ async def _handle_session_update(
             sanitized["temperature"] = flat["temperature"]
         if "max_tokens" in flat:
             sanitized["max_tokens"] = flat["max_tokens"]
+        if reasoning_events:
+            sanitized["reasoning_events"] = True
         if "parallel_tool_calls" in merged:
             sanitized["parallel_tool_calls"] = merged["parallel_tool_calls"]
         if resolve_session_prompt is not None:
-            selected_prompt = sanitized.get("prompt_key")
             prompt_key, server_tools = resolve_session_prompt(sanitized)
             sanitized["server_tools"] = server_tools
             if prompt_key is not None:
                 sanitized["prompt_key"] = prompt_key
                 prompt_param = _requested_prompt_param(session_patch)
-                if prompt_param and selected_prompt == flat.get("prompt_key") and selected_prompt != prompt_key:
+                if prompt_param and flat.get("prompt_key") != prompt_key:
                     prompt_warning = error_event(
-                        f"Unknown prompt ID. Using the default prompt '{prompt_key}'.",
+                        f"Requested prompt is unavailable. Using the default prompt '{prompt_key}'.",
                         code="unknown_prompt_id",
                         event_id=echo_id,
                         param=prompt_param,
@@ -281,7 +279,6 @@ async def _handle_session_update(
                 raise ValueError(f"session.tools: names conflict with server tools: {', '.join(conflicts)}")
             tool_choice = sanitized.get("tool_choice")
             if tool_choice == "required" or isinstance(tool_choice, dict):
-                # Every reply, including the one after the output, would have to call a tool.
                 raise ValueError("session.tool_choice must be 'auto' or 'none' when session.tools is set")
 
     except RealtimeProtocolError as exc:
@@ -308,7 +305,6 @@ async def _handle_session_update(
         return False
 
     try:
-        # A cold catalog fetch can block, and unknown voices use the catalog default.
         routing_changed = tts_routing_changed(session.flat_config, sanitized)
         resolved_voice = await asyncio.to_thread(
             resolve_realtime_tts_voice,

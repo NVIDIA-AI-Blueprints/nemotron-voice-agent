@@ -171,6 +171,7 @@ class RealtimeNvidiaSpeechStream(nvidia_stt.SpeechStream):
         attempt: nvidia_stt._RecognitionAttempt,
         start_replay: Callable[[list[bytes], float], nvidia_stt._RecognitionAttempt],
     ) -> None:
+        """Drain a segment and prevent retries from replaying a retired commit."""
         receipt, self._input_ch.received = self._input_ch.received, None
         self._draining_receipt = receipt
         self._draining_attempt = attempt
@@ -188,7 +189,6 @@ class RealtimeNvidiaSpeechStream(nvidia_stt.SpeechStream):
             self._event_ch.send_nowait(
                 _CommitBoundary(type=stt.SpeechEventType.END_OF_SPEECH, receipt=receipt, drained=drained)
             )
-            # A connection retry must not replay a retired segment across its consumed flush marker.
             if receipt is not None and not receipt.pending() and self._attempt is self._draining_attempt:
                 self._attempt = None
             self._draining_receipt = None

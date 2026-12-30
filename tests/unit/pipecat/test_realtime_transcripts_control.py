@@ -403,6 +403,37 @@ class ObserverTranscriptTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(transcripts, [(commits[1], "Second"), (commits[0], "First")])
 
+    async def test_clear_during_commit_write_keeps_a_known_final_transcript(self) -> None:
+        writing = asyncio.Event()
+        release = asyncio.Event()
+        events: list[dict[str, Any]] = []
+
+        async def emit(event):
+            if event["type"] == "input_audio_buffer.committed":
+                writing.set()
+                await release.wait()
+            events.append(event)
+
+        observer = RealtimeLifecycleObserver(emit=emit, conversation=ConversationState())
+        await observer._handle_frame(UserStartedSpeakingFrame())
+        await observer._handle_frame(TranscriptionFrame(text="Already finalized", user_id="user", timestamp=""))
+        stop = asyncio.create_task(observer._handle_frame(UserStoppedSpeakingFrame()))
+        try:
+            await asyncio.wait_for(writing.wait(), 3)
+            await observer.on_input_cleared()
+        finally:
+            release.set()
+            await asyncio.wait_for(stop, 3)
+
+        [commit] = [event for event in events if event["type"] == "input_audio_buffer.committed"]
+        [item] = [event["item"] for event in events if event["type"] == "conversation.item.created"]
+        self.assertEqual(item["content"][0]["transcript"], "Already finalized")
+        terminals = [event for event in events if "input_audio_transcription" in event["type"]]
+        self.assertEqual(
+            [(event["type"], event["item_id"], event.get("transcript")) for event in terminals],
+            [("conversation.item.input_audio_transcription.completed", commit["item_id"], "Already finalized")],
+        )
+
     async def test_clear_keeps_native_model_transcripts_bound_to_their_committed_items(self) -> None:
         emit = AsyncMock()
         observer = RealtimeLifecycleObserver(
@@ -1129,6 +1160,78 @@ class SerializerControlTests(unittest.IsolatedAsyncioTestCase):
             "conversation_already_has_active_response",
         )
 
+    async def test_response_create_rejects_when_a_queued_voice_turn_wins_the_response_slot(self) -> None:
+        """A client reservation may lose while both turns wait to announce a response."""
+        serializer = RealtimeFrameSerializer()
+        emit = AsyncMock()
+        serializer.set_emit(emit)
+        state = serializer.conversation
+        state.open_client_text()
+        voice_started = asyncio.Event()
+        client_started = asyncio.Event()
+
+        async def start_voice_turn():
+            voice_started.set()
+            return await serializer.admit_tool_turn(False)
+
+        async def create_response():
+            client_started.set()
+            return await serializer.deserialize('{"type":"response.create","event_id":"overlap"}')
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks, state.announcement_lock:
+            voice = tasks.create_task(start_voice_turn())
+            await voice_started.wait()
+            client = tasks.create_task(create_response())
+            await client_started.wait()
+            self.assertTrue(state.response_requested)
+
+        admitted, response_id = voice.result()
+        self.assertTrue(admitted)
+        self.assertIsNone(client.result())
+        created, rejection = [call.args[0] for call in emit.await_args_list]
+        self.assertEqual((created["type"], created["response"]["id"]), ("response.created", response_id))
+        self.assertEqual(rejection["type"], "error")
+        self.assertEqual(rejection["error"]["code"], "conversation_already_has_active_response")
+        self.assertEqual(rejection["error"]["event_id"], "overlap")
+        self.assertEqual(state.response_id, response_id)
+        self.assertEqual(state.response_status, "in_progress")
+
+        await finish_response(state, emit, status="completed")
+        retry = await serializer.deserialize('{"type":"response.create"}')
+        self.assertIsInstance(retry, LLMRunFrame)
+        self.assertNotEqual(state.response_id, response_id)
+
+    async def test_queued_voice_turn_yields_to_client_response_creation(self) -> None:
+        """A fresh voice turn cannot enter the provider under an existing client response ID."""
+        serializer = RealtimeFrameSerializer()
+        emit = AsyncMock()
+        serializer.set_emit(emit)
+        state = serializer.conversation
+        state.open_client_text()
+        client_started = asyncio.Event()
+        voice_started = asyncio.Event()
+
+        async def create_response():
+            client_started.set()
+            return await serializer.deserialize('{"type":"response.create"}')
+
+        async def start_voice_turn():
+            voice_started.set()
+            return await serializer.admit_tool_turn(False)
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks, state.announcement_lock:
+            client = tasks.create_task(create_response())
+            await client_started.wait()
+            self.assertTrue(state.response_requested)
+            voice = tasks.create_task(start_voice_turn())
+            await voice_started.wait()
+
+        self.assertIsInstance(client.result(), LLMRunFrame)
+        self.assertEqual(voice.result(), (False, None))
+        (created,) = [call.args[0] for call in emit.await_args_list]
+        self.assertEqual((created["type"], created["response"]["id"]), ("response.created", state.response_id))
+        self.assertEqual(await serializer.admit_tool_turn(False, state.response_id), (True, state.response_id))
+
     async def test_response_create_nonempty_override_rejected(self) -> None:
         emitted: list[dict[str, Any]] = []
 
@@ -1235,6 +1338,38 @@ class SerializerControlTests(unittest.IsolatedAsyncioTestCase):
         ser.conversation.open_client_text()
         run = await ser.deserialize(json.dumps({"type": "response.create"}))
         self.assertIsInstance(run, LLMRunFrame)
+
+    async def test_seed_history_respects_welcome_gate_and_preserves_the_active_response(self) -> None:
+        serializer = RealtimeFrameSerializer()
+        emit = AsyncMock()
+        serializer.set_emit(emit)
+        serializer.input_generation.model_transcribes_committed_audio = True
+        command = {"type": "conversation.item.create", "event_id": "seed-before-welcome"}
+        seeds = (
+            {"id": "earlier-assistant", "role": "assistant", "content": [{"type": "input_text", "text": "Hello."}]},
+            {
+                "id": "earlier-user",
+                "role": "user",
+                "content": [{"type": "input_audio", "audio": base64.b64encode(b"\x04\x08" * 480).decode()}],
+            },
+        )
+        for seed in seeds:
+            self.assertIsNone(
+                await serializer.deserialize(json.dumps({**command, "item": {"type": "message", **seed}}))
+            )
+            error = emit.await_args.args[0]["error"]
+            self.assertEqual((error["code"], error["event_id"]), ("item_rejected_pre_intro", "seed-before-welcome"))
+            self.assertNotIn(seed["id"], serializer.conversation.item_ids)
+
+        serializer.conversation.open_client_text()
+        active_response, _ = serializer.conversation.begin_response()
+        for seed in seeds:
+            frame = await serializer.deserialize(json.dumps({**command, "item": {"type": "message", **seed}}))
+            self.assertIsInstance(frame, LLMMessagesAppendFrame)
+            self.assertFalse(frame.run_llm)
+            self.assertIn(seed["id"], serializer.conversation.item_ids)
+        self.assertEqual(serializer.conversation.response_id, active_response)
+        self.assertEqual(serializer.conversation.response_status, "in_progress")
 
     async def test_finish_does_not_reset_newer_response(self) -> None:
         from nemotron_voice_agent.pipecat.runtime.gateways.realtime.lifecycle import finish_response
@@ -1374,6 +1509,35 @@ class SerializerControlTests(unittest.IsolatedAsyncioTestCase):
         await ser.deserialize(json.dumps({"type": "session.update", "session": {"model": "ignored-client-model"}}))
         session = emit.await_args.args[0]["session"]
         self.assertEqual(session["model"], "nvidia/nemotron-voice-agent")
+
+    async def test_response_create_reports_a_voice_response_started_during_tool_output_wait(self) -> None:
+        ser = RealtimeFrameSerializer()
+        emit = AsyncMock()
+        ser.set_emit(emit)
+        ser.conversation.open_client_text()
+        tools = MagicMock()
+        tools.calls_missing_output.return_value = []
+        tools.outputs_applied.return_value = False
+
+        async def apply_outputs_and_start_voice_response(*, timeout: float) -> None:
+            self.assertGreater(timeout, 0)
+            tools.outputs_applied.return_value = True
+            admitted, _ = await ser.admit_tool_turn(False)
+            self.assertTrue(admitted)
+
+        tools.wait_outputs_applied = AsyncMock(side_effect=apply_outputs_and_start_voice_response)
+        ser.set_client_tools(tools)
+
+        frame = await ser.deserialize(json.dumps({"type": "response.create", "event_id": "resume-1"}))
+
+        self.assertIsNone(frame)
+        events = [call.args[0] for call in emit.await_args_list]
+        self.assertEqual([event["type"] for event in events], ["response.created", "error"])
+        created, rejected = events
+        self.assertEqual(rejected["error"]["code"], "conversation_already_has_active_response")
+        self.assertEqual(rejected["error"]["event_id"], "resume-1")
+        self.assertEqual(ser.conversation.response_id, created["response"]["id"])
+        self.assertEqual(ser.conversation.response_status, "in_progress")
 
     async def test_unavailable_client_tool_context_emits_error_before_disconnect(self) -> None:
         emitted = []

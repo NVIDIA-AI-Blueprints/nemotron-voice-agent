@@ -52,7 +52,8 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import create_transport
 from tests.unit.pipecat import frontend_helpers
 from tests.unit.pipecat.cascade_helpers import FakeSTT, chat_adapters, transcript_turns
 from tests.unit.pipecat.core_helpers import chunk, tool_fragment
-from tests.unit.realtime_sdk import realtime_sdk_connection, receive_until
+from tests.unit.realtime_provider_fixtures import ProviderTurn, provider_app, sse_chunk
+from tests.unit.realtime_sdk import loopback_server, realtime_sdk_connection, receive_until
 
 PROMPTS_FILE = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
 
@@ -349,7 +350,7 @@ class RealtimeGreetingTests(BotCase):
 
 class RealtimeBotTests(BotCase):
     @asynccontextmanager
-    async def realtime_connection(self):
+    async def realtime_connection(self, *, session_fields=None):
         self.welcome = False
         registry = server.examples_registry
         example = "frontend-backend-live"
@@ -360,6 +361,7 @@ class RealtimeBotTests(BotCase):
             patch.object(pipeline, "create_transport", create_transport),
             patch.object(pipeline, "build_tts", return_value=tts),
             patch.object(server, "_ensure_services_ready_for_connection", AsyncMock()),
+            patch.object(server, "_probe_status", return_value="ready"),
             patch(
                 "nemotron_voice_agent.pipecat.runtime.gateways.realtime.gateway.resolve_realtime_tts_voice",
                 return_value=None,
@@ -367,8 +369,11 @@ class RealtimeBotTests(BotCase):
         ):
             async with realtime_sdk_connection(server.create_app(realtime_only=True)) as connection:
                 await receive_until(connection, "session.created")
-                await connection.session.update(session={"type": "realtime"})
-                await receive_until(connection, "session.updated")
+                fields = session_fields or {}
+                await connection.session.update(session={"type": "realtime", **fields})
+                updated = (await receive_until(connection, "session.updated", raw=True))[-1]["session"]
+                for field in fields.keys() & {"temperature", "max_output_tokens"}:
+                    self.assertEqual(updated[field], fields[field])
                 yield connection
 
     @staticmethod
@@ -378,6 +383,65 @@ class RealtimeBotTests(BotCase):
         )
         await connection.response.create()
         return (await receive_until(connection, "response.created"))[-1]["response"]["id"]
+
+    async def test_realtime_generation_settings_reach_the_native_talker(self):
+        reply = "The cafe is open."
+        decision = sse_chunk({"content": json.dumps({"action": "speak", "speech": reply})})
+        extras = {
+            "temperature": 0.1,
+            "max_tokens": 200,
+            "max_completion_tokens": 300,
+            "extra_body": {
+                "temperature": 0.45,
+                "max_tokens": 400,
+                "max_completion_tokens": 500,
+                "provider_fixture": "kept",
+            },
+        }
+        create_client = TalkerChat.create_client
+        for fields, expected in (
+            ({}, (0.45, 400, 500)),
+            ({"max_output_tokens": "inf"}, (0.45, 400, 500)),
+            ({"temperature": 0.0, "max_output_tokens": 29}, (0.0, 29, None)),
+        ):
+            with self.subTest(fields=fields):
+                self.stt = FakeSTT()
+                provider, requests = provider_app(ProviderTurn((decision, sse_chunk({}, "stop"))))
+                async with loopback_server(provider) as port:
+
+                    def redirect(service, api_key=None, base_url=None, **kwargs):
+                        return create_client(service, api_key=api_key, base_url=f"http://127.0.0.1:{port}/v1", **kwargs)
+
+                    session_fields = {**fields, "nvidia": {"extra_params": json.dumps(extras)}}
+                    with (
+                        patch.dict(pipeline.LLM_SERVICES, {"json": TalkerChat}),
+                        patch.object(TalkerChat, "create_client", redirect),
+                    ):
+                        async with self.realtime_connection(session_fields=session_fields) as connection:
+                            if "temperature" in fields:
+                                await connection.send(
+                                    {
+                                        "type": "session.update",
+                                        "event_id": "change-generation",
+                                        "session": {"temperature": 0.9, "max_output_tokens": 99},
+                                    }
+                                )
+                                [event] = await receive_until(connection, "error", raw=True)
+                                self.assertEqual(event["error"]["code"], "unsupported_live_session_update")
+                                self.assertEqual(event["error"]["event_id"], "change-generation")
+
+                            response_id = await self.start_response(connection, "When is the cafe open?")
+                            response = (await receive_until(connection, "response.done"))[-1]["response"]
+                            self.assertEqual((response["id"], response["status"]), (response_id, "completed"))
+                            self.assertEqual(response["output"][0]["content"][0]["transcript"], reply)
+
+                [request] = requests
+                self.assertEqual(
+                    (request["temperature"], request["max_tokens"], request.get("max_completion_tokens")), expected
+                )
+                self.assertEqual(request["provider_fixture"], "kept")
+                if "temperature" in fields:
+                    self.assertNotIn("max_completion_tokens", request)
 
     async def test_input_clear_discards_buffered_speech_and_releases_the_floor(self):
         discarded = TranscriptionFrame(text="Strawberry cactus", user_id="caller", timestamp="0", finalized=True)

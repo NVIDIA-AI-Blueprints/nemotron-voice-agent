@@ -46,6 +46,7 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import TurnAdmission
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.native_terminal import NativeRealtimeTerminal
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import apply_realtime_generation_settings
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_float, parse_env_int
 from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
@@ -512,6 +513,7 @@ class SpeakerVisionAgent(PipelineWorker):
         base_url: str,
         model_id: str,
         extra_params: dict[str, Any] | None = None,
+        realtime_session_view: dict[str, Any] | None = None,
         media_analysis_prompt_handler: Callable[[str, str, str, str], Awaitable[None]] | None = None,
         uploaded_attachment_available: Callable[[], bool] | None = None,
         attachment_pending: Callable[[], bool] | None = None,
@@ -527,17 +529,19 @@ class SpeakerVisionAgent(PipelineWorker):
         voice_emotion_provider: Callable[[], str | None] | None = None,
     ) -> None:
         """Initialize the bus-bridged Speaker agent with reasoning disabled for low latency."""
+        settings = NvidiaLLMSettings(
+            model=model_id,
+            max_tokens=parse_env_int("SPEAKER_MAX_TOKENS", 2048, min_value=64),
+            temperature=parse_env_float("SPEAKER_TEMPERATURE", 0.7, min_value=0.0),
+            top_p=parse_env_float("SPEAKER_TOP_P", 0.95, min_value=0.0),
+            extra=with_thinking(extra_params, False),
+        )
+        apply_realtime_generation_settings(settings, realtime_session_view)
         speaker_llm = SubagentsSpeakerVisionService(
             api_key=api_key,
             admit_turn=admit_turn,
             base_url=base_url,
-            settings=NvidiaLLMSettings(
-                model=model_id,
-                max_tokens=parse_env_int("SPEAKER_MAX_TOKENS", 2048, min_value=64),
-                temperature=parse_env_float("SPEAKER_TEMPERATURE", 0.7, min_value=0.0),
-                top_p=parse_env_float("SPEAKER_TOP_P", 0.95, min_value=0.0),
-                extra=with_thinking(extra_params, False),
-            ),
+            settings=settings,
             media_analysis_prompt_handler=media_analysis_prompt_handler,
             uploaded_attachment_available=uploaded_attachment_available,
             attachment_pending=attachment_pending,

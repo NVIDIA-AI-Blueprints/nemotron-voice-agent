@@ -11,16 +11,26 @@ import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from pipecat.frames.frames import ErrorFrame, STTMetadataFrame, STTUpdateSettingsFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InputAudioRawFrame,
+    STTMetadataFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+    VADUserStoppedSpeakingFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language
 
 import nemotron_voice_agent.pipecat.shared.nvidia_transcribe_stt as transcribe_module
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
+    ASR_SEGMENT_END,
     RealtimeInputClearFrame,
     RealtimeInputGeneration,
+    input_clock,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transcribe_stt import RealtimeNvidiaTranscribeSTTService
 
 
 class TestNvidiaTranscribeSTTService(unittest.IsolatedAsyncioTestCase):
@@ -146,15 +156,16 @@ class TestNvidiaTranscribeSTTService(unittest.IsolatedAsyncioTestCase):
         self.client.close.assert_awaited_once()
 
     async def test_realtime_clear_discards_queued_asr_segments_and_cancels_its_request(self):
-        service = self.service
+        service = RealtimeNvidiaTranscribeSTTService(base_url="http://nim.test/v1")
+        self.addAsyncCleanup(service.cleanup)
         service._speech_buffer.start()
         service._speech_buffer.append(b"\x01\x02" * 320)
         service._segment_queue = asyncio.Queue()
         await service._segment_queue.put((self.audio, 1))
         old_task = asyncio.create_task(asyncio.Event().wait())
         service._segment_task = old_task
-        clock = RealtimeInputGeneration(current=1)
-        clear = clock.stamp(RealtimeInputClearFrame(clock))
+        clock = RealtimeInputGeneration()
+        audio = clock.stamp(InputAudioRawFrame(audio=b"\x01\x02", sample_rate=16000, num_channels=1))
 
         async def cancel(task):
             task.cancel()
@@ -164,13 +175,28 @@ class TestNvidiaTranscribeSTTService(unittest.IsolatedAsyncioTestCase):
             patch.object(service, "cancel_task", side_effect=cancel),
             patch.object(service, "create_task", side_effect=asyncio.create_task),
             patch.object(SegmentedSTTService, "process_frame", new_callable=AsyncMock),
+            patch.object(transcribe_module.NvidiaTranscribeSTTService, "push_frame", new_callable=AsyncMock) as push,
         ):
-            await service.process_frame(clear, FrameDirection.DOWNSTREAM)
             try:
+                await service.process_frame(audio, FrameDirection.DOWNSTREAM)
+                clock.current += 1
+                await service.push_frame(TranscriptionFrame("Old words.", "user", "0"))
+                push.assert_not_awaited()
+
+                clear = clock.stamp(RealtimeInputClearFrame(clock))
+                await service.process_frame(clear, FrameDirection.DOWNSTREAM)
                 self.assertTrue(old_task.cancelled())
                 self.assertIsNot(service._segment_task, old_task)
                 self.assertTrue(service._segment_queue.empty())
                 self.assertFalse(service._speech_buffer.stop())
+
+                stop = VADUserStoppedSpeakingFrame()
+                await service.process_frame(clock.stamp(stop), FrameDirection.DOWNSTREAM)
+                fresh = TranscriptionFrame("Fresh words.", "user", "1")
+                await service.push_frame(fresh)
+                push.assert_awaited_once_with(fresh, FrameDirection.DOWNSTREAM)
+                self.assertIs(input_clock(fresh), clock)
+                self.assertEqual(fresh.metadata[ASR_SEGMENT_END], stop.id)
             finally:
                 await service._cancel_segment_task()
 

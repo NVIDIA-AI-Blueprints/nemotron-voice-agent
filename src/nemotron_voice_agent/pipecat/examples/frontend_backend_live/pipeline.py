@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from dotenv import load_dotenv
@@ -51,6 +52,8 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns imp
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.prompt_layout import backend_layout, frontend_layout
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import LLM_SERVICES, RESPONSE_FORMATS
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import apply_realtime_generation_settings
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
     bind_realtime_synthesis,
     bind_realtime_user_input,
@@ -62,7 +65,6 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     resolve_prompt,
 )
 from nemotron_voice_agent.pipecat.shared.audio_recorder import create_audio_recorder
-from nemotron_voice_agent.pipecat.shared.batched_stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     build_pipeline_params,
     create_transport,
@@ -183,7 +185,12 @@ async def bot(runner_args: RunnerArguments) -> None:
         service=ResettableNvidiaSTTService if deferred_speech is not None else None,
     )
     tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel == "cafe")
-    talker_service = talker.from_config(frontend_endpoint, cascade.reliability, response_format)
+    talker_service = talker.from_config(
+        frontend_endpoint,
+        cascade.reliability,
+        response_format,
+        configure_settings=partial(apply_realtime_generation_settings, session_view=body.get("realtime_session_view")),
+    )
     if deferred_speech is not None:
         talker_service.bind_frame_scope(deferred_speech)
         bind_realtime_synthesis(transport, tts)

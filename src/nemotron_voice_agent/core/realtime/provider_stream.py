@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +39,7 @@ class ProviderDeadlines:
 
 
 DEFAULT_PROVIDER_DEADLINES = ProviderDeadlines()
+ReasoningSummarySink = Callable[[str, str | None], Awaitable[None]]
 _TOOL_TERMINALS = frozenset({"tool_calls", "function_call"})
 _TERMINAL_REASONS = _TOOL_TERMINALS | {"stop", "length", "content_filter"}
 _INCOMPLETE_STREAM = "provider_stream_incomplete"
@@ -54,20 +56,17 @@ class RealtimeProviderClient(AsyncOpenAI):
 
     def _process_response_data(self, *, data: object, cast_to: type, response: Any) -> Any:
         malformed_usage = False
-        if (
-            cast_to is ChatCompletionChunk
-            and isinstance(data, dict)
-            and isinstance(choices := data.get("choices"), list)
-        ):
-            if not choices and (usage := data.get("usage")) is not None:
-                malformed_usage = not _valid_trailing_usage(usage)
-            for choice in choices:
-                if not isinstance(choice, dict) or not isinstance(delta := choice.get("delta"), dict):
-                    continue
-                if isinstance(calls := delta.get("tool_calls"), list):
-                    for call in calls:
-                        if isinstance(call, dict) and type(call.get("index")) is not int:
-                            call["index"] = -1
+        if cast_to is ChatCompletionChunk and isinstance(data, dict):
+            if (usage := data.get("usage")) is not None:
+                malformed_usage = not _valid_usage(usage)
+            if isinstance(choices := data.get("choices"), list):
+                for choice in choices:
+                    if not isinstance(choice, dict) or not isinstance(delta := choice.get("delta"), dict):
+                        continue
+                    if isinstance(calls := delta.get("tool_calls"), list):
+                        for call in calls:
+                            if isinstance(call, dict) and type(call.get("index")) is not int:
+                                call["index"] = -1
         result = super()._process_response_data(data=data, cast_to=cast_to, response=response)
         if malformed_usage and isinstance(result, ChatCompletionChunk):
             setattr(result, _MALFORMED_USAGE, True)
@@ -171,8 +170,6 @@ async def _bounded_chunks(
         except ProviderFailure as exc:
             if outcome.finish_reason is None or exc.code != "provider_timeout":
                 raise
-            # The explicit provider terminal is sufficient once the optional
-            # usage window expires. Validate its calls before replaying it.
             outcome.failure = None
             return
         yield chunk
@@ -188,6 +185,18 @@ def _has_output_progress(delta: ChoiceDelta) -> bool:
             for fragment in delta.tool_calls or ()
         )
     )
+
+
+def _displayable_summary(delta: ChoiceDelta) -> str | None:
+    """Use only the provider field designated for displayable summaries."""
+    summary = getattr(delta, "reasoning_summary", None)
+    if not isinstance(summary, str) or not summary:
+        return None
+    try:
+        summary.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return summary
 
 
 def _authorize_calls(
@@ -207,7 +216,7 @@ def _authorize_calls(
         raise ProviderFailure("provider_tool_policy_violation", "The model did not request a required tool.")
 
 
-def _valid_trailing_usage(usage: object) -> bool:
+def _valid_usage(usage: object) -> bool:
     """Check optional usage before a framework consumes the SDK's loose model."""
     if isinstance(usage, CompletionUsage):
         usage = usage.model_dump(warnings=False)
@@ -227,21 +236,26 @@ async def normalize_tool_stream(
     tool_choice: str | dict[str, Any] | None = None,
     parallel_tool_calls: bool | None = None,
     authorize_batch: Callable[[tuple[str, ...]], None] | None = None,
+    reasoning_summary: ReasoningSummarySink | None = None,
 ) -> AsyncIterator[ChatCompletionChunk]:
-    """Forward text and usage, then replay only finalized function calls."""
+    """Forward text, usage and optional summaries, then replay finalized function calls.
+
+    An explicit provider terminal still resolves the turn if the optional usage
+    window expires. The terminal's calls must pass validation before replay.
+    """
     calls: dict[int, _ToolFragments] = {}
     tool_chunk: ChatCompletionChunk | None = None
     terminal_chunk: ChatCompletionChunk | None = None
+    reasoning_id: str | None = None
     async with AsyncExitStack() as stack:
         close_stream = getattr(stream, "aclose", None) or getattr(stream, "close", None)
         if close_stream is not None:
             stack.push_async_callback(close_stream)
         async for chunk in _bounded_chunks(stream, outcome):
+            if chunk.usage is not None and (getattr(chunk, _MALFORMED_USAGE, False) or not _valid_usage(chunk.usage)):
+                chunk = chunk.model_copy(update={"usage": None})
             if terminal_chunk is not None:
-                if chunk.usage is not None and (
-                    chunk.choices != []
-                    or (not getattr(chunk, _MALFORMED_USAGE, False) and _valid_trailing_usage(chunk.usage))
-                ):
+                if chunk.usage is not None:
                     yield chunk.model_copy(update={"choices": []})
                 continue
             if not chunk.choices:
@@ -252,6 +266,12 @@ async def normalize_tool_stream(
             choice = chunk.choices[0]
             delta = choice.delta
             if delta is not None and _has_output_progress(delta):
+                outcome.advance_output()
+            if delta is not None and (summary := _displayable_summary(delta)) is not None:
+                if reasoning_summary is not None:
+                    if reasoning_id is None:
+                        reasoning_id = f"rsum_{uuid.uuid4().hex}"
+                    await reasoning_summary(reasoning_id, summary)
                 outcome.advance_output()
             if delta and (delta.content or "").strip():
                 outcome.saw_text = True
@@ -302,6 +322,8 @@ async def normalize_tool_stream(
         except ProviderFailure as exc:
             outcome.failure = exc
             raise
+    if reasoning_id is not None and reasoning_summary is not None:
+        await reasoning_summary(reasoning_id, None)
     if complete:
         assert tool_chunk is not None
         outcome.saw_tool = True

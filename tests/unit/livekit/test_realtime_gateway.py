@@ -30,6 +30,7 @@ from tests.unit.realtime_sdk import (
     assert_client_tool_round,
     assert_conversation_item_is_atomic,
     assert_playback_history_truncate,
+    assert_text_history_seeding,
     assert_transcription_selector_validation,
     loopback_server,
     realtime_raw_connection,
@@ -77,6 +78,19 @@ class LiveKitRealtimeGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_conversation_item_rejects_unsupported_placement_and_parts(self) -> None:
         async with realtime_sdk_connection(create_app(AsyncMock)) as connection:
             await assert_conversation_item_is_atomic(connection)
+
+    async def test_conversation_item_seeds_assistant_text(self) -> None:
+        model = ScriptedModel(scripted_deltas(llm.ChoiceDelta(content="Blue was your choice.")))
+        tts = ScriptedTTS()
+        native = AgentSession(tts=tts, turn_handling={"turn_detection": "manual"})
+        with patch(
+            "nemotron_voice_agent.livekit.runtime.realtime.adapter.create_services", return_value=(native, model, tts)
+        ):
+            async with realtime_sdk_connection(create_app()) as connection:
+                history = await assert_text_history_seeding(connection)
+
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual([item for item in _provider_history(model)[0] if item["role"] != "system"], history)
 
     async def test_transcription_selector_validation_before_and_after_setup(self) -> None:
         async with realtime_sdk_connection(create_app(AsyncMock)) as connection:
@@ -527,6 +541,17 @@ class LiveKitRealtimeGatewayTests(unittest.IsolatedAsyncioTestCase):
                 updated = (await receive_until(connection, "session.updated"))[-1]["session"]
                 self.assertEqual(updated["output_modalities"], ["text"])
                 self.assertIsNone(updated["audio"]["input"]["turn_detection"])
+                prior_text = "I am checking orders."
+                await connection.conversation.item.create(
+                    item={
+                        "id": "item_before_audio",
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": prior_text}],
+                    }
+                )
+                prior = await receive_until(connection, "conversation.item.done")
+                self.assertEqual([event["previous_item_id"] for event in prior], [None, None])
                 encoded = base64.b64encode(SCRIPTED_AUDIO).decode()
                 await connection.input_audio_buffer.append(audio=encoded)
                 await connection.input_audio_buffer.clear()
@@ -553,6 +578,7 @@ class LiveKitRealtimeGatewayTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 input_item_id = committed[0]["item_id"]
+                self.assertEqual([event["previous_item_id"] for event in committed[:3]], ["item_before_audio"] * 3)
                 self.assertEqual(committed[-1]["item_id"], input_item_id)
                 self.assertEqual(committed[-1]["transcript"], transcript)
                 self.assertEqual(committed[2]["item"]["id"], input_item_id)
@@ -571,5 +597,8 @@ class LiveKitRealtimeGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     response[-1]["response"]["output"][0]["content"], [{"type": "output_text", "text": answer}]
                 )
-                self.assertEqual(_provider_history(model), [[{"role": "user", "content": transcript}]])
+                self.assertEqual(
+                    _provider_history(model),
+                    [[{"role": "user", "content": prior_text}, {"role": "user", "content": transcript}]],
+                )
         self.assertTrue(model.closed)

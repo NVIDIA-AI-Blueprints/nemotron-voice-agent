@@ -28,6 +28,8 @@ from .services import create_services
 from .vad import RealtimeVAD
 
 if TYPE_CHECKING:
+    from livekit.agents.voice.audio_recognition import AudioRecognition
+
     from nemotron_voice_agent.core.realtime.settings import RealtimeSettings
 
 _FAILURE_NOTIFY_TIMEOUT = 5
@@ -178,6 +180,8 @@ class LiveKitRealtimeAdapter:
         self._input_clear_generation = generation
         self._vad_turn_open = False
         self._input.clear()
+        if self._commit_future is not None:
+            self._commit_future.cancel()
         try:
             async with self._commit_lock:
                 if not self._started or self._closed:
@@ -215,33 +219,43 @@ class LiveKitRealtimeAdapter:
         return await self._commit_native()
 
     async def _commit_native(self, *, generation: int | None = None) -> str:
+        """Wait for the native transcript and retire its SDK task when the result is cancelled."""
         async with self._commit_lock:
             if self._session is None or not self._started or self._closed:
                 raise RuntimeError("LiveKit Realtime adapter is unavailable")
             if generation is not None and generation != self._input_generation:
                 return ""
+            activity = self._session._activity
+            recognition = activity._audio_recognition if activity is not None else None
             future = asyncio.ensure_future(self._session.commit_user_turn(skip_reply=True))
+            native_commit = recognition._commit_user_turn_atask if recognition is not None else None
             self._commit_future = future
             try:
                 if isinstance(recognizer := self._session.stt, RealtimeNvidiaSTT):
                     recognizer.settle_on_commit(future)
-                self._reserve_native_asr_commit(future, self._input_generation)
+                self._reserve_native_asr_commit(recognition, future, self._input_generation)
                 transcript = await future
             except asyncio.CancelledError as exc:
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
                     raise
+                stale = generation is not None and generation != self._input_generation
+                if stale and self._started and not self._closed:
+                    return ""
                 raise RuntimeError("LiveKit Realtime input commit was interrupted") from exc
             finally:
                 self._commit_future = None
+                if future.cancelled() and native_commit is not None:
+                    native_commit.cancel()
+                    await asyncio.gather(native_commit, return_exceptions=True)
             if not self._started or self._closed:
                 raise RuntimeError("LiveKit Realtime adapter is unavailable")
             return transcript
 
-    def _reserve_native_asr_commit(self, future: asyncio.Future[str], generation: int) -> None:
+    def _reserve_native_asr_commit(
+        self, recognition: AudioRecognition | None, future: asyncio.Future[str], generation: int
+    ) -> None:
         """Associate the native ASR flush and its full transcript with this commit."""
-        activity = self._session._activity if self._session is not None else None
-        recognition = activity._audio_recognition if activity is not None else None
         pipeline = recognition._stt_pipeline if recognition is not None else None
         stream = pipeline._recognize_stream if pipeline is not None else None
         if not isinstance(stream, RealtimeNvidiaSpeechStream) or recognition is None:
@@ -397,6 +411,7 @@ class LiveKitRealtimeAdapter:
                 request.parallel_tool_calls,
                 temperature_overridden=request.temperature is not None,
                 token_limit_overridden=request.max_output_tokens is not None,
+                reasoning_summary=sink.reasoning_summary if request.reasoning_events else None,
             )
         )
         try:
@@ -472,6 +487,14 @@ class LiveKitRealtimeAdapter:
                 await self._session.aclose()
         finally:
             recognizer = self._session.stt if self._session is not None else None
-            await asyncio.gather(
-                *(service.aclose() for service in (recognizer, self._tts, self._model) if service is not None)
-            )
+            services = [service for service in (recognizer, self._tts, self._model) if service is not None]
+            results = await asyncio.gather(*(service.aclose() for service in services), return_exceptions=True)
+            service_errors = []
+            for service, result in zip(services, results, strict=True):
+                if isinstance(result, BaseException):
+                    service_errors.append(result)
+                    logger.warning(
+                        "LiveKit Realtime failed to close {} ({})", type(service).__name__, type(result).__name__
+                    )
+        if service_errors:
+            raise service_errors[0]

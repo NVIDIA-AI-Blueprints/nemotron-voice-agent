@@ -10,13 +10,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import os
 import unittest
+import wave
 from unittest.mock import AsyncMock, patch
 
 from openai.types.chat import ChatCompletionChunk
 from openai.types.realtime import SessionUpdatedEvent
+from pipecat.audio.utils import create_file_resampler
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     ErrorFrame,
@@ -36,18 +39,19 @@ from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAg
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.nvidia.llm import NvidiaLLMService
 
+from nemotron_voice_agent.core.realtime.commands import MAX_AUDIO_BYTES
 from nemotron_voice_agent.pipecat.examples.generic import pipeline as generic_pipeline
 from nemotron_voice_agent.pipecat.examples.multilingual import pipeline as multilingual_pipeline
 from nemotron_voice_agent.pipecat.examples.omni_assistant import pipeline as omni_pipeline
 from nemotron_voice_agent.pipecat.runtime import server
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.history import RealtimeAssistantAggregator
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import RealtimeNvidiaLLMService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.nvidia_streaming_llm import NvidiaStreamingLLMService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import RealtimeLifecycleObserver
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.omni import RealtimeNvidiaOmniLLMService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
 from nemotron_voice_agent.pipecat.runtime.utils import clear_service_context, set_active_services
-from nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm import NvidiaStreamingLLMService
 from tests.unit.realtime_sdk import (
     TOOL,
     TOOL_ARGUMENTS,
@@ -55,6 +59,7 @@ from tests.unit.realtime_sdk import (
     assert_client_message_encoding,
     assert_client_tool_round,
     assert_conversation_item_is_atomic,
+    assert_text_history_seeding,
     assert_transcription_selector_validation,
     realtime_raw_connection,
     realtime_sdk_connection,
@@ -143,6 +148,124 @@ class RealtimeClientToolsEndToEndTests(unittest.IsolatedAsyncioTestCase):
     async def test_conversation_item_rejects_unsupported_placement_and_parts(self) -> None:
         async with self.connected_pipeline("generic-assistant", generic_pipeline, AsyncMock()) as connection:
             await assert_conversation_item_is_atomic(connection)
+
+    async def test_conversation_item_seeds_assistant_text(self) -> None:
+        requests = []
+
+        async def complete(_service, context):
+            requests.append([message for message in context.get_messages() if message["role"] != "system"])
+
+            async def reply():
+                yield chunk({"content": "Blue was your choice."})
+                yield chunk({}, "stop")
+
+            return reply()
+
+        async with self.connected_pipeline("generic-assistant", generic_pipeline, complete) as connection:
+            history = await assert_text_history_seeding(connection)
+        self.assertEqual(requests, [history])
+
+    async def test_omni_seeds_two_independent_audio_items_without_live_ingress(self) -> None:
+        requests = []
+        live_ingress = []
+        omni_process_frame = RealtimeNvidiaOmniLLMService.process_frame
+
+        async def inspect_ingress(service, frame, direction):
+            if isinstance(frame, InputAudioRawFrame):
+                live_ingress.append(frame)
+            await omni_process_frame(service, frame, direction)
+
+        async def complete(service, context):
+            params = await service.get_llm_adapter().get_llm_invocation_params(context, convert_developer_to_user=False)
+            requests.append([message for message in params["messages"] if message["role"] != "system"])
+
+            async def reply():
+                yield chunk({"content": "I heard both clips."})
+                yield chunk({}, "stop")
+
+            return reply()
+
+        clips = (b"\x00\x10\x00\x08" * 240, b"\x00\xf0\x00\xf8" * 240)
+        async with contextlib.AsyncExitStack() as stack:
+            stack.enter_context(patch.object(RealtimeNvidiaOmniLLMService, "process_frame", inspect_ingress))
+            connection = await stack.enter_async_context(
+                self.connected_pipeline("omni-assistant", omni_pipeline, complete)
+            )
+            await receive_until(connection, "session.created")
+            await connection.session.update(
+                session={"type": "realtime", "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}}
+            )
+            await receive_until(connection, "session.updated")
+
+            async def create_item(item_id, role, content, **kwargs):
+                await connection.conversation.item.create(
+                    item={"id": item_id, "type": "message", "role": role, "content": content}, **kwargs
+                )
+
+            oversized = base64.b64encode(b"\x00" * (MAX_AUDIO_BYTES + 2)).decode()
+            invalid_parts = (
+                ([{"type": "input_audio", "audio": "%%%"}], "invalid_audio", "item.content[0].audio"),
+                ([{"type": "input_audio", "audio": "AA=="}], "invalid_audio", "item.content[0].audio"),
+                ([{"type": "input_audio", "audio": oversized}], "input_buffer_overflow", "item.content[0].audio"),
+                (
+                    [
+                        {"type": "input_text", "text": "Leave out this prefix."},
+                        {"type": "input_audio", "audio": "AAA="},
+                    ],
+                    "invalid_item",
+                    "item.content",
+                ),
+            )
+            for index, (parts, code, param) in enumerate(invalid_parts):
+                event_id = f"malformed-history-{index}"
+                await create_item("history-audio-0", "user", parts, event_id=event_id)
+                [rejected] = await receive_until(connection, "error")
+                error = rejected["error"]
+                self.assertEqual((error["code"], error["event_id"], error["param"]), (code, event_id, param))
+            for index, pcm in enumerate(clips):
+                item_id = f"history-audio-{index}"
+                content = {
+                    "type": "input_audio",
+                    "audio": base64.b64encode(pcm).decode(),
+                    "transcript": f"Clip {index}",
+                }
+                await create_item(item_id, "user", [content])
+                events = await receive_until(connection, "conversation.item.done")
+                self.assertEqual(
+                    [event["type"] for event in events], ["conversation.item.added", "conversation.item.done"]
+                )
+                self.assertEqual(events[-1]["item"]["id"], item_id)
+                self.assertEqual(
+                    events[-1]["item"]["content"], [{"type": "input_audio", "transcript": f"Clip {index}"}]
+                )
+                if index == 0:
+                    assistant = [{"type": "output_text", "text": "That was the first clip."}]
+                    await create_item("history-assistant", "assistant", assistant)
+                    events = await receive_until(connection, "conversation.item.done")
+                    self.assertEqual(events[-1]["item"]["content"], assistant)
+            self.assertEqual(requests, [])
+            self.assertEqual(live_ingress, [])
+
+            await connection.response.create()
+            events = await receive_until(connection, "response.done")
+            self.assertEqual(events[-1]["response"]["status"], "completed")
+            self.assertTrue(any(event["type"] == "response.output_audio.delta" for event in events))
+
+        self.assertEqual(len(requests), 1)
+        first, assistant, second = requests[0]
+        self.assertEqual(assistant, {"role": "assistant", "content": "That was the first clip."})
+        for message, clip in zip((first, second), clips, strict=True):
+            self.assertEqual(message["role"], "user")
+            [part] = message["content"]
+            self.assertEqual(part["type"], "audio_url")
+            prefix, encoded = part["audio_url"]["url"].split(",", 1)
+            self.assertEqual(prefix, "data:audio/wav;base64")
+            with wave.open(io.BytesIO(base64.b64decode(encoded))) as wav:
+                self.assertEqual(
+                    (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()), (16000, 1, 2, 320)
+                )
+                self.assertEqual(wav.readframes(320), await create_file_resampler().resample(clip, 24000, 16000))
+        self.assertEqual(live_ingress, [])
 
     async def test_transcription_selector_validation_before_and_after_setup(self) -> None:
         async with self.connected_pipeline("generic-assistant", generic_pipeline, AsyncMock()) as connection:
@@ -887,6 +1010,7 @@ class RealtimeClientToolsEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[-1]["error"]["code"], "tool_output_pending")
             self.assertNotIn("event_id", events[-1]["error"])
             self.assertFalse(any(event["type"] == "response.created" for event in events))
+            return events
 
         async def cancel_unpublished_call(connection):
             try:
@@ -994,7 +1118,7 @@ class RealtimeClientToolsEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(registry, "_SELECTION", registry._parse_selection(example, registry.EXAMPLES))
             )
             if pipeline is not omni_pipeline:
-                patches.enter_context(patch.object(pipeline, "BatchedNvidiaSTTService", stt))
+                patches.enter_context(patch.object(pipeline, "RealtimeBatchedNvidiaSTTService", stt))
             patches.enter_context(patch.object(pipeline, "NvidiaTTSService", FakeTextToSpeech))
             if pipeline is multilingual_pipeline:
                 patches.enter_context(

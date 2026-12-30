@@ -9,6 +9,7 @@ import asyncio
 import base64
 import contextlib
 import io
+import json
 import os
 import unittest
 import wave
@@ -35,9 +36,10 @@ from websockets.asyncio.client import connect
 from nemotron_voice_agent.pipecat.examples.generic import pipeline
 from nemotron_voice_agent.pipecat.examples.omni_assistant import pipeline as omni_pipeline
 from nemotron_voice_agent.pipecat.runtime import server
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime import nvidia_streaming_llm
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import RealtimeInputClearFrame
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import RealtimeLifecycleObserver
 from nemotron_voice_agent.pipecat.runtime.utils import clear_service_context, set_active_services
-from nemotron_voice_agent.pipecat.shared import nvidia_streaming_llm
 from nemotron_voice_agent.sidecars.vllm_streaming_input.realtime import normalize_item
 from tests.unit.pipecat import test_realtime_generic_e2e as gateway_fixture
 from tests.unit.pipecat.test_realtime_generic_e2e import FakeSpeechToText, FakeTextToSpeech, chunk
@@ -127,6 +129,11 @@ async def _streaming_model_sidecar():
 
 class RealtimeInputClearTests(unittest.IsolatedAsyncioTestCase):
     async def test_omni_clear_discards_only_audio_that_has_not_reached_the_model(self) -> None:
+        for clear_during_commit in (False, True):
+            with self.subTest(clear_during_commit=clear_during_commit):
+                await self._assert_omni_clear_preserves_committed_audio(clear_during_commit)
+
+    async def _assert_omni_clear_preserves_committed_audio(self, clear_during_commit: bool) -> None:
         discarded_audio = b"\x11\x11" * 1600
         next_audio = b"\x22\x22" * 1600
         silence = bytes(320)
@@ -134,10 +141,26 @@ class RealtimeInputClearTests(unittest.IsolatedAsyncioTestCase):
         native_starts = asyncio.Queue()
         model_input = asyncio.get_running_loop().create_future()
         release_model = asyncio.Event()
+        commit_writing = asyncio.Event()
+        clear_applied = asyncio.Event()
+        release_commit = asyncio.Event()
         route = gateway_fixture.RealtimeClientToolsEndToEndTests()
         self.addCleanup(route.doCleanups)
         handle_input = NvidiaOmniLLMService._handle_input_audio
         start_buffering = NvidiaOmniLLMService._start_buffering_speech
+        send_text = WebSocket.send_text
+        on_input_cleared = RealtimeLifecycleObserver.on_input_cleared
+
+        async def hold_commit(websocket, payload):
+            if clear_during_commit and json.loads(payload)["type"] == "input_audio_buffer.committed":
+                commit_writing.set()
+                await release_commit.wait()
+            await send_text(websocket, payload)
+
+        async def track_clear(observer):
+            await on_input_cleared(observer)
+            if commit_writing.is_set():
+                clear_applied.set()
 
         def track_input(service, frame):
             handle_input(service, frame)
@@ -174,6 +197,8 @@ class RealtimeInputClearTests(unittest.IsolatedAsyncioTestCase):
             patch.object(NvidiaOmniLLMService, "_handle_input_audio", track_input),
             patch.object(NvidiaOmniLLMService, "_start_buffering_speech", track_start),
             patch.object(omni_pipeline, "_build_user_turn_strategies", return_value=strategies),
+            patch.object(WebSocket, "send_text", hold_commit),
+            patch.object(RealtimeLifecycleObserver, "on_input_cleared", track_clear),
         ):
             async with route.connected_pipeline(
                 "omni-assistant", omni_pipeline, complete, recipe="single-gpu"
@@ -205,13 +230,19 @@ class RealtimeInputClearTests(unittest.IsolatedAsyncioTestCase):
                     for _ in range(3):
                         await connection.input_audio_buffer.append(audio=base64.b64encode(next_audio).decode())
                     await connection.input_audio_buffer.append(audio=base64.b64encode(silence).decode())
+                    if clear_during_commit:
+                        await asyncio.wait_for(commit_writing.wait(), 3)
+                        await connection.input_audio_buffer.clear()
+                        await asyncio.wait_for(clear_applied.wait(), 3)
+                        release_commit.set()
                     committed = (await receive_until(connection, "input_audio_buffer.committed"))[-1]
                     self.assertEqual(committed["item_id"], second["item_id"])
                     received = await asyncio.wait_for(model_input, 2)
                     self.assertTrue(received.startswith(next_audio * 4))
                     self.assertNotIn(discarded_audio, received)
 
-                    await connection.input_audio_buffer.clear()
+                    if not clear_during_commit:
+                        await connection.input_audio_buffer.clear()
                     cleared_after_commit = await receive_until(connection, "input_audio_buffer.cleared")
                     self.assertFalse(
                         any(
@@ -232,6 +263,7 @@ class RealtimeInputClearTests(unittest.IsolatedAsyncioTestCase):
                         [(second["item_id"], "Second utterance")],
                     )
                 finally:
+                    release_commit.set()
                     release_model.set()
 
     @contextlib.asynccontextmanager
@@ -261,7 +293,7 @@ class RealtimeInputClearTests(unittest.IsolatedAsyncioTestCase):
             patches.enter_context(
                 patch.object(registry, "_SELECTION", registry._parse_selection("generic-assistant", registry.EXAMPLES))
             )
-            patches.enter_context(patch.object(pipeline, "BatchedNvidiaSTTService", stt))
+            patches.enter_context(patch.object(pipeline, "RealtimeBatchedNvidiaSTTService", stt))
             patches.enter_context(patch.object(pipeline, "NvidiaTTSService", FakeTextToSpeech))
             patches.enter_context(patch.object(NvidiaLLMService, "get_chat_completions", answer))
             patches.enter_context(patch.object(server, "_ensure_services_ready_for_connection", AsyncMock()))

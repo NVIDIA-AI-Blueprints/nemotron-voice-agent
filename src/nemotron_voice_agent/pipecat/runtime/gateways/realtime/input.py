@@ -155,11 +155,14 @@ def bind_split_user_input(vad: VADProcessor, user_turn: UserTurnProcessor, clock
 
 
 def bind_user_input(aggregator: LLMUserAggregator, clock: RealtimeInputGeneration, *, streaming_asr: bool) -> None:
-    """Bind clear and streaming transcript ownership to the native user aggregator."""
+    """Bind clear and streaming transcript ownership to the native user aggregator.
+
+    Pipecat runs each turn callback in the context of that turn's processor task.
+    Keep the stop and input generation scoped to that context.
+    """
     bind_manual_response(aggregator)
     generation = clock.current
     clock.semantic_turn_results = streaming_asr
-    # Pipecat starts each turn callback in the context of that turn's processor task.
     current_stop: ContextVar[_SpeechStop | None] = ContextVar("realtime_speech_stop", default=None)
     frame_generation = ContextVar("realtime_user_frame_generation", default=generation)
     turn = aggregator._user_turn_controller

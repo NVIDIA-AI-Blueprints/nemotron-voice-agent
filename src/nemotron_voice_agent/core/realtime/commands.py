@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from dataclasses import dataclass
 from typing import Any
 
 from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError, validate_utf8_text
@@ -15,18 +16,18 @@ MAX_AUDIO_BYTES = 1_920_000
 _MAX_AUDIO_ENCODED = ((MAX_AUDIO_BYTES + 2) // 3) * 4
 
 
-def decode_audio_append(raw: object) -> bytes:
-    """Validate and decode one PCM16 WebSocket audio event."""
+def decode_pcm_audio(raw: object, *, param: str = "audio") -> bytes:
+    """Validate and decode bounded PCM16 in a WebSocket event."""
     if not isinstance(raw, str) or not raw:
-        raise RealtimeProtocolError("audio must be a non-empty base64 string", "invalid_audio", "audio")
+        raise RealtimeProtocolError("audio must be a non-empty base64 string", "invalid_audio", param)
     if len(raw) > _MAX_AUDIO_ENCODED:
-        raise RealtimeProtocolError("Audio append payload too large", "input_buffer_overflow", "audio")
+        raise RealtimeProtocolError("Audio payload too large", "input_buffer_overflow", param)
     try:
         pcm = base64.b64decode(raw, validate=True)
     except (ValueError, binascii.Error) as exc:
-        raise RealtimeProtocolError("audio must be valid base64", "invalid_audio", "audio") from exc
+        raise RealtimeProtocolError("audio must be valid base64", "invalid_audio", param) from exc
     if not pcm or len(pcm) % 2:
-        raise RealtimeProtocolError("PCM16 audio must contain an even number of bytes", "invalid_audio", "audio")
+        raise RealtimeProtocolError("PCM16 audio must contain an even number of bytes", "invalid_audio", param)
     return pcm
 
 
@@ -52,31 +53,68 @@ def item_to_append(message: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-def user_item_text(item: dict[str, Any]) -> str:
-    """Read the text content of a user message."""
-    if item.get("type", "message") != "message" or item.get("role", "user") != "user":
-        raise RealtimeProtocolError("Only user messages and function outputs are supported", "unsupported_item", "item")
+@dataclass(frozen=True)
+class MessageItem:
+    """Validated client history, with audio bytes kept out of item acknowledgments."""
+
+    role: str
+    content: str | bytes
+    transcript: str | None = None
+
+    def wire_item(self) -> dict[str, Any]:
+        """Build a public conversation message record."""
+        if isinstance(self.content, bytes):
+            part = {"type": "input_audio", "transcript": self.transcript}
+        else:
+            part = {"type": "output_text" if self.role == "assistant" else "input_text", "text": self.content}
+        return {"type": "message", "role": self.role, "content": [part]}
+
+
+def parse_message_item(item: dict[str, Any], *, allow_audio: bool = False) -> MessageItem:
+    """Validate a complete user or assistant history item before it is appended."""
+    role = item.get("role", "user")
+    if item.get("type", "message") != "message" or role not in ("user", "assistant"):
+        raise RealtimeProtocolError(
+            "Only user and assistant messages and function outputs are supported", "unsupported_item", "item"
+        )
     content = item.get("content")
     if isinstance(content, str):
         text = content
     elif isinstance(content, list):
-        parts = []
-        for part in content:
-            if (
-                not isinstance(part, dict)
-                or not isinstance(part.get("text"), str)
-                or part.get("type") not in ("input_text", "text")
-            ):
+        if (
+            role == "user"
+            and len(content) == 1
+            and isinstance(content[0], dict)
+            and content[0].get("type") == "input_audio"
+        ):
+            if not allow_audio:
                 raise RealtimeProtocolError(
-                    "User item content must contain only text parts", "invalid_item", "item.content"
+                    "This session does not support audio history", "unsupported_item", "item.content"
                 )
-            parts.append(part["text"])
-        text = "".join(parts)
+            transcript = content[0].get("transcript")
+            param = "item.content[0].transcript"
+            if transcript is not None:
+                if not isinstance(transcript, str):
+                    raise RealtimeProtocolError("Audio transcript must be text", "invalid_item", param)
+                validate_utf8_text(transcript, code="invalid_item", param=param)
+            return MessageItem(
+                role, decode_pcm_audio(content[0].get("audio"), param="item.content[0].audio"), transcript
+            )
+
+        text_types = ("output_text", "input_text", "text") if role == "assistant" else ("input_text", "text")
+        if any(
+            not isinstance(part, dict) or part.get("type") not in text_types or not isinstance(part.get("text"), str)
+            for part in content
+        ):
+            raise RealtimeProtocolError(
+                "Message parts do not match the supported role and content", "invalid_item", "item.content"
+            )
+        text = "".join(part["text"] for part in content)
     else:
         text = ""
     if not text.strip():
-        raise RealtimeProtocolError("User item requires non-empty text", "invalid_item", "item.content")
-    return validate_utf8_text(text, code="invalid_item", param="item.content")
+        raise RealtimeProtocolError("Message item requires non-empty text", "invalid_item", "item.content")
+    return MessageItem(role, validate_utf8_text(text, code="invalid_item", param="item.content"))
 
 
 def validate_response_create(message: dict[str, Any]) -> None:

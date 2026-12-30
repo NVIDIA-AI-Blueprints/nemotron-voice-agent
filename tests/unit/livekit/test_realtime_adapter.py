@@ -490,6 +490,71 @@ def test_adapter_close_survives_a_cancelled_caller_and_joins_native_cleanup_once
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("fail_native", [True, False], ids=["native_and_service", "service_only"])
+def test_adapter_close_joins_all_services_after_a_close_failure(fail_native: bool) -> None:
+    """Wait for all services and preserve the original session or service error."""
+
+    async def run():
+        model = _Model()
+        recognizer = ScriptedSTT("Unused")
+        adapter, session, _ = await _start(model, speech_to_text=recognizer)
+        native_close = session.aclose
+        recognizer_close = recognizer.aclose
+        model_close = model.aclose
+        native_error = OSError("Native session cleanup failed")
+        service_error = RuntimeError("Recognizer cleanup failed")
+        service_failed = asyncio.Event()
+        model_closing = asyncio.Event()
+        release_model = asyncio.Event()
+        model_closed = asyncio.Event()
+
+        async def close_native():
+            await native_close()
+            if fail_native:
+                raise native_error
+
+        async def close_recognizer():
+            await recognizer_close()
+            service_failed.set()
+            raise service_error
+
+        async def close_model():
+            model_closing.set()
+            await release_model.wait()
+            await model_close()
+            model_closed.set()
+
+        with (
+            patch.object(session, "aclose", side_effect=close_native) as close_session,
+            patch.object(recognizer, "aclose", side_effect=close_recognizer) as close_stt,
+            patch.object(session.tts, "aclose", wraps=session.tts.aclose) as close_tts,
+            patch.object(model, "aclose", side_effect=close_model) as close_llm,
+        ):
+            closing = asyncio.create_task(adapter.close())
+            try:
+                await asyncio.wait_for(asyncio.gather(service_failed.wait(), model_closing.wait()), 2)
+                finished, _ = await asyncio.wait({closing}, timeout=0.05)
+                assert not finished, "Adapter close returned while its model close was blocked"
+                release_model.set()
+
+                expected_error = native_error if fail_native else service_error
+                with pytest.raises(type(expected_error)) as error:
+                    await asyncio.wait_for(closing, 2)
+                assert error.value is expected_error
+                assert model_closed.is_set()
+                close_session.assert_awaited_once()
+                close_stt.assert_awaited_once()
+                close_tts.assert_awaited_once()
+                close_llm.assert_awaited_once()
+            finally:
+                release_model.set()
+                await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), 2)
+                if model_closing.is_set():
+                    await asyncio.wait_for(model_closed.wait(), 2)
+
+    asyncio.run(run())
+
+
 def test_native_close_interrupts_a_pending_recognizer_commit() -> None:
     async def run():
         adapter, session, sink = await _start(_Model())

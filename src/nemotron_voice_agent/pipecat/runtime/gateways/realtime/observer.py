@@ -95,11 +95,11 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import (
 )
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.realtime.lifecycle import SettleToolAnnouncements
     from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import RealtimeClientTools
 
 _MAX_PENDING_TRANSCRIPTS = 32
 
-# Frames this observer maps to Realtime events (ignore the rest for dedupe).
 _OBSERVED_FRAME_TYPES = (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -167,6 +167,7 @@ class RealtimeLifecycleObserver(BaseObserver):
         client_tools: RealtimeClientTools | None = None,
         flush_output_audio: Callable[[int], Awaitable[None]] | None = None,
         discard_output_audio: Callable[[int], Awaitable[None]] | None = None,
+        settle_tool_announcements: SettleToolAnnouncements | None = None,
         reserve_output_reset: Callable[[FramePushed, InterruptionFrame, str], None] | None = None,
         max_frames: int = 4096,
         **kwargs: Any,
@@ -179,6 +180,7 @@ class RealtimeLifecycleObserver(BaseObserver):
         self._client_tools = client_tools
         self._flush_output_audio = flush_output_audio
         self._discard_output_audio = discard_output_audio
+        self._settle_tool_announcements = settle_tool_announcements
         self._reserve_output_reset = reserve_output_reset
         self._processed_frames: set[int] = set()
         self._frame_history: deque[int] = deque(maxlen=max_frames)
@@ -268,22 +270,20 @@ class RealtimeLifecycleObserver(BaseObserver):
             )
         )
 
-    async def _emit_user_item_if_needed(self, item_id: str) -> None:
-        """Create the committed user audio item exactly once."""
+    def _claim_user_item(self, item_id: str) -> dict[str, Any] | None:
+        """Capture the committed user item before the wire write can yield."""
         if not self._conversation.announce_user_item():
-            return
+            return None
         transcript = self._conversation.pending_user_transcript or ""
-        await self._emit_event(
-            server_event(
-                SERVER_ITEM_CREATED,
-                previous_item_id=None,
-                item={
-                    "id": item_id,
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_audio", "transcript": transcript}],
-                },
-            )
+        return server_event(
+            SERVER_ITEM_CREATED,
+            previous_item_id=None,
+            item={
+                "id": item_id,
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_audio", "transcript": transcript}],
+            },
         )
 
     async def _emit_final_transcript(self, item_id: str, transcript: str) -> None:
@@ -413,7 +413,11 @@ class RealtimeLifecycleObserver(BaseObserver):
         """Map relevant frames to Realtime server events.
 
         ``InterruptionFrame`` is handled in either direction (barge-in often
-        travels upstream). Other lifecycle frames are downstream-only.
+        travels upstream). Other lifecycle frames are downstream-only. A nonfatal
+        provider failure with a recorded outcome settles on its owning LLM end frame.
+
+        Pipecat sends the TTS stop twice. Consume its frame ID when the output
+        transport forwards it after draining the audio queue.
         """
         frame = data.frame
         if isinstance(frame, ErrorFrame):
@@ -434,7 +438,6 @@ class RealtimeLifecycleObserver(BaseObserver):
                         status="failed",
                         status_details=failed_model_output_details(outcome.failure.code, str(outcome.failure)),
                     )
-                # The owning LLM end frame reports the correlated provider failure.
                 return
             generation = self._conversation.response_generation
             try:
@@ -478,9 +481,6 @@ class RealtimeLifecycleObserver(BaseObserver):
                 logger.exception("RealtimeLifecycleObserver failed while handling interruption")
             return
 
-        # Pipecat pushes the same TTSStoppedFrame twice: first from TTS into the
-        # output transport, then from BaseOutputTransport after its FIFO audio
-        # queue has drained. Ignore the first edge without consuming the frame id.
         if isinstance(frame, TTSStoppedFrame) and not isinstance(data.source, BaseOutputTransport):
             return
 
@@ -631,6 +631,8 @@ class RealtimeLifecycleObserver(BaseObserver):
             await self._emit_speech_stopped(item_id, audio_end_ms)
             if epoch != self._input_epoch:
                 return
+            item = self._claim_user_item(item_id)
+            committed_transcript = self._conversation.pending_user_transcript
             await self._emit_event(
                 server_event(
                     SERVER_AUDIO_COMMITTED,
@@ -638,22 +640,23 @@ class RealtimeLifecycleObserver(BaseObserver):
                     previous_item_id=None,
                 )
             )
-            if epoch != self._input_epoch:
-                return
-            await self._emit_user_item_if_needed(item_id)
-            if epoch != self._input_epoch:
-                return
-            transcript = self._conversation.pending_user_transcript
+            if item is not None:
+                await self._emit_event(item)
+            cleared = epoch != self._input_epoch
+            transcript = committed_transcript if cleared else self._conversation.pending_user_transcript
             segment_ends = (
                 frozenset({semantic_stop_id(frame)})
                 if semantic_results or model_transcribes
                 else frozenset(self._active_segment_ends)
             )
-            self._active_segment_ends.clear()
-            self._conversation.clear_user_item()
-            self._reset_speech_events()
+            if not cleared:
+                self._active_segment_ends.clear()
+                self._conversation.clear_user_item()
+                self._reset_speech_events()
             if transcript is not None:
                 await self._emit_final_transcript(item_id, transcript)
+            elif cleared and not model_transcribes:
+                await self._emit_transcript_failure(item_id, "input_audio_buffer_cleared", "Input was cleared")
             else:
                 self._pending_user_transcripts[item_id] = segment_ends
                 if len(self._pending_user_transcripts) > _MAX_PENDING_TRANSCRIPTS:
@@ -877,14 +880,22 @@ class RealtimeLifecycleObserver(BaseObserver):
         if not self._owns_response(response_id):
             return
         name = self._client_tool_name(function_name) or function_name
-        if not self._client_tools.call_emitted(call_id=tool_call_id, name=name, response_id=response_id):
+        if self._settle_tool_announcements is None and not self._client_tools.call_emitted(
+            call_id=tool_call_id, name=name, response_id=response_id
+        ):
             return
         self._emitted_function_calls.add(tool_call_id)
         arguments_json = arguments if isinstance(arguments, str) else json.dumps(arguments or {}, default=str)
         self._bind_run_to_response()
+
+        async def publish(event: dict[str, Any]) -> None:
+            if self._settle_tool_announcements is not None:
+                event = {**event, REALTIME_RESPONSE_OWNER: response_id}
+            await self._emit_fn(event)
+
         await announce_function_call(
             self._conversation,
-            self._emit_fn,
+            publish,
             call_id=tool_call_id,
             name=name,
             arguments=arguments_json or "{}",
@@ -1087,6 +1098,7 @@ class RealtimeLifecycleObserver(BaseObserver):
             status=status,
             telemetry=self.take_response_telemetry(),
             status_details=status_details,
+            settle_tool_announcements=self._settle_tool_announcements,
         )
         if self._client_tools is not None:
             await self._client_tools.response_finished(response_id=response_id, status=status)

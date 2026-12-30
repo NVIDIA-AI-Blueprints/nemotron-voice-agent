@@ -15,12 +15,14 @@ from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.nvidia.stt import AudioChunkIterator, NvidiaSTTService
 
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.batched_stt import RealtimeBatchedNvidiaSTTService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
     RealtimeInputClearFrame,
     RealtimeInputGeneration,
     stale_input,
 )
-from nemotron_voice_agent.pipecat.shared.batched_stt import BatchedNvidiaSTTService, _riva_response_iterator
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.stt import _riva_response_iterator
+from nemotron_voice_agent.pipecat.shared.batched_stt import BatchedNvidiaSTTService
 
 SAMPLE_RATE = 16000
 FRAME = bytes(SAMPLE_RATE * 2 * 32 // 1000)
@@ -32,7 +34,6 @@ def _service() -> BatchedNvidiaSTTService:
     service._batch_ms = 160
     service._init_sample_rate = SAMPLE_RATE
     service._sample_rate = SAMPLE_RATE
-    service._realtime_input = None
     return service
 
 
@@ -72,7 +73,7 @@ class BatchedSttTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"".join(sent), b"".join(frames))
 
     async def test_realtime_clear_rotates_stream_and_invalidates_a_late_riva_response(self) -> None:
-        service = BatchedNvidiaSTTService(api_key="stub", batch_ms=160)
+        service = RealtimeBatchedNvidiaSTTService(api_key="stub", batch_ms=160)
         loop = asyncio.get_running_loop()
         old_stream = AudioChunkIterator(loop)
         service._audio_iterator = old_stream

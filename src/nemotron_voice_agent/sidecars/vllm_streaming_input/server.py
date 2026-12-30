@@ -7,7 +7,7 @@ vLLM's own ``/v1/realtime`` transcribes audio only. This wrapper serves text
 sessions there instead, on the same engine and app as the stock OpenAI routes,
 with the events NVIDIA Dynamo's realtime text workers serve (refer to
 ``nemotron_voice_agent.sidecars.vllm_streaming_input.realtime``). The client side is
-``nemotron_voice_agent.pipecat.shared.nvidia_streaming_llm``.
+``nemotron_voice_agent.pipecat.runtime.gateways.realtime.nvidia_streaming_llm``.
 
 Each ``input_text.append`` renders the conversation and the user text so far
 with vLLM's own template and appends only the new prompt tokens to the turn's

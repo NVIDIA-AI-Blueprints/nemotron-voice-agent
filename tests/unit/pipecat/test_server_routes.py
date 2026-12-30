@@ -197,7 +197,7 @@ class ServerRouteTests(unittest.TestCase):
                     return_value=None,
                 ),
             ):
-                request_modes = (False, True) if configured_prompt == "missing" else (False,)
+                request_modes = (False, True)
                 for explicit_unknown in request_modes:
                     asyncio.run(check_session(expected_prompt, explicit_unknown=explicit_unknown))
                 self.assertEqual(resolve_bot.return_value.await_count, len(request_modes))

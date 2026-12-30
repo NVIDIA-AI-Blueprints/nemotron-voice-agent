@@ -67,8 +67,12 @@ from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
     bind_split_user_input,
     stale_input,
 )
-from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
-from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import bind_realtime_synthesis
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
+    bind_realtime_synthesis,
+    open_realtime_client_text,
+    realtime_input_generation,
+    realtime_welcome_mute,
+)
 from nemotron_voice_agent.pipecat.runtime.session_uploads import UploadError, UploadReceiver
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
@@ -297,12 +301,12 @@ class VisionTransportAgent(PipelineWorker):
         """Build the transport pipeline with a bus bridge in the LLM slot."""
         assistant_aggregator = LLMAssistantAggregator(self._context)
         self._user_turn_processor = _build_user_turn_processor(self._audio_turn_analyzer)
-        serializer = getattr(self._transport, "_realtime_serializer", None)
+        input_generation = self.realtime_input_generation
         vad = VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2)))
 
-        if isinstance(serializer, RealtimeFrameSerializer):
-            user_mute = UserMuteProcessor(mute_while=lambda: not serializer.conversation.assistant_has_responded)
-            bind_split_user_input(vad, self._user_turn_processor, serializer.input_generation)
+        if input_generation is not None:
+            user_mute = UserMuteProcessor(mute_while=realtime_welcome_mute(self._transport))
+            bind_split_user_input(vad, self._user_turn_processor, input_generation)
 
             @self._user_turn_processor.event_handler("on_before_process_frame")
             async def _discard_vision_turn(_processor, frame) -> None:
@@ -343,8 +347,7 @@ class VisionTransportAgent(PipelineWorker):
     @property
     def realtime_input_generation(self) -> RealtimeInputGeneration | None:
         """Share this session's input boundary with the local Speaker worker."""
-        serializer = getattr(self._transport, "_realtime_serializer", None)
-        return serializer.input_generation if isinstance(serializer, RealtimeFrameSerializer) else None
+        return realtime_input_generation(self._transport)
 
     def record_voice_emotion(self, update: AudioDecisionUpdate) -> None:
         """Track the latest vocal emotion probabilities streamed by the audio decision model."""
@@ -434,10 +437,7 @@ class VisionTransportAgent(PipelineWorker):
 
         if runner_protocol(self._runner_args) == "realtime":
             if not welcome_enabled:
-                serializer = getattr(self._transport, "_realtime_serializer", None)
-                conversation = getattr(serializer, "conversation", None)
-                if conversation is not None:
-                    conversation.open_client_text()
+                open_realtime_client_text(self._transport)
 
             @self._transport.event_handler("on_client_connected")
             async def on_realtime_connected(transport, client):  # noqa: ARG001

@@ -47,6 +47,7 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
     WebcamAgent,
     WebcamSteeringPrompts,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import realtime_tool_turn_gate
 from nemotron_voice_agent.pipecat.runtime.utils import (
     is_nvcf,
@@ -63,7 +64,6 @@ from nemotron_voice_agent.pipecat.shared.audio_decision import (
     audio_decision_message,
     create_audio_decision_turn_analyzer,
 )
-from nemotron_voice_agent.pipecat.shared.batched_stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import create_transport as _create_transport
 from nemotron_voice_agent.pipecat.shared.subagents import SubagentRegistry, load_subagent_registry
 from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
@@ -377,6 +377,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         base_url=base_url,
         model_id=model_id,
         extra_params=extra_params,
+        realtime_session_view=body.get("realtime_session_view") if admit_turn is not None else None,
         media_analysis_prompt_handler=transport_agent.queue_media_analysis_prompt,
         uploaded_attachment_available=transport_agent.has_uploaded_attachment,
         attachment_pending=transport_agent.is_attachment_pending,

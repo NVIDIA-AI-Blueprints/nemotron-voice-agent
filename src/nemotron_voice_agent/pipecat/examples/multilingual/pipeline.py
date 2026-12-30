@@ -46,14 +46,17 @@ from nemotron_voice_agent.pipecat.examples.multilingual.multilingual_processor i
     get_lang_codes,
     with_reasoning,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.batched_stt import RealtimeBatchedNvidiaSTTService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import RealtimeToolResultPolicy
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import RealtimeNvidiaLLMService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import apply_realtime_generation_settings
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transcribe_stt import RealtimeNvidiaTranscribeSTTService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
     bind_realtime_synthesis,
     bind_realtime_user_input,
     realtime_assistant_aggregator,
     realtime_client_tools,
+    realtime_reasoning_sink,
     realtime_tool_turn_gate,
 )
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
@@ -192,6 +195,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     """Build and run the multilingual NVIDIA cascaded pipeline for a single session."""
     transport = await create_transport(runner_args)
     client_tools = realtime_client_tools(transport)
+    admit_turn = realtime_tool_turn_gate(transport)
     body = runner_args.body if isinstance(runner_args.body, dict) else {}
     welcome_enabled = examples_registry.welcome_message_enabled(body.get("pipeline_mode", ""))
     prompt_key, base_system_content = resolve_prompt(
@@ -235,12 +239,14 @@ async def bot(runner_args: RunnerArguments) -> None:
     if fixed_session_language:
         asr_kwargs["settings"].language = fixed_session_language
     if transcribe_asr:
-        stt = NvidiaTranscribeSTTService(
+        transcribe_stt = RealtimeNvidiaTranscribeSTTService if admit_turn is not None else NvidiaTranscribeSTTService
+        stt = transcribe_stt(
             base_url=asr_server,
             settings=NvidiaTranscribeSTTService.Settings(model=asr_model, language=fixed_session_language),
         )
     else:
-        stt = BatchedNvidiaSTTService(**asr_kwargs, stop_history=320, batch_ms=160)
+        streaming_stt = RealtimeBatchedNvidiaSTTService if admit_turn is not None else BatchedNvidiaSTTService
+        stt = streaming_stt(**asr_kwargs, stop_history=320, batch_ms=160)
     logger.info(
         f"ASR: server={asr_server}, ssl={asr_ssl}, function_id={asr_function_id or '(default)'}, "
         f"language={fixed_session_language}, punctuation={asr_automatic_punctuation}"
@@ -295,10 +301,13 @@ async def bot(runner_args: RunnerArguments) -> None:
         f"extra_params={llm_settings.extra or '(none)'}"
     )
 
-    admit_turn = realtime_tool_turn_gate(transport)
     llm_service = RealtimeNvidiaLLMService if admit_turn is not None else NvidiaLLMService
     llm_kwargs = (
-        {"admit_turn": admit_turn, "parallel_tool_calls": body.get("parallel_tool_calls")}
+        {
+            "admit_turn": admit_turn,
+            "parallel_tool_calls": body.get("parallel_tool_calls"),
+            "emit_reasoning": realtime_reasoning_sink(transport),
+        }
         if admit_turn is not None
         else {}
     )

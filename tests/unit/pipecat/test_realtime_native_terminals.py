@@ -23,16 +23,16 @@ from websockets.asyncio.client import connect
 
 from nemotron_voice_agent.pipecat.examples.generic import pipeline as generic_pipeline
 from nemotron_voice_agent.pipecat.examples.omni_assistant import pipeline as omni_pipeline
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime import nvidia_streaming_llm
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.history import RealtimeAssistantAggregator
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import RealtimeNvidiaLLMService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import RealtimeLifecycleObserver
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.omni import RealtimeNvidiaOmniLLMService
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
-from nemotron_voice_agent.pipecat.shared import nvidia_streaming_llm
 from tests.unit.pipecat import test_realtime_generic_e2e, test_realtime_provider_policy
 from tests.unit.pipecat.test_realtime_generic_e2e import chunk
 from tests.unit.realtime_provider_fixtures import ProviderTurn, provider_app, sse_chunk, tool_packet
-from tests.unit.realtime_sdk import loopback_server, receive_until
+from tests.unit.realtime_sdk import assert_text_history_seeding, loopback_server, receive_until
 
 _PARTIAL = "This reply reached the output limit."
 _RECOVERY = "This reply completes."
@@ -56,6 +56,8 @@ async def _streaming_sidecar(script: Iterable[tuple[str | None, str, int]]):
                 event = await socket.receive_json()
                 if event["type"] == "conversation.item.create":
                     items.append(event["item"])
+                elif event["type"] in ("input_text.append", "input_text.commit"):
+                    items.append(event)
                 if event["type"] != "response.create":
                     continue
                 reason, message, tool_count = next(responses)
@@ -146,6 +148,64 @@ async def _assert_native_cutoffs(connection, routing: dict, *, catalog_tool_roun
 
 class NativeRealtimeTerminalTests(IsolatedAsyncioTestCase):
     """Keep terminal reasons, streamed media, and later replies correlated."""
+
+    async def test_streaming_input_accepts_cutoffs_without_a_history_owner(self) -> None:
+        """Validate and acknowledge playback locally while the sidecar owns history."""
+        fixture = test_realtime_generic_e2e.RealtimeClientToolsEndToEndTests()
+        self.addCleanup(fixture.doCleanups)
+        async with (
+            _streaming_sidecar(((None, _PARTIAL, 0), (None, _RECOVERY, 0))) as (requests, _items),
+            fixture.connected_pipeline(
+                "generic-assistant", generic_pipeline, NvidiaLLMService.get_chat_completions, recipe="single-gpu"
+            ) as connection,
+        ):
+            await receive_until(connection, "session.created")
+            await connection.session.update(session={"type": "realtime", "nvidia": _STREAMING_ROUTING})
+            await receive_until(connection, "session.updated")
+            await connection.response.create()
+            events = await receive_until(connection, "response.done")
+            audio = next(event for event in events if event["type"] == "response.output_audio.delta")
+            item_id = audio["item_id"]
+
+            await connection.conversation.item.truncate(item_id=item_id, content_index=0, audio_end_ms=5)
+            cut = (await receive_until(connection, "conversation.item.truncated"))[-1]
+            self.assertEqual((cut["item_id"], cut["content_index"], cut["audio_end_ms"]), (item_id, 0, 5))
+
+            for target, offset, param in ((item_id, 6, "audio_end_ms"), ("item_unknown", 0, "item_id")):
+                await connection.conversation.item.truncate(item_id=target, content_index=0, audio_end_ms=offset)
+                error = (await receive_until(connection, "error"))[-1]["error"]
+                self.assertEqual((error["code"], error["param"]), ("invalid_truncate", param))
+
+            await connection.response.create()
+            events = await receive_until(connection, "response.done")
+            reply = events[-1]["response"]
+            self.assertEqual(reply["status"], "completed")
+            self.assertEqual(reply["output"][0]["content"][0]["transcript"], _RECOVERY)
+            self.assertTrue(any(event["type"] == "response.output_audio.delta" for event in events))
+
+        self.assertEqual(len(requests), 2)
+
+    async def test_streaming_input_replays_assistant_history_and_rejects_audio(self) -> None:
+        """Verify seeded text and one explicit response at the Streaming Input sidecar."""
+        fixture = test_realtime_generic_e2e.RealtimeClientToolsEndToEndTests()
+        self.addCleanup(fixture.doCleanups)
+        async with (
+            _streaming_sidecar(((None, "Blue was your choice.", 0),)) as (requests, items),
+            fixture.connected_pipeline(
+                "generic-assistant", generic_pipeline, NvidiaLLMService.get_chat_completions, recipe="single-gpu"
+            ) as connection,
+        ):
+            history = await assert_text_history_seeding(connection, session={"nvidia": _STREAMING_ROUTING})
+
+        projected_history = [
+            {"role": item["role"], "content": item["content"][0]["text"]}
+            for item in items
+            if item["type"] == "message" and item["role"] != "system"
+        ]
+        self.assertEqual(projected_history, history[:-1])
+        self.assertEqual([event["type"] for event in items[-2:]], ["input_text.append", "input_text.commit"])
+        self.assertEqual(items[-2]["text"], history[-1]["content"])
+        self.assertEqual(len(requests), 1)
 
     async def test_cancelled_native_frames_cannot_enter_next_response(self) -> None:
         """Release the old model text and end after the next model run has started."""

@@ -16,6 +16,7 @@ from openai import AsyncStream
 from nemotron_voice_agent.core.realtime.provider_stream import (
     ProviderOutcome,
     RealtimeProviderClient,
+    ReasoningSummarySink,
     normalize_tool_stream,
 )
 
@@ -35,6 +36,7 @@ class ProviderRequest:
     parallel_tool_calls: bool | None
     temperature_overridden: bool
     token_limit_overridden: bool
+    reasoning_summary: ReasoningSummarySink | None = None
 
 
 provider_request: ContextVar[ProviderRequest | None] = ContextVar("livekit_realtime_provider_request", default=None)
@@ -55,6 +57,7 @@ class _NormalizedStream:
                 request.tool_names.__contains__,
                 tool_choice=request.tool_choice,
                 parallel_tool_calls=request.parallel_tool_calls,
+                reasoning_summary=request.reasoning_summary,
             )
         ) as chunks:
             async for chunk in chunks:
@@ -79,12 +82,10 @@ class _ProviderClient(RealtimeProviderClient):
         request = provider_request.get()
         if path != "/chat/completions" or request is None:
             return await super().post(path, *args, **kwargs)
-        body = kwargs.get("body")
         options = kwargs.get("options") or {}
         extra = options.get("extra_json")
-        if isinstance(body, dict) and isinstance(extra, dict):
-            owned = {"tool_choice", "parallel_tool_calls"} & body.keys()
-            owned.add("tools")
+        if isinstance(extra, dict):
+            owned = {"tools", "tool_choice", "parallel_tool_calls"}
             if request.temperature_overridden:
                 owned.add("temperature")
             if request.token_limit_overridden:

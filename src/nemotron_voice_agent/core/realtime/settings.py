@@ -14,6 +14,7 @@ from nemotron_voice_agent.core.realtime.tool_schema import normalize_client_tool
 
 DEFAULT_REALTIME_MODEL = "nvidia/nemotron-voice-agent"
 DEFAULT_PCM_RATE = 24000
+REASONING_EVENTS_PARAM = "session.nvidia.reasoning_events"
 PCM_RATES = frozenset({8000, 16000, DEFAULT_PCM_RATE, 48000})
 _MISSING = object()
 
@@ -31,6 +32,17 @@ def merge_session_patch(base: dict[str, Any], patch: dict[str, Any]) -> dict[str
 
 def _invalid(message: str, param: str) -> RealtimeProtocolError:
     return RealtimeProtocolError(message, "invalid_session", param=param)
+
+
+def parse_reasoning_events(patch: dict[str, Any], current: bool = False) -> bool:
+    """Validate the NVIDIA summary opt-in without changing model settings."""
+    nvidia = patch.get("nvidia")
+    if not isinstance(nvidia, dict) or "reasoning_events" not in nvidia:
+        return current
+    enabled = nvidia["reasoning_events"]
+    if not isinstance(enabled, bool):
+        raise _invalid(f"{REASONING_EVENTS_PARAM} must be a boolean", REASONING_EVENTS_PARAM)
+    return enabled
 
 
 def _object(parent: dict[str, Any], key: str, param: str) -> dict[str, Any]:
@@ -128,6 +140,7 @@ class RealtimeSettings:
     max_output_tokens: int | None = None
     transcription: dict[str, Any] | None = None
     parallel_tool_calls: bool | None = None
+    reasoning_events: bool = False
 
     def updated(self, patch: dict[str, Any]) -> RealtimeSettings:
         """Validate a partial update and return new settings without mutating this session."""
@@ -183,6 +196,7 @@ class RealtimeSettings:
             ),
             transcription=copy.deepcopy(transcription),
             parallel_tool_calls=parallel_tool_calls,
+            reasoning_events=parse_reasoning_events(patch, self.reasoning_events),
         )
 
     def _updated_turn_detection(self, value: Any) -> tuple[bool, bool, bool]:

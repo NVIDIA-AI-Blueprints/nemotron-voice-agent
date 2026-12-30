@@ -23,6 +23,7 @@ class ResponseRequest:
     temperature: float | None = None
     max_output_tokens: int | None = None
     parallel_tool_calls: bool | None = None
+    reasoning_events: bool = False
 
 
 class ResponseSink(Protocol):
@@ -33,6 +34,9 @@ class ResponseSink(Protocol):
 
     async def audio(self, pcm: bytes) -> None:
         """Publish signed little-endian mono PCM at the configured output rate."""
+
+    async def reasoning_summary(self, reasoning_id: str, delta: str | None) -> None:
+        """Publish an explicitly displayable summary fragment or terminal boundary."""
 
     async def function_call(self, call_id: str, name: str, arguments: str) -> None:
         """Publish a fully formed client-owned function call."""

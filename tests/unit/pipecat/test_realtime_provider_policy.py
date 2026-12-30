@@ -31,6 +31,7 @@ from tests.unit.realtime_provider_fixtures import (
     prematurely_closed_provider,
     provider_app,
     provider_with_trailing_usage,
+    reasoning_summary_provider,
     serial_tools_provider,
     sse_chunk,
     tool_packet,
@@ -40,6 +41,7 @@ from tests.unit.realtime_provider_fixtures import (
     verify_malformed_provider_tools,
     verify_meaningful_output_deadlines,
     verify_provider_failure,
+    verify_reasoning_summary,
     verify_serial_tools,
 )
 from tests.unit.realtime_sdk import TOOL, TOOL_NAME, loopback_server, receive_until
@@ -73,12 +75,38 @@ class PipecatProviderPolicyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 fixture.doCleanups()
 
+    async def test_reasoning_summary_is_opt_in_and_response_owned(self) -> None:
+        """Keep provider summaries scoped to opted-in responses."""
+        for enabled, cancel in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, cancel=cancel):
+                async with self.connected_provider(reasoning_summary_provider(cancel=cancel)) as connection:
+                    await verify_reasoning_summary(connection, enabled=enabled, cancel=cancel)
+
+    async def test_multilingual_http_streams_opted_in_reasoning_summaries(self) -> None:
+        """Verify the multilingual HTTP pipeline uses the same extension."""
+        async with self.connected_provider(
+            reasoning_summary_provider(), example="multilingual-assistant", bot=multilingual_pipeline
+        ) as connection:
+            await verify_reasoning_summary(connection, enabled=True)
+
+    async def test_omni_rejects_reasoning_summary_opt_in_before_handoff(self) -> None:
+        """Reject the option before starting Omni and permit an ordinary retry."""
+        async with self.connected_provider(
+            reasoning_summary_provider(), example="omni-assistant", bot=omni_pipeline
+        ) as connection:
+            await receive_until(connection, "session.created", raw=True)
+            await connection.session.update(session={"type": "realtime", "nvidia": {"reasoning_events": True}})
+            error = (await receive_until(connection, "error"))[-1]["error"]
+            self.assertEqual((error["code"], error["param"]), ("invalid_session", "session.nvidia.reasoning_events"))
+            await connection.session.update(session={"type": "realtime"})
+            await receive_until(connection, "session.updated")
+
     async def test_malformed_trailing_usage_does_not_fail_spoken_replies(self) -> None:
         """Ignore malformed optional accounting and keep valid usage on the next turn."""
         provider, requests = provider_with_trailing_usage()
         async with self.connected_provider(provider) as connection:
             terminal = await assert_trailing_usage_is_optional(connection)
-        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(requests), 3)
         self.assertEqual(
             (terminal["usage"]["input_tokens"], terminal["usage"]["output_tokens"], terminal["usage"]["total_tokens"]),
             (9, 7, 16),
