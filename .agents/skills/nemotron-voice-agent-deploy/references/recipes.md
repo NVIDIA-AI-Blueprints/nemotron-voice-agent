@@ -9,7 +9,7 @@ Every app service except the `*-dynamo` ones sets `SERVICE_RECIPE`. `server` and
 | Recipe | App | Sidecars |
 | --- | --- | --- |
 | `generic-assistant` | `generic-assistant` | None |
-| `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service`, `dialog-dcn` |
+| `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
 | `generic-assistant/server-perf` | `generic-assistant-server-perf` | `nvidia-llm-perf`, `nemotron-asr-streaming-english-perf`, `magpie-multilingual-tts-service-perf` |
 | `generic-assistant/single-gpu` | `generic-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-asr` (ASR), `nemo-speech-tts` (TTS), `dialog-dcn` |
 | `generic-assistant/dynamo` | `generic-assistant-dynamo` | `dynamo-frontend`, `dynamo-lightning-worker` (one vLLM worker on GPU `0`. To add workers, follow `docs/how-to/configure-llm.md#add-dynamo-workers`), `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service`. Workstation only. Needs `NVIDIA_API_KEY` and `HF_TOKEN`. The app leaves `SERVICE_RECIPE` unset and picks the reachable `server` entries. |
@@ -21,15 +21,16 @@ Every app service except the `*-dynamo` ones sets `SERVICE_RECIPE`. `server` and
 | `omni-assistant/server` | `omni-assistant-server` | `nvidia-llm-omni`, `magpie-multilingual-tts-service` |
 | `omni-assistant/single-gpu` | `omni-assistant-single-gpu` | `nvidia-llm-vllm-omni`, `nemo-speech-tts` (TTS only) |
 | `vision-assistant-subagents` | `vision-assistant-subagents` | None |
-| `vision-assistant-subagents/server` | `vision-assistant-subagents-server` | `nemotron-asr-streaming-english`, `nemotron-35-bolt-e4b`, `magpie-multilingual-tts-service` |
-| `vision-assistant-subagents/single-gpu` | `vision-assistant-subagents-single-gpu` | `nemo-speech-asr-frontend-backend` (ASR, network alias `nemo-speech-asr`), `nemotron-35-bolt-e4b-vllm`, `nemo-speech-tts` (TTS, network alias `nemo-speech`) |
+| `vision-assistant-subagents/server` | `vision-assistant-subagents-server` | `nemotron-asr-streaming-english`, `nemotron-35-bolt-e4b`, `magpie-multilingual-tts-service`, `dialog-dcn` |
+| `vision-assistant-subagents/single-gpu` | `vision-assistant-subagents-single-gpu` | `nemo-speech-asr-frontend-backend` (ASR, network alias `nemo-speech-asr`), `nemotron-35-bolt-e4b-vllm`, `nemo-speech-tts` (TTS, network alias `nemo-speech`), `dialog-dcn`, `nemotron-35-decision-vllm` |
 | `frontend-backend-live` | `frontend-backend-live` | None |
 | `frontend-backend-live/server` | `frontend-backend-live-server` | `nvidia-llm`, `nemotron-35-super-vl`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
 | `frontend-backend-live/single-gpu` | `frontend-backend-live-single-gpu` | `nvidia-llm-vllm-lightning-frontend-backend`, `nemo-speech-asr-frontend-backend` (ASR, network alias `nemo-speech-asr`), `nemo-speech-tts` (TTS, network alias `nemo-speech`) |
 
-`generic-assistant/server` and `generic-assistant/single-gpu` start the audio decision service on GPU `0` without extra profiles. Cloud does not start it.
+`generic-assistant/single-gpu`, `vision-assistant-subagents/server`, and `vision-assistant-subagents/single-gpu` start the audio decision service on GPU `0` without extra profiles. `generic-assistant/server` leaves it opt-in via `--profile audio-decisions` so the default NIMs fit on an 80 GB GPU. `vision-assistant-subagents/single-gpu` also starts `nemotron-35-decision-vllm` on GPU `0`. Cloud does not start either service.
 
 - `audio-decisions` uses `dialog-dcn` on host port `8610`. By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. You can turn off audio decisions in the browser.
+- `text-decisions` uses `nemotron-35-decision-vllm` on host port `18006` for `/v1/systemone` turn-action routing.
 
 `NVIDIA_API_KEY` is required for cloud-only, `*/server`, and `generic-assistant/server-perf`. `HF_TOKEN` is required for `*/single-gpu`. NVIDIA Cloud entries appear only when `NVIDIA_API_KEY` is set. Host-native `uv run` leaves `SERVICE_RECIPE` unset and picks the section whose sidecars are reachable.
 
@@ -43,7 +44,7 @@ Do not treat these as extra preflights.
 - **Omni:** Nemotron 3 Nano Omni handles ASR and LLM in one multimodal chat-completions call. No ASR sidecar. Magpie or `nemo-speech-tts` speaks the reply. First vLLM start downloads `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` from Hugging Face (`HF_TOKEN`) and can take ~30 minutes. Orin-class Jetson is unsupported.
   - Server NIM health: `curl -f http://localhost:18002/v1/health/ready`
   - Single-GPU vLLM health: `curl -f http://localhost:8002/health`
-- **Vision Assistant Subagents:** cascaded Nemotron streaming ASR, vision-language model (VLM, defaults to Nemotron 3.5 Bolt E4B), and Magpie TTS. Five Pipecat workers (transport, speaker, media analyzer, webcam, thinker) share a `WorkerBus`. Declares `capabilities: [attachments, webcam]` in `examples_registry.yaml`. Uploads arrive as `upload-*` RTVI client messages on the session connection; `GET /api/webcam-config` returns capture defaults. Single-GPU covers compatible workstations, DGX Spark, and Jetson Thor.
+- **Vision Assistant Subagents:** cascaded Nemotron streaming ASR, vision-language model (VLM, defaults to Nemotron 3.5 Bolt E4B), and Magpie TTS. Five Pipecat workers (transport, speaker, media analyzer, webcam, thinker) share a `WorkerBus`. Declares `capabilities: [attachments, webcam, audio_turns]` in `examples_registry.yaml`. Uploads arrive as `upload-*` RTVI client messages on the session connection; `GET /api/webcam-config` returns capture defaults. Single-GPU covers compatible workstations, DGX Spark, and Jetson Thor.
   - App logs should show `Starting Vision Assistant Subagents pipeline (prompt=..., agents=transport,speaker,media,webcam,thinker)`.
   - Webcam config: `curl -fk https://<host>:7860/api/webcam-config`
   - Missing webcam/attachment UI → `EXAMPLE_SELECTION` is not `vision-assistant-subagents`, or the registry lost those capabilities.

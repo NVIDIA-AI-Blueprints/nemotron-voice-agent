@@ -77,7 +77,7 @@ The `*/single-gpu` vLLM services select the model checkpoint and precision from 
 | Omni on Ampere | BF16 | Free VRAM minus headroom, capped at `0.90`. Requires at least 66 GiB usable. | Omni + TTS -> `0` |
 | Super VL on a Blackwell workstation (96 GB class) | Mixed NVFP4/FP8 with MTP and vision enabled | Free VRAM minus headroom, capped at `0.90`. Requires at least 78 GiB usable. | Super + ASR + TTS -> `0`, Lightning scaled to zero |
 | Super VL on DGX Spark or Jetson Thor | Mixed NVFP4/FP8 with MTP and vision enabled | Free unified memory minus headroom, capped at `0.75`. Requires at least 78 GiB usable. On Thor, FlashInfer compiles one kernel at a time (`MAX_JOBS=1`) so the compiler does not run out of unified memory after the weights load. | Super + ASR + TTS -> `0`, Lightning scaled to zero |
-| Super VL on single-GPU service on Hopper, Ada, or Ampere | This service requires Blackwell NVFP4. It exits with `Unsupported GPU for Super single-GPU (needs Blackwell NVFP4)` and restarts. | Depends on the supported NIM profile. | Use the Super VL server NIM (`nemotron-35-super-vl`) with a matching profile: 1× H200, 2× H100 80 GB, or 2× A100 80 GB. L40 / L40S (Ada) GPUs have no listed Super VL NIM profile and are not supported for Super VL server deployment. |
+| Super VL on single-GPU service on Hopper, Ada, or Ampere | This service requires Blackwell NVFP4. It exits with `Unsupported GPU for Super single-GPU (needs Blackwell NVFP4)` and restarts. | Depends on the supported NIM profile. | Use the Super VL server NIM (`nemotron-35-super-vl`) with a matching profile: 1× H200, 2× H100 SXM5 80 GB, or 2× A100 80 GB. On 2× H100 PCIe 80 GB, run `list-model-profiles` and set `NIM_MODEL_PROFILE` explicitly. L40 / L40S (Ada) GPUs have no listed Super VL NIM profile and are not supported for Super VL server deployment. |
 | Bolt 74B on a Blackwell workstation (SM120) | IQ2 with LiLiCorr DFlash, b12x kernels, and vision enabled | Free VRAM minus headroom, capped at `0.90`. Requires at least 32 GiB usable. | Bolt 74B + ASR + TTS -> `0`, Lightning scaled to zero |
 | Bolt 74B on DGX Spark (SM121) | IQ2 with LiLiCorr DFlash, b12x kernels, and vision enabled | Free unified memory minus headroom, capped at `0.75`. Requires at least 32 GiB usable. | Bolt 74B + ASR + TTS -> `0`, Lightning scaled to zero |
 | Bolt 74B on Jetson Thor, Hopper, Ada, Ampere, or Blackwell data center GPUs | The b12x kernels target only SM120 and SM121. It exits with `Unsupported GPU for Bolt single-GPU (needs SM120 or SM121): <name> <cc>` and restarts. | Not supported. | No NIM exists for Bolt 74B. Use Lightning, Super VL, or Bolt E4B instead. |
@@ -96,7 +96,7 @@ Server recipes use model-specific NIM profiles and scaling controls instead of t
 | Lightning NIM on one GPU | 80 GB | `NIM_KVCACHE_PERCENT=0.6` (default) | LLM + ASR + TTS -> `0` |
 | Lightning NIM split across two GPUs | 40 GB/GPU | `NIM_KVCACHE_PERCENT=0.9` | LLM (`nvidia-llm`) -> `0`, ASR + TTS -> `1` |
 | Omni NIM | See the NIM for VLMs support matrix, plus TTS memory when sharing a GPU | Automatic NIM model profile | Omni + TTS -> `0` |
-| Nemotron 3.5 Super VL NIM | See the NIM support matrix for the selected profile (1× H200, 2× H100 80 GB, or 2× A100 80 GB; not supported on L40 / L40S) | Automatic NIM model profile | Super (`nemotron-35-super-vl`) -> `1`, `2` |
+| Nemotron 3.5 Super VL NIM | See the NIM support matrix for the selected profile (1× H200, 2× H100 SXM5 80 GB, or 2× A100 80 GB; not supported on L40 / L40S). On 2× H100 PCIe 80 GB, run `list-model-profiles` and set `NIM_MODEL_PROFILE` explicitly. | Automatic NIM model profile (or explicit `NIM_MODEL_PROFILE` on H100 PCIe) | Super (`nemotron-35-super-vl`) -> `1`, `2` |
 | Nemotron 3.5 Bolt 74B | No NIM exists for Bolt 74B. It runs on single-GPU hosts only. | n/a | n/a |
 | Nemotron 3.5 Bolt E4B NIM | See the NIM support matrix for the selected profile (1× RTX PRO 6000 Blackwell Server Edition, 1× RTX PRO 4500 Blackwell Server Edition, or 1× H100 80 GB) | `NIM_KVCACHE_PERCENT=0.45` | Bolt E4B (`nemotron-35-bolt-e4b`) + ASR + TTS -> `0` |
 
@@ -104,7 +104,13 @@ Update each service's `device_ids` under `deploy.resources.reservations.devices`
 
 ### Generic Assistant Audio Decision Service
 
-`generic-assistant/server` and `generic-assistant/single-gpu` start the audio decision service on GPU `0` without extra Compose profiles. Cloud does not start it.
+`generic-assistant/single-gpu` starts the audio decision service on GPU `0` without extra Compose profiles. For `generic-assistant/server`, add `--profile audio-decisions` when your host has enough VRAM (for example a 96 GB GPU, a second GPU, or a lower `NIM_KVCACHE_PERCENT`):
+
+```bash
+docker compose --profile generic-assistant/server --profile audio-decisions up -d
+```
+
+Cloud does not start it.
 
 - **Audio decisions** (`audio-decisions`): [`dialog-dcn`](../../docker/sidecars/docker-compose.dialog-dcn.yaml) uses host port `8610` and targets 13 GiB. By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. You can turn off audio decisions in the browser.
 

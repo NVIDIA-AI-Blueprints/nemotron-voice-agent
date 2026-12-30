@@ -18,12 +18,11 @@
 #   generic-assistant-livekit/super  LiveKit Server Café: local Super VL NIM
 # Do not run this example and a Pipecat recipe together: the sidecars publish the same host ports.
 
+# Only livekit-init declares `build:` + `pull_policy: build` so Compose builds the shared image once instead of
+# racing parallel BuildKit exports of the same tag across livekit-init, livekit-ui, and livekit-agent-*.
 x-livekit-app: &livekit-app
-  build:
-    context: ../..
-    dockerfile: docker/livekit/Dockerfile
   image: generic-assistant-livekit:latest
-  pull_policy: build
+  pull_policy: never
   volumes:
     - ../../services.yaml:/app/services.yaml:ro
     - ../../settings.yaml:/app/settings.yaml:ro
@@ -60,6 +59,10 @@ services:
   # LIVEKIT_API_KEY and LIVEKIT_API_SECRET in .env to use your own values.
   livekit-init:
     <<: *livekit-app
+    build:
+      context: ../..
+      dockerfile: docker/livekit/Dockerfile
+    pull_policy: build
     profiles:
       - generic-assistant-livekit
       - generic-assistant-livekit/server

@@ -51,7 +51,7 @@ This example runs with **Cloud**, **Server** (NIM), benchmark-only **Server Perf
    | Recipe profile | App service | Sidecars |
    | --- | --- | --- |
    | `generic-assistant` | `generic-assistant` | none (cloud NVCF) |
-   | `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service`, `dialog-dcn` |
+   | `generic-assistant/server` | `generic-assistant-server` | `nvidia-llm`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
    | `generic-assistant/server-perf` | `generic-assistant-server-perf` | `nvidia-llm-perf`, `nemotron-asr-streaming-english-perf`, `magpie-multilingual-tts-service-perf` |
    | `generic-assistant/single-gpu` | `generic-assistant-single-gpu` | `nvidia-llm-vllm-lightning`, `nemo-speech-asr`, `nemo-speech-tts`, `dialog-dcn` |
    | `generic-assistant/dynamo` | `generic-assistant-dynamo` | `dynamo-frontend`, `dynamo-lightning-worker`, `nemotron-asr-streaming-english`, `magpie-multilingual-tts-service` |
@@ -73,7 +73,13 @@ For a host-native run, follow [Local Development Without Docker](../../../../../
 
 ## Audio Decisions
 
-`generic-assistant/server` and `generic-assistant/single-gpu` start the audio decision service on GPU `0` without extra profiles. Cloud does not start it.
+`generic-assistant/single-gpu` starts the audio decision service on GPU `0` without extra profiles. `generic-assistant/server` leaves it opt-in so the default Lightning, ASR, and Magpie NIMs fit on an 80 GB GPU. Add `--profile audio-decisions` to include it with `generic-assistant/server`:
+
+```bash
+docker compose --profile generic-assistant/server --profile audio-decisions up -d
+```
+
+Cloud does not start it.
 
 - **Audio decisions** (`audio-decisions`, `dialog-dcn`, host port `8610`): By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. Switch audio decisions **Off** in the browser to disable both Dialog-DCN features.
 

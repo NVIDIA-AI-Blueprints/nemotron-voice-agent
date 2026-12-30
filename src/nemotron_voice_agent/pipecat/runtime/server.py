@@ -84,6 +84,7 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     load_service_entry,
     load_service_entry_by_id,
     load_tools_catalog,
+    service_recipe,
     set_active_services,
     set_listed_services,
     set_service_context,
@@ -733,6 +734,7 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
     if prompt_file:
         os.environ["PROMPT_FILE_PATH"] = prompt_file
 
+    service_recipe()
     selected_example = examples_registry.find()
     fallback_example_key = selected_example["key"]
     _activate_example_catalog_by_key(fallback_example_key)
@@ -805,8 +807,12 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
 
     @app.get("/api/deployment")
     async def get_deployment():
-        deployment = examples_registry.metadata(examples_registry.find(fallback_example_key))
-        selector_options = examples_registry.visible_options()
+        try:
+            deployment = examples_registry.metadata(examples_registry.find(fallback_example_key))
+            selector_options = examples_registry.visible_options()
+        except RuntimeError as exc:
+            logger.warning(f"Returning 503 for /api/deployment: {exc}")
+            return JSONResponse(status_code=503, content={"detail": str(exc)})
         return _deployment_response(deployment, selector_options)
 
     @app.post("/api/session-config")

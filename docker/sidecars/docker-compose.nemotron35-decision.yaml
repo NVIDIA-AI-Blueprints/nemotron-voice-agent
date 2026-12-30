@@ -7,8 +7,7 @@ services:
     profiles:
       - vision-assistant-subagents/single-gpu
       - nemotron-35-decision-single-gpu
-    # Pinned to a multi-arch (amd64 + arm64) nightly containing /v1/systemone until the next versioned release.
-    image: vllm/vllm-openai:nightly-b94097132064dde40977bb3fd8d4dc211c30f623
+    image: vllm/vllm-openai:v0.36.0
     pull_policy: if_not_present
     shm_size: 4GB
     env_file:
