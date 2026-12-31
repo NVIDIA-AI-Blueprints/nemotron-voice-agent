@@ -35,6 +35,7 @@ from .protocol import (
     CallRunning,
     CallSettled,
     CancelDispatch,
+    DeferredDispatchSession,
     HarnessSession,
     HeldCall,
     MessageChunk,
@@ -87,7 +88,7 @@ class _Turn:
     session_id: str | None = None
     started_round: int = 0
     started: float = field(default_factory=time.monotonic)
-    # Seconds spent reading the turn: the wait for the app does not count toward its limit.
+    # Seconds spent reading the turn, excluding app holds.
     used: float = 0.0
     main_open: bool = True
     stop: str | None = None
@@ -95,6 +96,7 @@ class _Turn:
     error: str | None = None
     cancelled_by_us: bool = False
     cancelling: asyncio.Task[CancelDispatch] | None = None
+    question_receipt_ready: asyncio.Event = field(default_factory=asyncio.Event)
     seen: bool = False
     reused: bool = False
     ended: PromptEnded | None = None
@@ -443,6 +445,30 @@ class WorkerRun:
         finally:
             self.task.trace("backend.suspended", round=self.round, outcome=outcome)
 
+    async def wait_for_suspension_settlement(self) -> bool:
+        """Observe the suspended reader and its exact native prompt after a bounded pause check."""
+        foreground = self.foreground
+        await self._reading_finished.wait()
+        if self.foreground is not foreground or not foreground.suspended or self.stopped or self.released:
+            return False
+        session, turn = self.session, foreground.turn
+        if session is None or turn is None:
+            return True
+        await session.ended(turn.main)
+        terminal = session.prompt_state(turn.main).terminal
+        if terminal is None or not (terminal.terminal_confirmed or terminal.dispatch == "not_dispatched"):
+            return False
+        await session.idle()
+        return (
+            self.session is session
+            and self.foreground is foreground
+            and foreground.turn is turn
+            and foreground.suspended
+            and session.quiescent
+            and not self.stopped
+            and not self.released
+        )
+
     def can_recover_input(self) -> bool:
         """Whether this business foreground still owns eligible input for another prompt."""
         return bool(
@@ -530,24 +556,37 @@ class WorkerRun:
     async def stop(self) -> StopOutcome:
         """Stop the task: cancel a running prompt, retire the door and the session, and wait for the end."""
         if self._stopping is None:
+            return await self._request_stop()
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._stopping), self.settings.stop_timeout_seconds)
+        except TimeoutError:
+            return "unconfirmed"
+
+    async def _request_stop(self, *, finish_question: bool = False) -> StopOutcome:
+        if self._stopping is None:
             self.stopped = True
-            self._stopping = asyncio.ensure_future(self._stop())
+            self._stopping = asyncio.create_task(self._stop(finish_question), name="native-worker-stop")
         return await asyncio.shield(self._stopping)
 
-    async def _stop(self) -> StopOutcome:
+    async def _stop(self, finish_question: bool) -> StopOutcome:
         if self.door is not None:
             self.door.stop_admissions(self.task.texts.stopped_output)
         self._close_door(self.task.texts.stopped_output)
         self._observe_dropped_turn("stop_requested")
         self.wake_reader()
         outcome: StopOutcome = "unconfirmed"
-        session = self.session
+        session, turn = self.session, self.foreground.turn
         try:
-            async with asyncio.timeout(self.settings.stop_timeout_seconds):
+            async with asyncio.timeout(self.settings.stop_timeout_seconds) as deadline:
                 if session is not None:
                     cancel = self.cancel_turn()
                     if cancel is not None:
-                        await asyncio.shield(cancel)
+                        dispatch = await asyncio.shield(cancel)
+                        if dispatch == "not_dispatched" and turn is not None:
+                            turn.question_receipt_ready.set()
+                            if finish_question and turn.main in session.outstanding:
+                                async with asyncio.timeout_at(self.natural_completion_deadline(turn, deadline)):
+                                    await session.ended(turn.main)
                     await session.idle()
                 await self.release()
                 if not self.retirement.local_ready:
@@ -600,7 +639,7 @@ class WorkerRun:
             self.native.retire()
             for prompt, batches in self.foreground.prompt_inputs.items():
                 state = session.prompt_state(prompt)
-                delivery = "unknown" if state.dispatched else "not_applied"
+                delivery = "unknown" if state.may_have_dispatched else "not_applied"
                 for steering in reversed(batches):
                     self.task.settle(steering, delivery)
             self.foreground.prompt_inputs.clear()
@@ -811,21 +850,42 @@ class WorkerRun:
     def _start_turn(self, prompt: int) -> None:
         self.foreground.open_prompts.add(prompt)
         session = self.session
+        state = session.prompt_state(prompt)
         try:
             session_id = session.id
         except Exception:
             session_id = None
-        self.foreground.turn = _Turn(prompt, self.native.usage, session_id=session_id, started_round=self.round)
-        self.door.invocation = self.foreground.turn
-        self.door.invocation_active = lambda: session.prompt_state(prompt).phase == "dispatched"
+        turn = _Turn(
+            prompt,
+            self.native.usage,
+            session_id=session_id,
+            started_round=self.round,
+            invocation_id=state.invocation_id,
+        )
+        door = self.door
+        self.foreground.turn = door.invocation = turn
+        door.invocation_active = lambda: state.in_flight
+        door.confirm_prompt_dispatch = None
+        if isinstance(session, DeferredDispatchSession):
 
-        async def invocation_ended() -> None:
-            # Deliver a terminal tool receipt only after the native prompt ends.
-            async with asyncio.timeout(self.settings.stop_timeout_seconds):
-                await session.ended(prompt)
+            def confirm_dispatch() -> None:
+                if event := session.confirm_prompt_dispatch(prompt):
+                    door.confirm_prompt_dispatch = None
+                    self.prompt_dispatched(event)
 
-        self.door.invocation_ended = invocation_ended
-        self.door.admission_changed()
+            door.confirm_prompt_dispatch = confirm_dispatch
+
+        async def wait_for_question_receipt() -> None:
+            """Wait for the native terminal or confirmation that cancellation did not start."""
+            unsubscribe = session.on_prompt_terminal(prompt, lambda _: turn.question_receipt_ready.set())
+            try:
+                async with asyncio.timeout(self.settings.stop_timeout_seconds):
+                    await turn.question_receipt_ready.wait()
+            finally:
+                unsubscribe()
+
+        door.wait_for_question_receipt = wait_for_question_receipt
+        door.admission_changed()
         self.task.trace("harness.prompt_sent", round=self.round, prompt=prompt)
         if self._borrowed is not None:
             self._borrowed.prompt_started()
@@ -873,11 +933,7 @@ class WorkerRun:
         door = self.door
         paused_before = door.placement_elapsed() if door is not None else 0.0
         try:
-            limit = (
-                None
-                if door is not None and door.placement_waiting
-                else max(self.settings.turn_timeout_seconds - turn.used, 0.001)
-            )
+            limit = None if door is not None and door.placement_waiting else max(self._remaining_turn_time(turn), 0.001)
             async with asyncio.timeout(limit):
                 return await self.native.next_event()
         except TimeoutError:
@@ -887,6 +943,9 @@ class WorkerRun:
         finally:
             paused = (door.placement_elapsed() - paused_before) if door is not None else 0.0
             turn.used += max(0.0, time.monotonic() - started - paused)
+
+    def _remaining_turn_time(self, turn: _Turn) -> float:
+        return self.settings.turn_timeout_seconds - turn.used
 
     def _has_items(self) -> bool:
         return bool(self.foreground.calls) or any(message.text for message in self.foreground.messages.values())
@@ -1001,7 +1060,7 @@ class WorkerRun:
         yield
 
     async def _finish_terminal_reply(self) -> AsyncIterator[dict]:
-        if await self.stop() != "stopped":
+        if await self._request_stop(finish_question=True) != "stopped":
             async for event in self.fail_round("the native turn did not stop after its terminal reply"):
                 yield event
             return
@@ -1017,9 +1076,8 @@ class WorkerRun:
         """End the turn with the answer, the next prompt, a fresh session, or a failure.
 
         The answer is the last message after the turn's last tool activity, when the turn ended ``end_turn`` and
-        the agent reports a successful native completion. Eligible input first goes to the same native
-        session; only the refreshed answer ends the task. A turn without an answer continues with input or fails
-        the task.
+        the agent reports a successful native completion. Pending input is applied before publishing an answer.
+        A turn without an answer continues with input or fails the task.
         """
         turn = self.foreground.turn
         if self.stopped or self.foreground.suspended or self._released.is_set():
@@ -1065,7 +1123,11 @@ class WorkerRun:
 
     def _turn_failure(self, turn: _Turn) -> str | None:
         completion = self.agent.completion(turn.ended or PromptEnded(turn.main, turn.stop, turn.usage, turn.error))
-        return None if completion.outcome == "succeeded" else completion.error or f"native turn {completion.outcome}"
+        if completion.outcome != "succeeded":
+            return completion.error or f"native turn {completion.outcome}"
+        if self.door is not None and not (self.door.listed.is_set() or self.door.called_granted_tool):
+            return "The agent did not reach the session's MCP tools"
+        return None
 
     def _candidate(self) -> _Message | None:
         if self.foreground.activity_since_message or not self.foreground.messages:
@@ -1115,16 +1177,19 @@ class WorkerRun:
         self.foreground.shown += keys(steering.items)
 
     async def prompt_next_now(self) -> None:
-        """Send every batch the turn did not take as the next prompt, oldest first; each is ``applied`` once sent."""
+        """Send pending input to the next invocation, reopening with context if the target forgets history."""
         if self.stopped or self.foreground.suspended or self.foreground.done:
+            return
+        if not self.session.capabilities.continuation:
+            self.task.refresh_history()
+            await self.reopen("native session does not retain conversation history")
             return
         batches, self.foreground.next_prompts = self.foreground.next_prompts, []
         try:
             self.collect_steering(batches)
             extra = [item for batch in batches for item in batch.items]
             self.check_steering_input(extra)
-            items = [*extra, *self.task.backend_state(extra)]
-            text = self.host.renderer.transcript(items)
+            text = self.host.renderer.transcript([*extra, *self.task.backend_state(extra)])
             self.task.trace("harness.steer_prompted", round=self.round, batches=len(batches))
             scheduled = tuple(batches)
             batches.clear()
@@ -1179,6 +1244,15 @@ class WorkerRun:
         turn.cancelled_by_us = True
         turn.cancelling = cancel_in_background(session, self.settings.stop_timeout_seconds)
         return turn.cancelling
+
+    def natural_completion_deadline(self, turn: _Turn, settlement: asyncio.Timeout) -> float | None:
+        """Bound a still-running turn without cutting short its existing settlement timeout."""
+        if (stop_at := settlement.when()) is None:
+            return None
+        turn_end = stop_at - self.settings.stop_timeout_seconds + self._remaining_turn_time(turn)
+        if turn_end > stop_at:
+            settlement.reschedule(turn_end)
+        return max(turn_end, stop_at) if self.task.after_call else turn_end
 
     def drain_recovery_events(self) -> None:
         """Settle tool effects from the old invocation and discard any deferred obsolete wording."""
@@ -1301,7 +1375,7 @@ class WorkerRun:
         self.foreground.activity = self.foreground.activity_since_message = True
 
     def prompt_dispatched(self, event: PromptDispatched) -> None:
-        """Apply only the immutable input attached to this actual native wire handoff."""
+        """Apply the immutable input bound to the confirmed native handoff."""
         if self._borrowed is not None:
             self._borrowed.dispatched(event)
         batches = self.foreground.prompt_inputs.pop(event.prompt, ())
@@ -1313,7 +1387,7 @@ class WorkerRun:
                 prompt=event.prompt,
                 invocation_id=event.invocation_id,
                 steering=steering.id,
-                delivery="local_wire_handoff",
+                delivery=event.evidence,
                 model_consumed=None,
             )
         if self.foreground.turn is not None and self.foreground.turn.main == event.prompt:
@@ -1362,7 +1436,7 @@ class WorkerRun:
         self._ready_app()
 
     def admission_ready(self, event: AdmissionReady) -> None:
-        """Recheck queued calls after placement waiting changed, without making a model or response boundary."""
+        """Recheck queued calls without making a model or response boundary."""
         self._ready_app()
 
     def call_running(self, event: CallRunning) -> None:

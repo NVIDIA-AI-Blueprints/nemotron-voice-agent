@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from loguru import logger
@@ -26,7 +27,7 @@ from nemotron_voice_agent.core.delegation.backend.port import (
     OneShotSource,
     ToolSources,
 )
-from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.config import BackendChoice, CoreSettings
 from nemotron_voice_agent.core.delegation.im.input import BackendTask
 from nemotron_voice_agent.core.delegation.im.session import IMSession
 from nemotron_voice_agent.core.delegation.tables import pick
@@ -35,6 +36,20 @@ from nemotron_voice_agent.core.delegation.tables import pick
 def log_trace(kind: str, **fields: Any) -> None:
     """Log one trace of the core as a debug line named ``core.<kind>``."""
     logger.debug(f"core.{kind} {fields}")
+
+
+def configured_conversation_model(backend: BackendChoice) -> str | None:
+    """Read the selected backend's fixed model without constructing a Core or opening a runtime."""
+    loader = ADAPTERS.get(backend.adapter)
+    configured = getattr(loader(), "configured_conversation_model", None) if loader is not None else None
+    return configured(backend.blocks.get(backend.adapter, {})) if callable(configured) else None
+
+
+def describe_backend_models(direct_models: list[str], fixed_model: str | None) -> dict[str, list[str]]:
+    """Advertise the conversation models and any separate one-shot models."""
+    if fixed_model is None:
+        return {"backend_models": direct_models}
+    return {"backend_models": [fixed_model], "one_shot_models": direct_models}
 
 
 class DelegationCore:
@@ -48,12 +63,16 @@ class DelegationCore:
         *,
         defaults: BackendTask,
         result_format: Any,
+        stateless_backend: AdapterSource | None = None,
         output_steps: AppOutputSteps = lambda observe: (),
         observe: Callable[..., Any] = log_trace,
     ):
         """Hold what each IM session is built from; :func:`build_core` makes these choices."""
         self.settings, self.source, self.one_shot_source = settings, source, one_shot_source
-        self.defaults, self.result_format = defaults, result_format
+        self.fixed_model: str | None = getattr(source, "fixed_model", None)
+        self.stateless_backend = stateless_backend if self.fixed_model else None
+        self.defaults = replace(defaults, model=self.fixed_model) if self.fixed_model else defaults
+        self.one_shot_defaults, self.result_format = defaults, result_format
         self.output_steps, self.observe = output_steps, observe
         self._closing: asyncio.Task | None = None
 
@@ -83,15 +102,18 @@ class DelegationCore:
 
         return OneShotSession(
             self.one_shot_source.new_one_shot(),
-            self.defaults,
+            self.one_shot_defaults,
             self.settings.delegation,
             self.settings.texts,
             observe=self.observe,
         )
 
     async def check_model(self, model: str) -> None:
-        """Raise ``ValueError`` if the backend cannot serve ``model``."""
-        await self.source.check_model(model)
+        """Check models served by either path when the conversation has a fixed runtime model."""
+        if self.stateless_backend is not None and model != self.fixed_model:
+            await self.stateless_backend.check_model(model)
+        else:
+            await self.source.check_model(model)
 
     def unsupported(self, settings: Mapping[str, Any]) -> list[tuple[str, str]]:
         """Return the request settings the backend cannot honor, as ``(param, message)`` pairs."""
@@ -207,6 +229,7 @@ def build_core(
         sources[backend.adapter],
         one_shot_source,
         defaults=defaults,
+        stateless_backend=one_shot_source,
         result_format=result_format,
         output_steps=steps,
         observe=observe,

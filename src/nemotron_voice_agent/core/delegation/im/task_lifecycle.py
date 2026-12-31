@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -124,6 +124,17 @@ class TaskLifecycle:
     async def await_resumption(self) -> None:
         """Keep a paused task addressable, processing controls and genuine settlement wakes only."""
         task = self.task
+        settlement_seen = False
+        observer: asyncio.Task[None] | None = None
+
+        async def observe_settlement(wait: Callable[[], Awaitable[bool]]) -> None:
+            nonlocal settlement_seen
+            try:
+                settlement_seen = await wait()
+            except Exception as exc:
+                task.trace("backend.pause_observation_failed", error_type=type(exc).__name__)
+            if settlement_seen:
+                task.wake.set()
 
         def resume_ready() -> bool:
             return (
@@ -136,6 +147,7 @@ class TaskLifecycle:
         def evidence() -> tuple:
             return (
                 self.want_paused,
+                settlement_seen,
                 task.presentation.input_revision,
                 tuple(waiting.record.id for waiting in task.steering),
                 deepcopy(task.outputs),
@@ -144,28 +156,38 @@ class TaskLifecycle:
 
         observed = evidence()
         await self.wait_paused()
-        while self.stop_reason is None:
-            if task.control.ready():
-                await task.control.process_input()
-                continue
-            if resume_ready():
-                self.suspension_active = False
-                self.pause_outcome = None
-                self._pause_owner = None
-                task.move("queued")
-                task.work.execution_changed()
-                return
-            current = evidence()
-            if self.pause_outcome == "unconfirmed" and current != observed:
+        try:
+            while self.stop_reason is None:
+                if task.control.ready():
+                    await task.control.process_input()
+                    continue
+                if resume_ready():
+                    self.suspension_active = False
+                    self.pause_outcome = None
+                    self._pause_owner = None
+                    task.move("queued")
+                    task.work.execution_changed()
+                    return
+                current = evidence()
+                if self.pause_outcome == "unconfirmed":
+                    if observer is None:
+                        wait = getattr(task.run, "wait_for_suspension_settlement", None)
+                        if callable(wait):
+                            observer = asyncio.create_task(observe_settlement(wait))
+                    if current != observed:
+                        observed = current
+                        self._pause_owner = task.session.spawn(self._confirm_pause())
+                        await self.wait_paused()
+                        continue
                 observed = current
-                self._pause_owner = task.session.spawn(self._confirm_pause())
-                await self.wait_paused()
-                continue
-            observed = current
-            task.wake.clear()
-            if task.control.ready() or resume_ready() or evidence() != observed:
-                continue
-            await task.wake.wait()
+                task.wake.clear()
+                if task.control.ready() or resume_ready() or evidence() != observed:
+                    continue
+                await task.wake.wait()
+        finally:
+            if observer is not None:
+                observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
 
     def request_stop(self, reason: StopReason) -> bool:
         """Ask the task to stop for ``reason``; ``False`` when it had ended or a stop was asked already."""

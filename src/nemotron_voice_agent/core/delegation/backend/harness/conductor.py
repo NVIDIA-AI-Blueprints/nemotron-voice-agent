@@ -32,7 +32,7 @@ from .protocol import (
     Runtime,
     Wake,
 )
-from .runtime import cancel_in_background, give_back
+from .runtime import cancel_in_background, give_back, retire_opening
 
 if TYPE_CHECKING:
     from .adapter import HarnessAdapter
@@ -188,8 +188,9 @@ class HarnessConductor:
                 return outcome
 
             self.door.bind(placed)
-            text = self.host.renderer.conductor_input(given, fresh=self.fresh)
-            if self.fresh and self.blocks:
+            fresh = self.fresh or not session.capabilities.continuation
+            text = self.host.renderer.conductor_input(given, fresh=fresh)
+            if fresh and self.blocks:
                 text = "\n\n".join([*self.blocks, text])
             loop = asyncio.get_running_loop()
             turn = self.turn = _Turn(
@@ -283,6 +284,8 @@ class HarnessConductor:
         if completion.outcome == "succeeded" and turn.control_completed:
             return
         if completion.outcome == "succeeded" and not turn.control_started:
+            if not self.door.listed.is_set():
+                raise ConductorRoundFailed("The agent did not list the control tools: its MCP connection failed")
             raise IncompleteDecision("Conductor response must contain one complete decision call")
         logger.warning(
             "harness.conductor_turn_ended outcome={} error={} control_completed={}",
@@ -302,8 +305,10 @@ class HarnessConductor:
             return
         turn.usage_reported = True
         try:
-            model = self.host.source.endpoint().model
-            model_source = "configured_endpoint"
+            if self.settings.fabric is not None:
+                model, model_source = self.host.source.model, self.host.source.model_source
+            else:
+                model, model_source = self.host.source.endpoint().model, "configured_endpoint"
         except Exception:
             model, model_source = None, "unknown"
         observation = (
@@ -372,7 +377,7 @@ class HarnessConductor:
         if not self.attached:
             raise ConductorRoundFailed("The conductor waits for a listening attachment")
         host, prompt = self.host, host_prompt(self.host)
-        runtime = None
+        runtime = folder = None
         session = door = None
         try:
             runtime = await host.shared(host.conductor_role)
@@ -389,7 +394,8 @@ class HarnessConductor:
             session = await runtime.client.new_session(folder, server, mailbox, role="conductor")
             try:
                 async with asyncio.timeout(self.settings.ready_timeout_seconds):
-                    await door.listed.wait()
+                    if session.capabilities.lists_tools_before_prompt:
+                        await door.listed.wait()
             except TimeoutError:
                 raise RuntimeError("The agent did not list the control tools: its MCP connection failed") from None
             if not self.attached or generation != self._attachment_generation:
@@ -397,12 +403,11 @@ class HarnessConductor:
             if not session.alive or not runtime.client.alive:
                 raise ConductorRoundFailed("The conductor session closed while it opened")
         except BaseException:
-            if session is not None:
-                session.retire()
             if door is not None:
                 host.bridge.close(door, "")
             if runtime is not None:
-                give_back(runtime, session)
+                cleanup = retire_opening(runtime, folder, session)
+                give_back(runtime, session, startup_cleanup=cleanup)
             raise
         self.runtime, self.session, self.door, self.mailbox = runtime, session, door, mailbox
         self.blocks, self.fresh = blocks, True
@@ -460,7 +465,7 @@ class HarnessConductor:
         if turn is None or session is None:
             return ()
         turn.superseded = True
-        if turn.control_started or session.prompt_state(turn.prompt).dispatched:
+        if turn.control_started or session.prompt_state(turn.prompt).may_have_dispatched:
             return turn.delegation_ids
         return ()
 

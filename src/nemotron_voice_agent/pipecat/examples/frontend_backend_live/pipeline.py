@@ -168,7 +168,6 @@ async def bot(runner_args: RunnerArguments) -> None:
         f"Frontend: talker_style={talker_style}, model={frontend_endpoint.model}, "
         f"prompt={prompt_key}, extra_params={frontend_endpoint.extra_params or '(none)'}"
     )
-    logger.info(f"Backend: adapter={core_settings.backend.adapter}, model={endpoints(None).model}")
     turn_end = SmartTurn(cascade.speech)
     stt = build_stt(body, catalog.service("asr"))
     tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel == "cafe")
@@ -187,6 +186,9 @@ async def bot(runner_args: RunnerArguments) -> None:
 
     defaults = backend_defaults(core_settings, endpoints, backend_instructions)
     core = build_core(core_settings, endpoints=endpoints, defaults=defaults, observe=observe_core)
+    logger.info(f"Backend: adapter={core_settings.backend.adapter}, model={core.defaults.model}")
+    if core.one_shot_defaults.model != core.defaults.model:
+        logger.info(f"Backend direct model: {core.one_shot_defaults.model}")
     delegation = ServerDelegation(core_client(core))
     audio_recorder = create_audio_recorder()
 

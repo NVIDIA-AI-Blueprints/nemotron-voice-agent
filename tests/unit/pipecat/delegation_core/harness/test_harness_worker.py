@@ -42,6 +42,7 @@ from nemotron_voice_agent.core.delegation.backend.port import (
     DecisionRejected,
     Pause,
     PlacementExpired,
+    RefusalDetails,
     Resume,
     Start,
     Steer,
@@ -218,6 +219,34 @@ class TurnTests(Harness):
         self.assertEqual([server.name for server in self.host.runtime.client.servers], ["w1", "w2"])
         self.assertTrue(all(session.retired for session in self.host.runtime.client.sessions))
 
+    async def test_fabric_tools_can_be_discovered_during_the_first_invocation(self):
+        profile = {
+            "harness": {"adapter_id": "test.adapter"},
+            "models": {"default": {"provider": "custom", "model": "test-model"}},
+        }
+        for contact in ("list", "call", "none"):
+            with self.subTest(contact=contact):
+                tools = RecordingTools()
+                run = self.make(FakeTaskContext(tools=tools), protocol="fabric", fabric=profile)
+                self.host.bridge.lists = False
+                self.events = run.events()
+                self.seen = [await anext(self.events)]
+                [session] = self.host.runtime.client.sessions
+                [door] = self.host.bridge.doors.values()
+                self.assertFalse(door.listed.is_set())
+                self.assertEqual(session.last_prompt(), 1)
+                if contact == "list":
+                    door.listed.set()
+                if contact == "call":
+                    self.assertTrue(json.loads(await door.call("lookup", {}))["ok"])
+                    self.assertEqual(len(tools.calls), 1)
+                session.answer(1, "m1", "Answer from Fabric.")
+                if contact == "none":
+                    self.assertIn("did not reach", str(await self.failure()))
+                    self.assertEqual(texts(self.seen), [])
+                else:
+                    self.assertEqual(texts(await self.rest()), ["Answer from Fabric."])
+
     async def test_the_first_prompt_keeps_context_and_app_output_roles(self):
         call = {"type": "function_call", "call_id": "call_1", "name": "get_menu", "arguments": "{}"}
         data = '{"conductor_routing_context":{"source_excerpts":[{"text":"Tea."}]}}'
@@ -381,6 +410,50 @@ class SteeringTests(Harness):
             )
         )
 
+    async def test_owned_input_steers_after_the_refused_app_call_finishes(self):
+        session = await self.open()
+        door = self.run.door
+        original_hold = door._hold
+        reply_ready = asyncio.Event()
+        release_call = asyncio.Event()
+
+        async def hold(call):
+            reply = await original_hold(call)
+            reply_ready.set()
+            await release_call.wait()
+            return reply
+
+        door._hold = hold
+        self.task.route = lambda call: "refused"
+        self.task.refusal_details = lambda call_id: RefusalDetails(
+            self.task.work_id, self.task.task_id, call_id, 1, "not_run", "owned", True
+        )
+        collector = self.collecting()
+        self.task.steer_with(STEERING, "steer_1")
+        call = asyncio.Task(door.call("get_menu", {}), loop=asyncio.get_running_loop(), eager_start=True)
+        self.run.steer()
+        try:
+            await asyncio.wait_for(reply_ready.wait(), 1)
+            await until(lambda: bool(self.run.foreground.next_prompts))
+            self.assertEqual(self.task.settled, [])
+            self.assertEqual(session.cancels, 0)
+            release_call.set()
+            refusal = await call
+            self.assertEqual(refusal.details.input_scope, "owned")
+            await until(lambda: session.cancels == 1)
+            session.end(1, "cancelled")
+            await until(lambda: len(session.texts("prompt")) == 2)
+            self.assertIn("Make it two.", session.texts("prompt")[1])
+            await until(lambda: self.task.settled == [("steer_1", "applied")])
+            session.answer(2, "corrected", "Updated result.")
+            self.assertEqual(texts(await collector), ["Updated result."])
+        finally:
+            release_call.set()
+            for pending in (call, collector):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(call, collector, return_exceptions=True)
+
     async def test_hermes_reprompts_the_same_session_with_unapplied_input(self):
         session, collector = await self.opened()
         await self.queue()
@@ -396,6 +469,28 @@ class SteeringTests(Harness):
         self.assertEqual(texts(await collector), ["Updated result."])
         self.assertEqual(self.task.settled, [("steer_1", "applied")])
         self.assertEqual(session.cancels, 1)
+
+    async def test_pending_input_reopens_a_stateless_session_with_full_task_history(self):
+        session = await self.open()
+        session.capabilities = replace(session.capabilities, continuation=False)
+        self.host.runtime.client.capabilities = session.capabilities
+        self.task.steer_with(STEERING, "steer_1")
+        self.run.steer()
+        session.answer(1, "obsolete", "Old result.")
+        collector = self.collecting()
+
+        await until(lambda: len(self.host.runtime.client.sessions) == 2)
+        replacement = self.host.runtime.client.sessions[-1]
+        await until(lambda: replacement.texts("prompt"))
+        [prompt] = replacement.texts("prompt")
+        self.assertIn("Do the task.", prompt)
+        self.assertIn("Make it two.", prompt)
+        self.assertTrue(session.retired)
+        self.assertEqual(len(session.texts("prompt")), 1)
+
+        replacement.answer(1, "corrected", "Updated result.")
+        self.assertEqual(texts(await collector), ["Updated result."])
+        self.assertEqual(self.task.settled, [("steer_1", "applied")])
 
     async def test_steering_a_borrowed_control_wakes_its_reader(self):
         run = self.make()
@@ -676,6 +771,62 @@ class UnderTheImTests(IMCase):
         self.assertEqual((answers(events), events[-1]["type"]), (["What size?"], "response.completed"))
         self.assertEqual(len(native.texts("prompt")), 1)
 
+    async def test_a_blocking_question_can_follow_a_returned_app_result(self):
+        im = self.session(self.runs)
+        admitted = im.admit(ask("Find teas and ask for a size."), delegation_id="D1", settings=MENU_APP)
+        native = await self.prompted(1)
+        run = self.runs.runs[0]
+        native.put(ToolCard("lookup", "mcp__w1__get_menu", {}))
+        lookup = asyncio.create_task(run.door.call("get_menu", {}))
+        outputs = app_outputs(await read_all(admitted.stream, timeout=2), "Green tea at $3")
+        [output] = outputs
+        action = im.ledger.actions[output["call_id"]]
+        self.assertEqual(action.state, "started")
+
+        arguments = {"kind": "question", "message": "What size?", "wait_for_reply": True}
+        refusal = await asyncio.wait_for(run.door.call("caller_message", arguments), 2)
+        self.assertIn("cannot end the current worker turn with a question", refusal)
+        self.assertEqual((native.cancels, run.task.record.questions), (0, []))
+
+        resumed = im.admit_client_request(outputs, delegation_id="D1", settings=MENU_APP)
+        self.assertEqual(await asyncio.wait_for(lookup, 2), "Green tea at $3")
+        native.put(ToolCardEnd("lookup", False, "Green tea at $3"))
+        self.assertEqual(action.state, "done")
+        tool = asyncio.create_task(run.door.call("caller_message", arguments))
+        await until(lambda: native.cancels == 1 or tool.done())
+        self.assertFalse(tool.done())
+        native.end(native.last_prompt(), "cancelled")
+
+        receipt = json.loads(await asyncio.wait_for(tool, 2))
+        events = await read_all(resumed.stream, timeout=2)
+        [question] = run.task.record.questions
+        self.assertEqual((question.open, question.dispatch, question.id), (True, "written", receipt["question_id"]))
+        self.assertEqual((answers(events), events[-1]["type"]), (["What size?"], "response.completed"))
+
+    async def test_a_blocking_question_returns_its_receipt_when_native_cancel_is_unsupported(self):
+        self.host = FakeHost(settings(stop_timeout_seconds=0.05, turn_timeout_seconds=1))
+        self.client = self.host.runtime.client
+        self.runs = Runs(self.host)
+        im = self.session(self.runs)
+        admitted = im.admit(ask("Add a coffee."), delegation_id="D1")
+        native = await self.prompted(1)
+        run = self.runs.runs[0]
+        door = run.door
+        arguments = {"kind": "question", "message": "What size?", "wait_for_reply": True}
+        with mock.patch.object(native, "cancel", return_value="not_dispatched") as cancel:
+            receipt = await asyncio.wait_for(door.call("caller_message", arguments), 2)
+            cancel.assert_awaited_once()
+        [question] = run.task.record.questions
+        self.assertEqual(question.dispatch, "pending")
+        self.assertEqual(await door.call("caller_message", arguments), run.task.texts.stopped_output)
+        self.assertEqual(await run.stop(), "unconfirmed")
+        self.assertFalse(run.task.ended)
+        native.end(native.last_prompt())
+        events = await read_all(admitted.stream, timeout=2)
+        self.assertEqual(json.loads(receipt)["question_id"], question.id)
+        self.assertEqual((question.open, question.dispatch), (True, "written"))
+        self.assertEqual((answers(events), events[-1]["type"]), (["What size?"], "response.completed"))
+
     async def test_a_native_turn_with_no_accepted_decision_gets_one_core_repair(self):
         for ending, repaired in itertools.product(("missing", "disconnected", "refused"), (False, True)):
             with self.subTest(ending=ending, repaired=repaired):
@@ -838,6 +989,78 @@ class UnderTheImTests(IMCase):
         for pending in ("tool_listing", "first_dispatch", "first_completion"):
             with self.subTest(pending=pending):
                 await self.check_paused_native_worker_startup(pending)
+
+    async def test_resume_rechecks_a_late_native_terminal_after_pause_times_out(self):
+        self.host = FakeHost(settings(stop_timeout_seconds=0.025))
+        self.client = self.host.runtime.client
+        targets = (WorkTarget("W1", ("W1.1",)),)
+        self.runs = Runs(
+            self.host, planned(Start(("D1",)), Pause(("D2",), targets), Resume(("D3",), targets)), max_running=2
+        )
+        im = self.session(self.runs, stop_timeout_seconds=0.05)
+        self.addAsyncCleanup(im.close)
+        im.admit(ask("Book dinner on Wednesday."), delegation_id="D1")
+        native = await self.prompted(1)
+        task = self.runs.runs[0].task
+
+        with mock.patch.object(native, "cancel", return_value="not_dispatched") as cancel:
+            im.admit(ask("Pause the booking."), delegation_id="D2")
+            await until(lambda: task.lifecycle.pause_outcome == "unconfirmed")
+            first_pause = task.lifecycle._pause_owner
+            resumed = im.admit(ask("Resume the booking."), delegation_id="D3")
+            await until(lambda: task.lifecycle._pause_owner is not first_pause and task.lifecycle._pause_owner.done())
+            self.assertEqual(task.record.state, "pausing")
+            self.assertEqual(len(native.texts("prompt")), 1)
+
+            native.answer(1, "old", "This answer finished during the pause.")
+            await self.prompted(2)
+            cancel.assert_awaited_once()
+
+        self.assertEqual(len(self.client.sessions), 1)
+        self.assertFalse(task.lifecycle.suspension_active)
+        native.answer(2, "new", "A Wednesday table is available.")
+        self.assertEqual(
+            answers(await read_all(resumed.stream, timeout=2)),
+            [im.texts.resume_requested_line, "A Wednesday table is available."],
+        )
+
+    async def test_resume_rechecks_late_native_startup_without_a_prompt(self):
+        self.host = FakeHost(settings(stop_timeout_seconds=0.025))
+        self.client = self.host.runtime.client
+        targets = (WorkTarget("W1", ("W1.1",)),)
+        self.runs = Runs(
+            self.host, planned(Start(("D1",)), Pause(("D2",), targets), Resume(("D3",), targets)), max_running=2
+        )
+        im = self.session(self.runs, stop_timeout_seconds=0.05)
+        self.addAsyncCleanup(im.close)
+        starting, opened = asyncio.Event(), asyncio.Event()
+        new_session = self.client.new_session
+
+        async def open_late(*args, **kwargs):
+            starting.set()
+            await opened.wait()
+            return await new_session(*args, **kwargs)
+
+        try:
+            with mock.patch.object(self.client, "new_session", side_effect=open_late):
+                im.admit(ask("Book dinner on Wednesday."), delegation_id="D1")
+                await until(starting.is_set)
+                worker = self.runs.runs[0]
+                self.assertIsNone(worker.foreground.turn)
+                im.admit(ask("Pause the booking."), delegation_id="D2")
+                await until(lambda: worker.task.lifecycle.pause_outcome == "unconfirmed")
+
+                resumed = im.admit(ask("Resume the booking."), delegation_id="D3")
+                await until(lambda: not worker.task.lifecycle.want_paused)
+                opened.set()
+                native = await self.prompted(1)
+                native.answer(1, "new", "A Wednesday table is available.")
+                self.assertEqual(
+                    answers(await read_all(resumed.stream, timeout=2)),
+                    [im.texts.resume_requested_line, "A Wednesday table is available."],
+                )
+        finally:
+            opened.set()
 
     async def check_paused_native_worker_startup(self, pending):
         self.host = FakeHost(plain())
@@ -1961,6 +2184,24 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         """Start a ``decide()`` placing into the test's target, with no wait; return its task."""
         return asyncio.ensure_future(self.conductor.decide(given_input, self.target.place))
 
+    async def test_fabric_conductor_can_discover_control_tools_during_the_prompt(self):
+        self.make(
+            protocol="fabric",
+            fabric={
+                "harness": {"adapter_id": "test.adapter"},
+                "models": {"default": {"provider": "custom", "model": "test-model"}},
+            },
+        )
+        self.host.bridge.lists = False
+        task, session = await self.deciding(given(a_request("d_1", "Look up the hours.")))
+        door = self.conductor.door
+        self.assertFalse(door.listed.is_set())
+        door.listed.set()
+        await submit_start(door, "d_1", "Look up the hours.")
+        session.end(1)
+        await task
+        self.assertEqual(len(self.target.decisions), 1)
+
     async def test_one_prompt_per_decide_placed_through_its_door(self):
         self.make()
         works = (an_open_work(), an_ended_work())
@@ -2000,6 +2241,16 @@ class ConductorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.target.decisions, [Steer(("d_new",), (WorkTarget("W1"),))])
         self.assertIs(await self.placed(given(a_request("d_2", "Hours?"), conversation=EARLIER, new_from=1)), session)
         self.assertNotIn("Earlier: book a table.", session.texts("prompt")[1])
+
+    async def test_a_stateless_conductor_gets_full_context_each_time(self):
+        self.make(plain())
+        client = self.host.runtime.client
+        client.capabilities = replace(client.capabilities, continuation=False)
+        session = await self.placed(given(a_request("d_1", "Hi.")))
+        self.assertIs(await self.placed(given(a_request("d_2", "Hours?"), conversation=EARLIER, new_from=1)), session)
+        prompt = session.texts("prompt")[1]
+        self.assertIn("Earlier: book a table.", prompt)
+        self.assertTrue(prompt.startswith(self.host.vocabulary.instructions(3) + "\n\n"))
 
     async def test_a_plain_conductor_reads_its_prompt_atop_the_first(self):
         self.make(plain())

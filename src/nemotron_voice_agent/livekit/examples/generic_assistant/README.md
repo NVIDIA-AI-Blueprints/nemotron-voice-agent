@@ -214,7 +214,7 @@ LIVEKIT_FRONTEND_BACKEND=1 docker compose \
   --profile generic-assistant-livekit/server --profile generic-assistant-livekit/super up -d
 ```
 
-To connect an application to `/v1/live` over WebSocket or WebRTC, start the [standalone LiveKit gateway](../../../../../docs/how-to/use-live-gateway.md#livekit).
+To connect an application to `/v1/live` over WebSocket or WebRTC, start the [standalone LiveKit gateway](../../../../../docs/how-to/use-live-gateway.md#livekit). To run delegated work through NeMo Fabric, refer to [Connect an Agent Harness](../../../../../docs/how-to/connect-an-agent-harness.md#connect-through-nemo-fabric).
 
 ## Voice Selection
 

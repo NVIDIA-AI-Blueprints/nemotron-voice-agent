@@ -42,6 +42,7 @@ from nemotron_voice_agent.pipecat.shared.audio_recorder import AudioDump
 from tests.unit.pipecat import frontend_helpers
 from tests.unit.pipecat.cascade_helpers import FakeSTT, chat_adapters, transcript_turns
 from tests.unit.pipecat.core_helpers import chunk, tool_fragment
+from tests.unit.pipecat.delegation_core.helpers import logged
 
 PROMPTS_FILE = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
 
@@ -106,6 +107,10 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
         async def core_closed():
             case.events.append("core closed")
 
+        def build_core_stub(settings, *, endpoints, defaults, observe):
+            native = replace(defaults, model=case.native_model) if case.native_model is not None else defaults
+            return SimpleNamespace(aclose=core_closed, defaults=native, one_shot_defaults=defaults)
+
         class TurnEnd:
             """Stand-in for the turn settings: the whole-call tests' turn detection, noting the welcome."""
 
@@ -136,6 +141,7 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
             return built
 
         root = pipeline.BotRoot(cascade, core, config.ui_bot.channel, frontend_helpers.CATALOG)
+        self.native_model = None
         self.enterContext(patch.dict(pipeline.LLM_SERVICES, {"json": ScriptedTalker}))
         for name, value in {
             "bot_root": lambda: root,
@@ -143,7 +149,7 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
             "build_stt": lambda body, entry: case.stt,
             "build_tts": lambda body, entry, **kwargs: case.tts,
             "SmartTurn": TurnEnd,
-            "build_core": lambda settings, *, endpoints, defaults, observe: SimpleNamespace(aclose=core_closed),
+            "build_core": build_core_stub,
             "core_client": lambda core, **kwargs: "client",
             "ServerDelegation": Delegation,
             "create_audio_recorder": AudioDump,
@@ -243,6 +249,18 @@ class GreetingTests(BotCase):
         talker = frontend.voice.talker
         self.assertTrue(isinstance(talker, TalkerChat) and not isinstance(talker, TalkerTools))
         self.assertEqual(frontend.voice.routing_format.name, "json_schema")
+
+    async def test_startup_logs_the_resolved_backend_and_the_direct_model(self):
+        self.welcome = False
+        self.native_model = "native-model"
+        state = pipeline.bot_root()
+        direct = state.catalog.model(state.core.backend.slot).model
+
+        with logged("INFO") as lines:
+            await self.run_bot()
+
+        self.assertIn(f"Backend: adapter={state.core.backend.adapter}, model={self.native_model}", lines)
+        self.assertIn(f"Backend direct model: {direct}", lines)
 
     async def test_the_selected_model_gives_the_talker_style_and_level(self):
         case = self

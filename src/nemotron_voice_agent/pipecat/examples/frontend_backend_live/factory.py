@@ -18,6 +18,8 @@ from nemotron_voice_agent.core.delegation.api.service import ResponsesService
 from nemotron_voice_agent.core.delegation.app import (
     DelegationCore,
     build_core,
+    configured_conversation_model,
+    describe_backend_models,
     tool_sources,
 )
 from nemotron_voice_agent.core.delegation.backend.port import EndpointLookup
@@ -33,6 +35,8 @@ from nemotron_voice_agent.core.fbl_prompts import (
 )
 from nemotron_voice_agent.core.live.ports import SessionParts
 from nemotron_voice_agent.core.live.protocol import ProtocolError, SessionConfig
+from nemotron_voice_agent.core.live.server_delegation.responses_client import require_conversation_model
+from nemotron_voice_agent.core.strict_settings import ConfigurationError
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.contract import ServiceStarting
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
     ExampleConfig,
@@ -107,7 +111,8 @@ def core_settings(data: Mapping[str, Any], prompts: Prompts | None = None) -> Co
         hint = catalog_hint(prompts.path)
         if not hint:
             raise
-        raise ValueError(f"{error}{hint}") from None
+        error_type = ConfigurationError if isinstance(error, ConfigurationError) else ValueError
+        raise error_type(f"{error}{hint}") from None
 
 
 def ui_bot_core(config: ExampleConfig) -> CoreSettings:
@@ -204,7 +209,12 @@ def ui_bot_instructions(prompts: Prompts, channel: str) -> Callable[[str], str]:
 
 def core_client(core: DelegationCore) -> LocalResponsesClient:
     """Return the in-process client with the Core's close budget and shutdown callback."""
-    service = ResponsesService(core.session, stateless_session=core.one_shot_session, backend=core)
+    service = ResponsesService(
+        core.session,
+        stateless_session=core.one_shot_session,
+        backend=core,
+        stateless_backend=core.stateless_backend,
+    )
     return LocalResponsesClient(service, close_seconds=core.close_seconds, close_core=core.aclose, work_status=True)
 
 
@@ -223,6 +233,12 @@ def responses_client() -> LocalResponsesClient:
     return core_client(delegation_core())
 
 
+@once
+def conversation_model() -> str | None:
+    """Validate the configured backend's fixed model once before reporting or serving it."""
+    return configured_conversation_model(root().core.backend)
+
+
 async def create_frontend_adapter(
     config: SessionConfig, transport: str, ice_servers: list[dict] | None
 ) -> SessionParts:
@@ -230,7 +246,14 @@ async def create_frontend_adapter(
 
     A service still starting raises ``ProtocolError`` with code ``server_error``, so the client can try again.
     """
-    state = await asyncio.to_thread(root)
+
+    def session_root() -> Root:
+        state = root()
+        if config.delegation.responses is not None:
+            require_conversation_model(config.delegation.responses, conversation_model())
+        return state
+
+    state = await asyncio.to_thread(session_root)
     try:
         await state.readiness.ensure_ready()
     except ServiceStarting as exc:
@@ -260,19 +283,23 @@ async def describe() -> dict:
 
 def _describe() -> dict:
     """Return the adapter's half, the core's half and the backend's models."""
+    conversation_model()
     state, built = root(), delegation_core()
     backend = state.core.backend
     default = endpoint_lookup(state.catalog, backend.slot)(None)
     frontend = state.adapter.describe(state.settings, state.catalog)
+    direct_models = list(dict.fromkeys([default.model, *state.catalog.models(backend.slot)]))
+    direct = (
+        {"direct_model": default.model} if built.fixed_model else {"model": default.model, "base_url": default.base_url}
+    )
     return {
         **frontend,
         "warnings": list(frontend.get("warnings", [])),
-        "backend_models": list(dict.fromkeys([default.model, *state.catalog.models(backend.slot)])),
+        **describe_backend_models(direct_models, built.fixed_model),
         "backend": {
             **built.describe(),
             "slot": backend.slot,
-            "model": default.model,
-            "base_url": default.base_url,
+            **direct,
             "prompt": backend.prompt,
         },
     }

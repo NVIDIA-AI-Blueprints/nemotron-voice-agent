@@ -42,7 +42,7 @@ The guides apply to Pipecat by default. Refer to the linked guides for details o
 | [Frontend/Backend Live on LiveKit](../src/nemotron_voice_agent/livekit/examples/frontend_backend_live/README.md) | Run and configure the standalone gateway or the Café room scenario |
 | [Configure Models (Generic Assistant on LiveKit)](../src/nemotron_voice_agent/livekit/examples/generic_assistant/README.md#configure-models) | Choose the ASR, LLM, and TTS models of the Generic Assistant on LiveKit per profile |
 | [Phone Calls (SIP)](../src/nemotron_voice_agent/livekit/examples/generic_assistant/SIP.md) | Connect a phone number to the Generic Assistant on LiveKit |
-| [Connect an Agent Harness](how-to/connect-an-agent-harness.md) | Deploy Hermes or another Agent Client Protocol (ACP) agent for the Frontend/Backend Live example's harness backend |
+| [Connect an Agent Harness](how-to/connect-an-agent-harness.md) | Run the Frontend/Backend Live example with a NeMo Fabric or Agent Client Protocol (ACP) backend |
 
 ## Welcome Message
 

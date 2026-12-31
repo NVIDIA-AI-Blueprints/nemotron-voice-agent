@@ -272,6 +272,30 @@ class SourceShutdownTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(older.qualified)
                 self.assertFalse(owner.closed)
 
+    async def test_late_native_close_releases_a_linked_continuation(self):
+        source = self.source()
+        owner, client = self.runtime(source)
+        (opening,) = owner._shared["workers"]
+        process = opening.result()
+        loop = asyncio.get_running_loop()
+        completion, local = loop.create_future(), loop.create_future()
+        local.set_result(False)
+        older = source.retirements.register("call", "W1.1", "W1", ())
+        newer = source.retirements.register("call", "W2.1", "W2", ("W1.1",))
+        older.finish(local, runtime=process)
+
+        pending = NativeCleanup("runtime", False, False, completion=completion)
+        with mock.patch.object(client, "wait_closed", return_value=pending):
+            await asyncio.wait_for(owner._close_runtime(process), 1)
+        self.assertFalse(older.qualified)
+        self.assertTrue(process.folder.exists())
+
+        completion.set_result(NativeCleanup("runtime", True, True))
+        await asyncio.wait_for(newer.wait(), 1)
+        self.assertTrue(older.qualified)
+        self.assertFalse(process.folder.exists())
+        self.assertFalse(owner.closed)
+
     async def test_source_join_never_waits_for_another_source(self):
         left, right = self.source(), self.source()
         first, a = self.runtime(left)

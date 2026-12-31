@@ -26,7 +26,9 @@ Use `http://127.0.0.1:7861` for HTTP requests and `ws://127.0.0.1:7861` for WebS
 
 On Cloud, the frontend Talker and Writer default to Nemotron 3.5 Lightning, and the backend Worker defaults to Nemotron 3.5 Super VL. Server defaults to Super VL for both model roles, and Single GPU defaults to Lightning for both. Reasoning is off for the frontend and on for the backend Worker by default.
 
-Set `LLM_SERVICE` to select a frontend model for the deployment. The same key sets the backend default if the backend slot includes it for the active recipe. For Responses delegation, set the required `session.delegation.responses.model` field to a model ID from `backend_models` in `GET /v1/live/info`. The list comes from the configured backend slot and the active recipe. Start the service for the model you select when using local models.
+Set `LLM_SERVICE` to select a frontend model for the deployment. The same key sets the default direct backend model if the backend slot includes it for the active recipe. Start the required local model services before connecting.
+
+For Responses delegation, set the required `session.delegation.responses.model` field to a model ID from `backend_models` in `GET /v1/live/info`. The configured backend slot and active recipe provide this list for direct model backends. Fabric reports the model selected in its runtime profile. [Connect an Agent Harness](connect-an-agent-harness.md#connect-through-nemo-fabric)
 
 In [`examples_registry.yaml`](../../examples_registry.yaml), the gateway reads its frontend `llm`, `asr`, and `tts` slots from `livekit.examples.frontend-backend-live.services`. In the same example entry, set the recipe defaults in `llm_defaults` for the frontend and `backend_llm_defaults` for the backend. Configure backend behavior in `core`. To use a custom service catalog, set `SERVICES_PATH` to its path and keep `settings.yaml` beside it.
 
@@ -98,7 +100,7 @@ Use the route that matches your transport or app operation.
 | `POST /v1/live/sessions` | Start a WebRTC call by sending a Session Description Protocol (SDP) offer. |
 | `WS /v1/live/sessions/{id}/attach` | Send commands and observe new events from an active call on a sideband connection. |
 | `GET /v1/live/sessions/{id}/history` | Inspect the active call's frontend context and shared backend history. |
-| `GET /v1/live/info` | Discover settings, limits, prompt names, and supported backend model IDs in `backend_models`. |
+| `GET /v1/live/info` | Discover settings, limits, prompt names, and backend model IDs in `backend_models`. When present, `one_shot_models` lists the models for `POST /v1/live/delegate`. |
 | `POST /v1/live/delegate` | Run a stateless backend round with the caller history and tools your app supplies. |
 
 ## Connect a Client
@@ -118,6 +120,8 @@ Check the gateway before opening a session. A successful info request confirms r
     ```
 
     With the built-in self-signed certificate on your own local instance, add `--insecure`. For a token-free Pipecat instance, omit the authorization header. For the standalone LiveKit gateway, use `http://127.0.0.1:7861/v1/live/info`. HTTP 200 returns JSON including `backend_models`.
+
+    For an invalid Fabric profile on Pipecat, the info request and WebRTC Responses session setup return HTTP 503. WebSocket Responses sessions receive `server_error` at startup. Check the Voice Agent server logs for the configuration field to correct.
 
 2. Use a model ID from `backend_models` in the client examples below. For a 404 or a token, host, or origin error, refer to [Frontend/Backend Live Troubleshooting](../06-troubleshooting.md#frontendbackend-live).
 
@@ -186,9 +190,11 @@ Choose a mode at startup with `session.delegation.type`. Supply `session.instruc
 
 Set `type: responses` and provide `delegation.responses.model`. Put your backend instructions and the function tools your app authorizes for this session in `delegation.responses.instructions` and `delegation.responses.tools`. The server runs the delegated work and forwards its events inside `response.event`. Your app executes its registered functions. For actions that require approval, verify the caller's confirmation of the exact proposal in the tool before applying the change.
 
+With Fabric, `delegation.responses.model` must match the model in the runtime profile. If `session.update` requests another model, the gateway returns `responses_validation_failed` for that field and keeps the previous session settings. To continue the existing work, [return any pending function outputs](#continue-a-shared-response).
+
 The backend can send multiple caller-facing messages before a response ends. Use `response.completed`, `response.failed`, or `response.incomplete` to tell when it ends. If it ends with app calls to process, follow the continuation procedure below. To choose the adapter or worker limit, refer to [Choose a Backend Adapter](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#choose-a-backend-adapter).
 
-During stateful work, use `caller_message` with `kind: question` and `wait_for_reply: true` when the worker needs an answer to proceed. Core publishes the question, ends the worker's turn, and keeps the question open for the caller's reply. Leave `wait_for_reply` unset to ask a question while the worker continues other work. Core reuses an open question when the same task repeats the same wording on the same caller input.
+During stateful work, use `caller_message` with `kind: question` and `wait_for_reply: true` when the worker needs an answer to proceed. Wait for the worker to receive its outstanding app function results before asking a blocking question. Core blocks new tool calls it manages and publishes the question after the worker's turn ends. If Fabric confirms that cancellation did not start, the turn can finish on its own within its remaining turn budget. Core keeps the question open for the caller's reply. Leave `wait_for_reply` unset to ask a question while the worker continues other work. Core reuses an open question when the same task repeats the same wording on the same caller input.
 
 If the worker finishes before an interim question is published and still needs the answer, it can use the exact question as the entire spoken part of its final reply. Core keeps the question under the same ID and publishes it once.
 

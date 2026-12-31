@@ -6,7 +6,7 @@ The Bluebird Cafe room and the standalone Live gateway share a LiveKit Agents vo
 
 [`examples_registry.yaml`](../../../../../examples_registry.yaml) selects defaults for each recipe from [`services.yaml`](../../../../../services.yaml).
 
-| Profile | Speech Recognition | Talker and Writer | Backend Worker | Text-to-Speech |
+| Profile | Speech Recognition | Talker and Writer | Direct Backend Worker | Text-to-Speech |
 | --- | --- | --- | --- | --- |
 | Cloud | Nemotron ASR Streaming English | Nemotron 3.5 Lightning 30B A3B | Nemotron 3.5 Super VL 120B A12B | Magpie TTS Multilingual |
 | Server | Nemotron ASR Streaming English NIM | Nemotron 3.5 Super VL 120B A12B NIM | Nemotron 3.5 Super VL 120B A12B NIM | Magpie TTS Multilingual NIM |
@@ -45,8 +45,11 @@ Edit `livekit.examples.frontend-backend-live` in the example registry.
 | Key | What It Controls |
 | --- | --- |
 | `services` | The available model and speech service slots. |
-| `llm_defaults` and `backend_llm_defaults` | The default Talker and Writer model and the default Worker model for each recipe. |
+| `llm_defaults` | The default Talker and Writer model for each recipe. |
+| `backend_llm_defaults` | The default direct backend model for each recipe. |
 | `core` and `cafe_core` | The delegation settings for standalone gateway sessions and Café rooms, respectively. |
+
+NeMo Fabric workers use `models.default.model` from their [Fabric runtime profile](../../../../../docs/how-to/connect-an-agent-harness.md#connect-through-nemo-fabric).
 
 To customize the instructions, refer to the [shared Frontend/Backend Live prompt catalog](../../../../../docs/how-to/configure-prompts.md#frontendbackend-live-prompt-catalog).
 

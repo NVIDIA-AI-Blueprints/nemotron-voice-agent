@@ -40,6 +40,7 @@ class AcpAgent:
     Settings: ClassVar[type[StrictSettings]] = StrictSettings
     capabilities: ClassVar[HarnessCapabilities] = HarnessCapabilities()
     runtime_ownership: ClassVar[Literal["process_group", "external"]] = "process_group"
+    default_pass_env: ClassVar[tuple[str, ...]] = ()
 
     @classmethod
     def from_settings(cls, block: Mapping[str, Any]) -> AcpAgent:

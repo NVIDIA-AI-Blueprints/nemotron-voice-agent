@@ -671,6 +671,18 @@ class SettingsCheckTests(Case):
         update = {"type": "session.update", "event_id": event_id, "session": {"delegation": {"responses": responses}}}
         await self.send(update, key)
 
+    async def test_a_mismatched_required_model_leaves_the_running_sessions_settings_intact(self):
+        await self.start()
+        previous = self.session.config
+        self.core.check_conversation_model = mock.AsyncMock(side_effect=ValueError("A fixed model is required."))
+        await self.update({"model": "different-model", "instructions": "Do not apply this update."})
+        error = (await self.client.wait_for("error"))["error"]
+        self.assertEqual((error["code"], error["param"], error["client_event_id"]), (*REFUSED_MODEL, "u1"))
+        self.assertNotIn("session.updated", self.client.kinds())
+        self.assertEqual(self.session.config, previous)
+        await self.delegate()
+        self.assertEqual(self.core.requests[-1]["model"], previous.delegation.responses.model)
+
     async def test_a_refused_setting_is_a_nonfatal_error_and_is_kept(self):
         await self.start()
         await self.update({"model": "bad-model"})

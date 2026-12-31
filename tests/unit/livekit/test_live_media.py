@@ -5,6 +5,7 @@
 
 import asyncio
 import sys
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -12,10 +13,12 @@ import httpx
 import pytest
 import yaml
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from fastapi.testclient import TestClient
 from livekit import rtc
 from livekit.agents import AgentSession, stt
 from livekit.agents.voice import CloseEvent, CloseReason, ErrorEvent
 
+from nemotron_voice_agent.core.delegation.backend.harness import source as harness_source
 from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
 from nemotron_voice_agent.core.live.gateway import LiveSettings
 from nemotron_voice_agent.core.live.gateway.websocket import MAX_EVENT_BYTES
@@ -346,6 +349,97 @@ def test_gateway_refuses_to_start_without_an_api_token(monkeypatch, token):
         gateway.main()
 
     run.assert_not_called()
+
+
+requires_fabric = pytest.mark.skipif(find_spec("nemo_fabric") is None, reason="Fabric SDK is optional")
+
+
+@pytest.mark.parametrize(
+    ("missing", "overrides", "error"),
+    [
+        ("nemo_fabric", {}, r"missing: nemo_fabric.*uv sync --group fabric"),
+        ("mcp", {}, r"missing: mcp.*uv sync --group fabric"),
+        (
+            None,
+            {"models": {"default": {"provider": "custom"}}},
+            r"backend\.harness\.fabric\.models\.default\.model.*Field required",
+        ),
+        (
+            None,
+            {"models": {"default": {"provider": "custom", "api_key": "TEST-PRIVATE-VALUE"}}},
+            r"backend\.harness\.fabric\.models\.default.*use api_key_env",
+        ),
+        pytest.param(
+            None,
+            {"models": {"default": {"provider": "TEST-PRIVATE-VALUE", "model": "test/fabric-worker"}}},
+            r"backend\.harness\.fabric\.models\.default\.provider.*Fabric SDK",
+            marks=requires_fabric,
+        ),
+        pytest.param(
+            None,
+            {"tools": {"enabled": ["TEST-PRIVATE-VALUE"], "blocked": ["TEST-PRIVATE-VALUE"]}},
+            r"backend\.harness\.fabric\.tools.*Fabric SDK",
+            marks=requires_fabric,
+        ),
+        pytest.param(None, {}, None, marks=requires_fabric),
+    ],
+)
+def test_gateway_validates_fabric_before_serving(monkeypatch, missing, overrides, error):
+    """Check the selected Fabric profile at startup without building the backend."""
+    config = backend.example_config()
+    config["core"]["backend"].update(
+        adapter="harness",
+        harness={
+            "protocol": "fabric",
+            "fabric": {
+                "harness": {"adapter_id": "test.fabric.worker"},
+                "models": {"default": {"provider": "custom", "model": "test/fabric-worker"}},
+                **overrides,
+            },
+        },
+    )
+    monkeypatch.setattr(backend, "example_config", lambda: config)
+    monkeypatch.setattr(harness_source, "find_spec", lambda name: None if name == missing else object())
+    load = Mock(return_value=SimpleNamespace(recipe="server", llm_model="test/frontend"))
+    monkeypatch.setattr(gateway, "load_config", load)
+    monkeypatch.setattr(gateway, "backend_models", lambda _: ["test/direct-backend"])
+    build = Mock(side_effect=AssertionError("The gateway must build Core lazily"))
+    monkeypatch.setattr(gateway, "create_core", build)
+    load_prompts = Mock(wraps=backend.load_prompts)
+    monkeypatch.setattr(backend, "load_prompts", load_prompts)
+
+    settings = LiveSettings(api_token="test-token")
+    if error:
+        with pytest.raises(ValueError, match=error) as refused:
+            create_app(settings)
+        assert "TEST-PRIVATE-VALUE" not in str(refused.value)
+        load.assert_not_called()
+    else:
+        app = create_app(settings)
+        load_prompts.assert_called_once_with()
+        with TestClient(app) as client:
+            headers = {"Authorization": "Bearer test-token"}
+            info = client.get("/v1/live/info", headers=headers).json()
+            assert info["backend_models"] == ["test/fabric-worker"]
+            assert info["one_shot_models"] == ["test/direct-backend"]
+            session = {
+                "model": "live-1",
+                "delegation": {"type": "responses", "responses": {"model": "test/direct-backend"}},
+            }
+            peer = Mock(side_effect=AssertionError("The peer must not be built"))
+            monkeypatch.setattr(gateway, "LivePeer", peer)
+            response = client.post(
+                "/v1/live/sessions",
+                json={
+                    "transport": {"type": "webrtc", "sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"},
+                    "session": session,
+                },
+                headers=headers,
+            )
+            assert response.status_code == 400
+            assert response.json()["error"]["param"] == "session.delegation.responses.model"
+            peer.assert_not_called()
+    build.assert_not_called()
 
 
 def test_gateway_starts_one_worker_even_with_host_concurrency(monkeypatch):

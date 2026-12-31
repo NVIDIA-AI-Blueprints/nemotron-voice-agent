@@ -34,6 +34,7 @@ CAFE_TOOLS = [
         "type": "function",
         "name": "manage_cart",
         "description": (
+            "For menu prices, use get_menu. Change the cart only when the caller requests a change. "
             "Use view to check the current cart or find an existing line for an edit. Use order_status to answer "
             "whether the latest pickup order was placed. Add uses a menu item ID "
             "and the options requested for the new item. Changes return the updated cart and total. Each "
@@ -108,10 +109,7 @@ CAFE_TOOLS = [
                 },
                 "confirmed": {
                     "type": "boolean",
-                    "description": (
-                        "True only when the caller explicitly asks to submit the cart. "
-                        "Use manage_cart to answer cart or price questions."
-                    ),
+                    "description": "True only when the caller explicitly asks to submit the cart.",
                 },
                 "continue_work": {
                     "type": "boolean",

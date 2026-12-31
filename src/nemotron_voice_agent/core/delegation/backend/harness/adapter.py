@@ -24,9 +24,9 @@ from nemotron_voice_agent.core.delegation.backend.port import (
 from .bridge import Door
 from .conductor import HarnessConductor
 from .control import BorrowedControl
-from .protocol import Role, Runtime
+from .protocol import NativeCleanup, Role, Runtime
 from .render import Renderer
-from .runtime import RuntimeOpener, RuntimeProcess
+from .runtime import RuntimeOpener, RuntimeProcess, retire_opening
 from .sessions import SessionPool
 from .worker import WorkerRun
 
@@ -87,8 +87,8 @@ class HarnessAdapter:
         return {
             "backend": "harness",
             "protocol": self.settings.protocol_name,
-            "model": self.source.endpoint().model,
-            "model_source": "configured_endpoint",
+            "model": self.source.model,
+            "model_source": self.source.model_source,
         }
 
     def conductor(self) -> HarnessConductor | SteerOpenWork:
@@ -116,7 +116,9 @@ class HarnessAdapter:
 
     def _start_native(self, task: TaskContext) -> WorkerRun:
         """Create a native worker and pool idle sessions; neither opens until its events are read."""
-        model, served = task.request().get("model"), self.source.endpoint().model
+        model, served = task.request().get("model"), self.source.model
+        if self.source.fixed_model is not None and model not in (None, served):
+            raise ValueError(f"The harness runs {served!r}; it cannot serve the model {model!r}")
         if model not in (None, served):
             logger.info(f"harness.other_model task={task.task_id} model={model!r}: the agent runs its own model")
         self.pool.open()
@@ -222,6 +224,15 @@ class HarnessAdapter:
             receipt = receipt or process.cleanup_receipt
             if receipt.confirmed and receipt.scope == "runtime":
                 self.retirements.native_retired(process)
+            elif receipt.completion is not None:
+
+                def confirm(done: asyncio.Future[NativeCleanup]) -> None:
+                    if not done.cancelled() and done.exception() is None:
+                        final = done.result()
+                        if final.confirmed and final.scope == "runtime":
+                            self.retirements.native_retired(process)
+
+                receipt.completion.add_done_callback(confirm)
 
     def _drain_runtime(self, process: Runtime) -> None:
         task = asyncio.create_task(self._close_runtime(process), name="harness-runtime-drain")
@@ -350,21 +361,24 @@ class HarnessAdapter:
         name = process.server_name(role.prefix)
         door = self.own_door(Door(name))
         server = self.bridge.open(door)
-        session = None
+        session = folder = None
         try:
             folder = process.session_folder(name)
             self.settings.agent.prepare(folder, "")
             session = await process.client.new_session(folder, server, asyncio.Queue(), role=role.name)
-            async with asyncio.timeout(self.settings.ready_timeout_seconds):
-                await door.listed.wait()
+            if session.capabilities.lists_tools_before_prompt:
+                async with asyncio.timeout(self.settings.ready_timeout_seconds):
+                    await door.listed.wait()
             logger.debug(f"harness.first_session_opened role={role.name} server={name}")
         except Exception as exc:
             # The warm-up only saves time: the first task opens its own session either way.
             logger.warning(f"harness.first_session_failed role={role.name} {type(exc).__name__}: {exc}")
         finally:
+            self.bridge.close(door, "")
             if session is not None:
                 session.retire()
-            self.bridge.close(door, "")
+            else:
+                retire_opening(process, folder, None)
 
 
 def _lost(opening: asyncio.Future) -> bool:

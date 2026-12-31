@@ -12,7 +12,7 @@ from nemotron_voice_agent.core.catalog import load_catalog
 from nemotron_voice_agent.core.delegation.api.local import LocalResponsesClient
 from nemotron_voice_agent.core.delegation.api.service import ResponsesService
 from nemotron_voice_agent.core.delegation.app import build_core, log_trace, tool_sources
-from nemotron_voice_agent.core.delegation.config import CoreSettings
+from nemotron_voice_agent.core.delegation.config import CoreSettings, DelegationSettings
 from nemotron_voice_agent.core.delegation.im.input import BackendTask
 from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
 from nemotron_voice_agent.core.fbl_prompts import Prompts, load_prompts
@@ -35,10 +35,11 @@ def core_settings(*, cafe: bool = False, prompts: Prompts | None = None) -> Core
     return CoreSettings.parse(config["cafe_core"] if cafe else config["core"], prompts.core)
 
 
-def frontend_settings(*, cafe: bool = False) -> dict:
+def frontend_settings(*, cafe: bool = False, delegation: DelegationSettings | None = None) -> dict:
     """Read the frontend presentation settings for room and Live API sessions."""
     cascade = example_config().get("frontend", {}).get("cascade", {})
-    delegation = core_settings(cafe=cafe).delegation
+    if delegation is None:
+        delegation = core_settings(cafe=cafe).delegation
     return {
         "memory": ContextConfig.model_validate(cascade.get("memory") or {}),
         "delegation_settings": AppWaitConfig.model_validate(cascade.get("delegation") or {}),
@@ -54,7 +55,7 @@ def _backend_entries(catalog: dict, recipe: str, keys: list[str]) -> dict[str, d
 
 
 def backend_models(recipe: str) -> list[str]:
-    """List the backend model IDs accepted by the configured recipe."""
+    """List the direct model IDs accepted by the configured recipe."""
     config = example_config()
     entries = _backend_entries(load_catalog(), recipe, config["services"][core_settings().backend.slot])
     return list(dict.fromkeys(entry["model_id"] for entry in entries.values()))
@@ -98,7 +99,12 @@ def create_core(recipe: str, *, cafe: bool = False, observe: Callable[..., None]
         instructions = f"{instructions}\n\n{prompts.text('Channel', 'cafe')}"
     defaults = BackendTask(model=endpoint(None).model, instructions=instructions, tools=[])
     core = build_core(settings, endpoints=endpoint, defaults=defaults, observe=observe)
-    service = ResponsesService(core.session, stateless_session=core.one_shot_session, backend=core)
+    service = ResponsesService(
+        core.session,
+        stateless_session=core.one_shot_session,
+        backend=core,
+        stateless_backend=core.stateless_backend,
+    )
     return LocalResponsesClient(service, close_seconds=core.close_seconds, close_core=core.aclose, work_status=True)
 
 

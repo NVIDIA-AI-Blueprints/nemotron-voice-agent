@@ -105,6 +105,10 @@ class LocalResponsesClient:
         """Return the model object (``GET /v1/models/{model}``); ``ValueError`` if the core does not serve it."""
         return round_trip(await _refusals_as_json(self.service.retrieve_model(round_trip(model))))
 
+    async def check_conversation_model(self, model: str) -> None:
+        """Enforce the local backend's required conversation model if it has one."""
+        self.service.check_conversation_model(model)
+
     async def set_attachment(self, conversation_id: str, attached: bool) -> dict:
         """Apply the core listener fence through the same JSON boundary as remote calls."""
         return round_trip(await _refusals_as_json(self.service.set_attachment(round_trip(conversation_id), attached)))

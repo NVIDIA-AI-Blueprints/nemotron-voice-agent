@@ -43,7 +43,7 @@ class InputRecovery:
             or run.foreground.cards_open
             or run.foreground.forwarded
             or door.calls_pending_for(turn)
-            or not session.prompt_state(turn.main).dispatched
+            or not session.prompt_state(turn.main).may_have_dispatched
         ):
             return None
         try:
@@ -54,7 +54,6 @@ class InputRecovery:
             )
         except ContextBudgetExceeded:
             return None
-        run.task.trace("harness.input_recovery_requested", prompt=turn.main, invocation_id=turn.invocation_id)
         return cls(run, turn, door, session)
 
     async def finish(self) -> AsyncIterator[dict]:
@@ -73,6 +72,7 @@ class InputRecovery:
             or not run.task.can_dispatch()
         ):
             return
+        run.task.trace("harness.input_recovery_requested", prompt=turn.main, invocation_id=turn.invocation_id)
         terminal = session.prompt_state(turn.main).terminal
         if terminal is not None and terminal.terminal_confirmed and session.quiescent:
             run.drain_recovery_events()
@@ -90,13 +90,17 @@ class InputRecovery:
         pause = run.pause_admissions()
         failure = None
         try:
-            async with asyncio.timeout(run.settings.stop_timeout_seconds):
+            async with asyncio.timeout(run.settings.stop_timeout_seconds) as deadline:
                 if pause is None:
                     raise RuntimeError("the old invocation's admission cannot be paused")
+                turn_end = None
                 cancel = run.cancel_turn()
                 if cancel is not None:
-                    await asyncio.shield(cancel)
-                await session.ended(turn.main)
+                    dispatch = await asyncio.shield(cancel)
+                    if dispatch == "not_dispatched" and turn.main in session.outstanding:
+                        turn_end = run.natural_completion_deadline(turn, deadline)
+                async with asyncio.timeout_at(turn_end):
+                    await session.ended(turn.main)
                 await session.idle()
                 await door.drain_admissions()
                 run.drain_recovery_events()

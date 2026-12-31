@@ -59,6 +59,7 @@ class HermesAgent(AcpAgent):
     turns_per_process: ClassVar[int | None] = 4
     Settings: ClassVar[type[HermesSettings]] = HermesSettings
     runtime_ownership = "external"
+    default_pass_env = ("HERMES_HOME",)
 
     def __init__(self, *, instructions_file: str, command_guard: str):
         """Take Hermes's instructions file and the guard put before a prompt starting with ``/``."""

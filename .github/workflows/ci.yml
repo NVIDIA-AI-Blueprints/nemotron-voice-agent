@@ -46,10 +46,10 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: Install dependencies
-        run: uv sync --locked
+        run: uv sync --locked --group fabric
 
       - name: Run unit tests
-        run: uv run pytest tests/unit/core tests/unit/sidecars tests/unit/pipecat tests/test_docs_review_receipt.py -v
+        run: uv run --locked --group fabric pytest tests/unit/core tests/unit/sidecars tests/unit/pipecat tests/test_docs_review_receipt.py -v
 
   livekit-tests:
     name: LiveKit unit tests (pytest)
@@ -62,10 +62,10 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: Install dependencies
-        run: uv sync --locked
+        run: uv sync --locked --group fabric
 
       - name: Run unit tests
-        run: uv run pytest tests/unit/livekit -v
+        run: uv run --locked --group fabric pytest tests/unit/livekit -v
 
   pipecat-evals:
     name: Pipecat eval smoke

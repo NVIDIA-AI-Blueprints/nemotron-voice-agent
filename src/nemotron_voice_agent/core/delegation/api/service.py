@@ -84,12 +84,14 @@ class ResponsesService:
         *,
         stateless_session: Callable[[], IMSession],
         backend: BackendRules,
+        stateless_backend: BackendRules | None = None,
     ):
         """Serve the conversations of a core whose IM sessions ``new_session`` makes, one for each conversation.
 
         ``new_session`` gets each session's ``room`` and ``on_closed`` hooks as keywords.
         """
         self.new_session, self.stateless_session, self.backend = new_session, stateless_session, backend
+        self.stateless_backend = stateless_backend
         self.sessions: dict[str, IMSession] = {}
         self.conversations: dict[str, dict] = {}
         self.created_at = int(time.time())
@@ -225,6 +227,13 @@ class ResponsesService:
         await self.backend.check_model(model)
         return {"id": model, "object": "model", "created": self.created_at, "owned_by": MODEL_OWNER}
 
+    def check_conversation_model(self, model: str | None) -> None:
+        """Enforce the conversation model when its rules are distinct from the stateless backend's."""
+        if model and self.stateless_backend is not None:
+            for param, message in self.backend.unsupported({"model": model}):
+                if param == "model":
+                    raise InvalidRequest(message, param=param)
+
     async def create_response(
         self, params: dict, *, caller_context: CallerContext | None = None
     ) -> ResponseStream | StatelessStream:
@@ -238,6 +247,13 @@ class ResponsesService:
             return await self._stateless(params, input_items)
         im = self._session(params["conversation"])
         delegation_id, settings = metadata.get(DELEGATION_ID), request_settings(params)
+        try:
+            self.check_conversation_model(settings.get("model"))
+        except InvalidRequest:
+            if not input_items or any(item.get("type") != "function_call_output" for item in input_items):
+                raise
+            # Outputs acknowledge existing calls using the conversation's own model.
+            del settings["model"]
         if clients_own(input_items, metadata):
             admission = im.admit_client_request(input_items, delegation_id=delegation_id, settings=settings)
         else:
@@ -259,12 +275,15 @@ class ResponsesService:
         input_items, _ = checked({"input": [], **params})
         history = [] if params.get("conversation") is None else self._session(params["conversation"]).history
         settings = request_settings(params)
+        backend = (
+            self.stateless_backend if params.get("conversation") is None and self.stateless_backend else self.backend
+        )
         if "model" in settings:
             try:
-                await self.backend.check_model(settings["model"])
+                await backend.check_model(settings["model"])
             except ValueError as refused:
                 raise InvalidRequest(str(refused), param="model") from None
-        unsupported = self.backend.unsupported(settings)
+        unsupported = backend.unsupported(settings)
         if unsupported:
             named = "; ".join(f"{param}: {message}" for param, message in unsupported)
             raise InvalidRequest(f"Unsupported settings: {named}", param=unsupported[0][0])
@@ -273,6 +292,11 @@ class ResponsesService:
 
     async def _stateless(self, params: dict, input_items: list[dict]) -> StatelessStream:
         """Admit a stateless request in a one-shot IM session kept nowhere, which its stream ends with the response."""
+        if self.stateless_backend is not None and (model := params.get("model")):
+            try:
+                await self.stateless_backend.check_model(model)
+            except ValueError as refused:
+                raise InvalidRequest(str(refused), param="model") from None
         for index, item in enumerate(input_items):
             if item.get("type") == "function_call_output" and isinstance(output := item.get("output"), list):
                 try:

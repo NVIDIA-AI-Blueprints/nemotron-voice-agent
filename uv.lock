@@ -1934,6 +1934,42 @@ wheels = [
 ]
 
 [[package]]
+name = "nemo-fabric"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nemo-fabric-runtime" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4f/ca/483374bcb1b212203ad231a42f8b19b0f15a8cb335662ff39a6db1af34c7/nemo_fabric-0.8.0-py3-none-any.whl", hash = "sha256:c902ece503e647f36ad02fbfefb98f777364c23091536705d151da3ffcada691", size = 7902, upload-time = "2026-12-16T23:29:30.956Z" },
+]
+
+[[package]]
+name = "nemo-fabric-evidence"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/44/87/885bc8102e08e20e407d677f6295c69b3d2c5b50542d7c6ac15065041ade/nemo_fabric_evidence-0.8.0-py3-none-any.whl", hash = "sha256:cfd1af9f1d2df37cfa636e8e60c3cb9c61500092299164f9847b3eecbcd12f87", size = 16909, upload-time = "2026-12-16T23:29:25.062Z" },
+]
+
+[[package]]
+name = "nemo-fabric-runtime"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "nemo-fabric-evidence" },
+    { name = "pydantic" },
+    { name = "typing-extensions" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/30/55/0238213cf7c4e444d7896a29669a1b9e891f9db9d110a691a3d17abaf242/nemo_fabric_runtime-0.8.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:bca011786e8b92c8814a68b6c82aed58a360925cc5d6d515721adff999d2e1bb", size = 4117482, upload-time = "2026-12-16T23:29:18.389Z" },
+    { url = "https://files.pythonhosted.org/packages/47/9f/42a67afc46d6484c1300b42eb190bfa73556c54a202eaaa34f2243fee522/nemo_fabric_runtime-0.8.0-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:e03c3e39f79885ea7239a484f7be82851887779b89fb5eae666d56448b91fc7d", size = 3930906, upload-time = "2026-12-16T23:29:40.278Z" },
+    { url = "https://files.pythonhosted.org/packages/5a/1c/592ca3f4b8963ef8e897f6d67f98abf2196e2d6220d1c82bcd9fab131deb/nemo_fabric_runtime-0.8.0-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:3f501d2d98295281f1fe1f6ed68566e6bc2b076371c44ab55ed768721ca7aa10", size = 4182780, upload-time = "2026-12-16T23:30:05.467Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/e7/a1ac9db044e05556497b57b9b2b759cb99b1697efe0bad5a82db4a2d9732/nemo_fabric_runtime-0.8.0-cp311-abi3-win_amd64.whl", hash = "sha256:11bcf49394f367a41106bf422350f2b805a213f150cea992edc8b98cc09c4fd3", size = 4135716, upload-time = "2026-12-16T23:30:25.686Z" },
+]
+
+[[package]]
 name = "nemotron-voice-agent"
 version = "2.5.0"
 source = { editable = "." }
@@ -1963,6 +1999,10 @@ dev = [
 ]
 eval = [
     { name = "pipecat-ai", extra = ["evals"] },
+]
+fabric = [
+    { name = "mcp" },
+    { name = "nemo-fabric" },
 ]
 harness = [
     { name = "agent-client-protocol" },
@@ -2015,6 +2055,10 @@ dev = [
     { name = "ruff", specifier = ">=0.15.6" },
 ]
 eval = [{ name = "pipecat-ai", extras = ["evals"], specifier = "==1.18.0" }]
+fabric = [
+    { name = "mcp", specifier = ">=2.2.0" },
+    { name = "nemo-fabric", specifier = "==0.8.0" },
+]
 harness = [
     { name = "agent-client-protocol", specifier = "==0.9.0" },
     { name = "mcp", specifier = ">=2.2.0" },

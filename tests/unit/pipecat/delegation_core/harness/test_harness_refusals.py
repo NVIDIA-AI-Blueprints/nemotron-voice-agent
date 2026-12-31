@@ -321,6 +321,64 @@ class NativeRefusalFlowTests(helpers.IMCase):
         self.assertEqual(len(self.host.runtime.client.sessions), 1)
         await im.close()
 
+    async def test_declined_cancel_waits_for_old_turn_and_keeps_its_tools_fenced(self):
+        im, run, native, first_read = await self.open_worker(timeout=0.05)
+        declined = asyncio.Event()
+
+        async def cancel():
+            declined.set()
+            return "not_dispatched"
+
+        native.cancel = cancel
+        newer_read = await self.correct(im, run)
+        await until(declined.is_set)
+        try:
+            await asyncio.sleep(0.1)
+            self.assertFalse(run.task.ended)
+            self.assertEqual(await run.door.call("lookup", {}), im.texts.not_run_output)
+            self.assertEqual(len(native.texts("prompt")), 1)
+            native.answer(1, "old", "The superseded answer.")
+            self.assertIs(await self.prompted(2), native)
+            self.assertIn("Only green tea.", native.texts("prompt")[1])
+            native.answer(2, "final", "Green tea is available.")
+            replies = await asyncio.wait_for(asyncio.gather(first_read, newer_read), 2)
+            heard = [answer for events in replies for answer in helpers.answers(events)]
+            self.assertNotIn("The superseded answer.", heard)
+            self.assertIn("Green tea is available.", heard)
+        finally:
+            for prompt in native.outstanding:
+                native.end(prompt, stop="cancelled")
+            await im.close()
+
+    async def test_declined_cancel_cannot_give_an_expired_invocation_a_fresh_budget(self):
+        im, run, native, first_read = await self.open_worker(timeout=5)
+        cancelling, decline = asyncio.Event(), asyncio.Event()
+
+        async def cancel():
+            cancelling.set()
+            await decline.wait()
+            return "not_dispatched"
+
+        native.cancel = cancel
+        newer_read = await self.correct(im, run)
+        self.observe_settlements(run)
+        try:
+            await until(cancelling.is_set)
+            run.foreground.turn.used = run.settings.turn_timeout_seconds
+            decline.set()
+            await until(lambda: run.task.ended, timeout=1)
+            self.assertEqual(native.outstanding, {1})
+            self.assertEqual(self.host.runtime.places, 1)
+            native.end(1)
+            events = await self.finish_successor(run, (first_read, newer_read))
+            self.assertTrue(any(reply[-1]["type"] == "response.failed" for reply in events))
+        finally:
+            decline.set()
+            for prompt in native.outstanding:
+                native.end(prompt, stop="cancelled")
+            await im.close()
+            await asyncio.gather(first_read, newer_read, return_exceptions=True)
+
     async def test_recovery_never_turns_provider_failure_or_token_cap_into_a_fresh_prompt(self):
         for stop, error in (("max_tokens", None), ("cancelled", "provider failed")):
             with self.subTest(stop=stop, error=error):

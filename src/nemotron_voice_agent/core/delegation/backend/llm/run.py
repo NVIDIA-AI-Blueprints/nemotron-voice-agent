@@ -330,11 +330,13 @@ class LlmRun:
         retryable: Retryable,
         parent: BackendRun | None = None,
         prepare: Callable[[], Awaitable[None]] | None = None,
+        model_override: str | None = None,
     ):
         """Run ``task``; nothing is called before :meth:`events`."""
         self.task, self.providers, self.sources = task, providers, tuple(tools)
         self.parent = parent
         self._prepare = prepare
+        self._model_override = model_override
         self.settings, self.retryable = settings, retryable
         self.round = 0
         self.done = False
@@ -547,6 +549,8 @@ class LlmRun:
         # A typed update can change the next round's settings when it lands.
         self._settle_held("applied")
         request = self.task.request()
+        if self._model_override is not None:
+            request = {**request, "model": self._model_override}
         provider = self.providers(request.get("model"))
         payload = self._payload(request, history)
         self.task.trace("backend.started", round=self.round, attempt=tries + 1, model=payload.get("model"))

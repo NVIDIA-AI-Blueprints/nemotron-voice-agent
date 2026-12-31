@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
 import yaml
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StrictStr, with_config
+
+
+class ConfigurationError(ValueError):
+    """A configuration refusal with a message safe to log without its traceback."""
 
 
 class StrictSettings(BaseModel):
@@ -31,6 +36,19 @@ def _not_blank(text: str) -> str:
 
 
 Text = Annotated[StrictStr, AfterValidator(_not_blank)]
+
+
+def _absolute_host_path(path: Path) -> Path:
+    try:
+        expanded = path.expanduser()
+    except RuntimeError:
+        raise ConfigurationError("could not resolve the home directory in this path") from None
+    if not expanded.is_absolute():
+        raise ConfigurationError("must be an absolute path (or start with ~)")
+    return expanded
+
+
+AbsoluteHostPath = Annotated[Path, AfterValidator(_absolute_host_path)]
 
 
 def _from_yaml(schema: Any) -> Any:
