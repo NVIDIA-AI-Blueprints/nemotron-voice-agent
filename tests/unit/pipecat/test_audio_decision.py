@@ -38,11 +38,17 @@ EMOTION = AudioDecisionQuestion(
 
 
 class _FakeWebSocket:
-    def __init__(self, responses: list[dict]):
+    def __init__(self, responses: list[dict], *, close_when_done: bool = False):
         self.sent_json: list[dict] = []
         self.sent_audio: list[bytes] = []
-        self._responses = list(responses)
+        self._responses: asyncio.Queue[dict] = asyncio.Queue()
+        for response in responses:
+            self.respond(response)
+        self._close_when_done = close_when_done
         self._audio_received = asyncio.Event()
+
+    def respond(self, payload: dict) -> None:
+        self._responses.put_nowait(payload)
 
     async def send(self, payload: str | bytes) -> None:
         if isinstance(payload, str):
@@ -56,14 +62,21 @@ class _FakeWebSocket:
 
     async def __anext__(self) -> str:
         await self._audio_received.wait()
-        if not self._responses:
-            await asyncio.sleep(10)
+        if self._responses.empty() and self._close_when_done:
             raise StopAsyncIteration
-        return json.dumps(self._responses.pop(0))
+        return json.dumps(await self._responses.get())
 
 
 def _pcm(ms: int) -> bytes:
     return b"\x00\x00" * int(SAMPLE_RATE * ms / 1000)
+
+
+def _score(audio_seconds: float, finished: float) -> dict:
+    return {
+        "type": "answers",
+        "audio_seconds": audio_seconds,
+        "answers": [{"id": "turn", "probs": {TURN_OPTIONS[0]: finished, TURN_OPTIONS[1]: 1 - finished}}],
+    }
 
 
 def test_streams_turn_and_emotion_audio_only_and_emits_live_updates() -> None:
@@ -74,26 +87,19 @@ def test_streams_turn_and_emotion_audio_only_and_emits_live_updates() -> None:
                 {"role": "assistant", "content": "Old assistant reply"},
             ]
         )
-        fake_ws = _FakeWebSocket(
-            [
-                {
-                    "type": "answers",
-                    "audio_seconds": 0.4,
-                    "latency_ms": 28.0,
-                    "answers": [
-                        {"id": "turn", "probs": {TURN_OPTIONS[0]: 0.94, TURN_OPTIONS[1]: 0.06}},
-                        {
-                            "id": "emotion",
-                            "probs": {
-                                "Frustrated, annoyed, impatient, or angry.": 0.72,
-                                "Happy, pleased, or cheerful.": 0.05,
-                                "Neutral and calm.": 0.23,
-                            },
-                        },
-                    ],
-                }
-            ]
+        answer = _score(0.1, 0.94)
+        answer["latency_ms"] = 28.0
+        answer["answers"].append(
+            {
+                "id": "emotion",
+                "probs": {
+                    "Frustrated, annoyed, impatient, or angry.": 0.72,
+                    "Happy, pleased, or cheerful.": 0.05,
+                    "Neutral and calm.": 0.23,
+                },
+            }
         )
+        fake_ws = _FakeWebSocket([answer, answer])
 
         @asynccontextmanager
         async def fake_connect(*_args, **_kwargs):
@@ -120,10 +126,10 @@ def test_streams_turn_and_emotion_audio_only_and_emits_live_updates() -> None:
         )
         analyzer.set_sample_rate(SAMPLE_RATE)
 
-        with patch("nemotron_voice_agent.pipecat.shared.audio_decision.connect", fake_connect):
+        with patch("nemotron_voice_agent.core.audio_decision.connect", fake_connect):
             assert analyzer.append_audio(_pcm(100), is_speech=True) == EndOfTurnState.INCOMPLETE
             for _ in range(20):
-                if updates:
+                if len(updates) == 2:
                     break
                 await asyncio.sleep(0.01)
 
@@ -132,7 +138,7 @@ def test_streams_turn_and_emotion_audio_only_and_emits_live_updates() -> None:
             assert start["messages"] == []
             assert [q["id"] for q in start["questions"]] == ["turn", "emotion"]
 
-            assert len(updates) == 1
+            assert len(updates) == 2
             assert updates[0].finished == pytest.approx(0.94)
             assert updates[0].answers["emotion"]["frustrated"] == pytest.approx(0.72)
 
@@ -141,6 +147,76 @@ def test_streams_turn_and_emotion_audio_only_and_emits_live_updates() -> None:
             assert len(ends) == 1
             assert ends[0].by_model is True
             assert ends[0].finished == pytest.approx(0.94)
+            await analyzer.cleanup()
+
+    asyncio.run(run())
+
+
+def test_dialog_dcn_waits_for_a_score_covering_the_latest_speech() -> None:
+    async def run() -> None:
+        fake_ws = _FakeWebSocket([])
+        updates: asyncio.Queue[AudioDecisionUpdate] = asyncio.Queue()
+
+        @asynccontextmanager
+        async def fake_connect(*_args, **_kwargs):
+            yield fake_ws
+
+        async def score(audio_seconds: float, finished: float) -> None:
+            fake_ws.respond(_score(audio_seconds, finished))
+            update = await asyncio.wait_for(updates.get(), timeout=1)
+            assert update.finished == finished
+
+        analyzer = DialogDCNStreamTurnAnalyzer(base_url="http://dialog-dcn:8610", on_update=updates.put)
+        analyzer.set_sample_rate(SAMPLE_RATE)
+
+        with patch("nemotron_voice_agent.core.audio_decision.connect", fake_connect):
+            assert analyzer.append_audio(_pcm(400), is_speech=True) == EndOfTurnState.INCOMPLETE
+            await score(0.4, 0.99)
+            await score(0.4, 0.99)
+
+            assert analyzer.append_audio(_pcm(600), is_speech=True) == EndOfTurnState.INCOMPLETE
+            assert (await analyzer.analyze_end_of_turn())[0] == EndOfTurnState.INCOMPLETE
+            assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.INCOMPLETE
+
+            await score(1.1, 0.99)
+            assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.INCOMPLETE
+            assert (await analyzer.analyze_end_of_turn())[0] == EndOfTurnState.INCOMPLETE
+
+            await score(1.2, 0.1)
+            assert (await analyzer.analyze_end_of_turn())[0] == EndOfTurnState.INCOMPLETE
+            await score(1.2, 0.97)
+            assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.COMPLETE
+            state, metrics = await analyzer.analyze_end_of_turn()
+            assert state == EndOfTurnState.COMPLETE
+            assert metrics.probability == pytest.approx(0.97)
+            await analyzer.cleanup()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("silence_fallback_secs", [None, 1.0])
+def test_dialog_dcn_respects_silence_fallback_when_a_current_score_is_missing(silence_fallback_secs):
+    async def run() -> None:
+        fake_ws = _FakeWebSocket([])
+        updates: asyncio.Queue[AudioDecisionUpdate] = asyncio.Queue()
+
+        @asynccontextmanager
+        async def fake_connect(*_args, **_kwargs):
+            yield fake_ws
+
+        analyzer = DialogDCNStreamTurnAnalyzer(
+            base_url="http://dialog-dcn:8610", on_update=updates.put, silence_fallback_secs=silence_fallback_secs
+        )
+        analyzer.set_sample_rate(SAMPLE_RATE)
+
+        with patch("nemotron_voice_agent.core.audio_decision.connect", fake_connect):
+            assert analyzer.append_audio(_pcm(200), is_speech=True) == EndOfTurnState.INCOMPLETE
+            fake_ws.respond(_score(0.2, 0.99))
+            await asyncio.wait_for(updates.get(), timeout=1)
+            assert analyzer.append_audio(_pcm(900), is_speech=False) == EndOfTurnState.INCOMPLETE
+            state = analyzer.append_audio(_pcm(100), is_speech=False)
+            expected = EndOfTurnState.INCOMPLETE if silence_fallback_secs is None else EndOfTurnState.COMPLETE
+            assert state == expected
             await analyzer.cleanup()
 
     asyncio.run(run())
@@ -184,7 +260,7 @@ def test_silence_fallback_ends_turn_when_model_stays_below_threshold() -> None:
         )
         analyzer.set_sample_rate(SAMPLE_RATE)
 
-        with patch("nemotron_voice_agent.pipecat.shared.audio_decision.connect", fake_connect):
+        with patch("nemotron_voice_agent.core.audio_decision.connect", fake_connect):
             assert analyzer.append_audio(_pcm(100), is_speech=True) == EndOfTurnState.INCOMPLETE
             assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.INCOMPLETE
             assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.COMPLETE
@@ -300,9 +376,7 @@ def test_dialog_dcn_dead_stream_falls_back_when_silence_fallback_off():
         def failing_connect(*_args, **_kwargs):
             raise OSError("connection refused")
 
-        with patch(
-            "nemotron_voice_agent.pipecat.shared.audio_decision.connect", side_effect=failing_connect
-        ) as mock_connect:
+        with patch("nemotron_voice_agent.core.audio_decision.connect", side_effect=failing_connect) as mock_connect:
             assert analyzer.append_audio(silence_100ms, is_speech=True) == EndOfTurnState.INCOMPLETE
             await asyncio.sleep(0.01)
             # Subsequent speech frames within the same turn must NOT storm-reconnect.
@@ -331,6 +405,60 @@ def test_dialog_dcn_dead_stream_falls_back_when_silence_fallback_off():
         end_state, _ = await analyzer.analyze_end_of_turn()
         assert end_state == EndOfTurnState.INCOMPLETE
         await analyzer.cleanup()
+
+    asyncio.run(run())
+
+
+def test_dialog_dcn_graceful_close_falls_back_when_silence_fallback_off() -> None:
+    async def run() -> None:
+        fake_ws = _FakeWebSocket([], close_when_done=True)
+
+        @asynccontextmanager
+        async def fake_connect(*_args, **_kwargs):
+            yield fake_ws
+
+        analyzer = DialogDCNStreamTurnAnalyzer(base_url="http://dialog-dcn:8610", silence_fallback_secs=None)
+        analyzer.set_sample_rate(SAMPLE_RATE)
+        with patch("nemotron_voice_agent.core.audio_decision.connect", fake_connect):
+            assert analyzer.append_audio(_pcm(100), is_speech=True) == EndOfTurnState.INCOMPLETE
+            await asyncio.wait_for(analyzer._task, timeout=1)
+            assert analyzer.append_audio(_pcm(900), is_speech=False) == EndOfTurnState.INCOMPLETE
+            assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.COMPLETE
+            await analyzer.cleanup()
+
+    asyncio.run(run())
+
+
+def test_resumed_speech_keeps_one_stream_and_waits_for_a_fresh_score() -> None:
+    async def run() -> None:
+        socket = _FakeWebSocket([])
+        updates: asyncio.Queue[AudioDecisionUpdate] = asyncio.Queue()
+
+        @asynccontextmanager
+        async def fake_connect(*_args, **_kwargs):
+            yield socket
+
+        async def score(audio_seconds: float, finished: float) -> None:
+            socket.respond(_score(audio_seconds, finished))
+            await asyncio.wait_for(updates.get(), timeout=1)
+
+        analyzer = DialogDCNStreamTurnAnalyzer(base_url="http://dialog-dcn:8610", on_update=updates.put)
+        analyzer.set_sample_rate(SAMPLE_RATE)
+        with patch("nemotron_voice_agent.core.audio_decision.connect", side_effect=fake_connect) as connect:
+            assert analyzer.append_audio(_pcm(100), is_speech=True) == EndOfTurnState.INCOMPLETE
+            await score(0.1, 0.1)
+            assert analyzer.append_audio(_pcm(300), is_speech=False) == EndOfTurnState.INCOMPLETE
+            assert (await analyzer.analyze_end_of_turn())[0] == EndOfTurnState.INCOMPLETE
+            socket._audio_received.clear()
+            assert analyzer.append_audio(_pcm(200), is_speech=True) == EndOfTurnState.INCOMPLETE
+            await asyncio.wait_for(socket._audio_received.wait(), timeout=1)
+            connect.assert_called_once()
+            assert socket.sent_audio == [_pcm(100), _pcm(500)]
+            await score(0.6, 0.99)
+            assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.INCOMPLETE
+            await score(0.6, 0.97)
+            assert analyzer.append_audio(_pcm(100), is_speech=False) == EndOfTurnState.COMPLETE
+            await analyzer.cleanup()
 
     asyncio.run(run())
 

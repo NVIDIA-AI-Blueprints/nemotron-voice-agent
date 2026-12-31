@@ -7,8 +7,10 @@
 
 import time
 import unittest
+from unittest.mock import patch
 
 from pipecat.audio.turn.base_turn_analyzer import BaseTurnAnalyzer, BaseTurnParams, EndOfTurnState
+from pipecat.audio.vad.vad_analyzer import VADState
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -34,11 +36,13 @@ from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import StrategyMode, UserTurnStrategies
 
+from nemotron_voice_agent.core.fbl_decision_models import AudioDecisionEndpoint
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import SpeechConfig
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.turns import (
     SmartTurn,
     VADWhileBotSilentUserTurnStartStrategy,
 )
+from nemotron_voice_agent.pipecat.shared.audio_decision import DialogDCNStreamTurnAnalyzer
 
 
 class Stamps(FrameProcessor):
@@ -169,3 +173,56 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params.user_mute_strategies, [])
         (mute,) = smart_turn.user_params(welcome_enabled=True).user_mute_strategies
         self.assertIsInstance(mute, MuteUntilFirstBotCompleteUserMuteStrategy)
+
+    def test_audio_decision_changes_only_the_stop_analyzer(self):
+        smart_turn = SmartTurn(SpeechConfig(vad_start_seconds=0.16, interrupt_min_words=3))
+        params = smart_turn.user_params(
+            welcome_enabled=False, audio_decision=AudioDecisionEndpoint("http://dialog-dcn:8610", 0.75)
+        )
+        self.assertEqual((params.vad_analyzer.params.start_secs, params.vad_analyzer.params.stop_secs), (0.16, 0.2))
+        sound, words = params.user_turn_strategies.start
+        self.assertIsInstance(sound, VADWhileBotSilentUserTurnStartStrategy)
+        self.assertIsInstance(words, MinWordsUserTurnStartStrategy)
+        self.assertEqual(params.user_turn_stop_timeout, 1.0)
+        self.assertEqual(params.user_mute_strategies, [])
+        (stop,) = params.user_turn_strategies.stop
+        self.assertIsInstance(stop._turn_analyzer, DialogDCNStreamTurnAnalyzer)
+        self.assertEqual(stop._turn_analyzer._threshold, 0.75)
+        self.assertEqual(stop._turn_analyzer._stop_ms, 1000.0)
+
+    async def test_audio_decision_preserves_onset_before_the_first_vad_event(self):
+        smart_turn = SmartTurn(SpeechConfig(vad_start_seconds=0.7, vad_stop_seconds=0.8, turn_silence_seconds=1.4))
+        params = smart_turn.user_params(
+            welcome_enabled=False, audio_decision=AudioDecisionEndpoint("http://dialog-dcn:8610", 0.75)
+        )
+        (stop,) = params.user_turn_strategies.stop
+        analyzer = stop._turn_analyzer
+        analyzer.set_sample_rate(16000)
+        vad = params.vad_analyzer
+        quiet_packet = bytes(320)
+        speech_packet = b"\x01\x00" * 160
+        onset = bytearray()
+
+        def confidence(window):
+            return float(all(memoryview(window).cast("h")))
+
+        try:
+            with (
+                patch.object(vad, "voice_confidence", side_effect=confidence),
+                patch.object(vad, "_get_smoothed_volume", return_value=1.0),
+                patch.object(analyzer, "_open") as open_stream,
+            ):
+                await vad.analyze_audio(quiet_packet)
+                await stop.process_frame(InputAudioRawFrame(quiet_packet, 16000, 1))
+                for _ in range(90):
+                    onset.extend(speech_packet)
+                    speaking = await vad.analyze_audio(speech_packet) is VADState.SPEAKING
+                    if speaking:
+                        await stop.process_frame(VADUserStartedSpeakingFrame(start_secs=0.7))
+                    await stop.process_frame(InputAudioRawFrame(speech_packet, 16000, 1))
+                    if speaking:
+                        break
+            open_stream.assert_called_once()
+            self.assertTrue(open_stream.call_args.args[0].endswith(onset))
+        finally:
+            await vad.cleanup()

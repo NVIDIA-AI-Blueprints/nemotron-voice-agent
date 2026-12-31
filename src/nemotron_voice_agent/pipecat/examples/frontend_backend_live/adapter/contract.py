@@ -46,6 +46,10 @@ class AdapterSettings(Protocol):
 class ServiceCatalog(Protocol):
     """The example's catalog, read once by the root: models and services by slot."""
 
+    @property
+    def self_hosted_recipe(self) -> str | None:
+        """Return the local recipe chosen for this catalog, if one was selected."""
+
     def model(self, slot: str, overrides: Mapping[str, Any] | None = None) -> ModelEndpoint:
         """Return the model endpoint of ``slot`` with ``overrides``; an unlisted slot raises ``ValueError``."""
 

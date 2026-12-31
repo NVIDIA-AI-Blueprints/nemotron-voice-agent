@@ -34,7 +34,7 @@ In [`examples_registry.yaml`](../../examples_registry.yaml), the gateway reads i
 
 The Talker requests strict JSON Schema from catalog models by default. To request a JSON decision through the prompt alone, set `response_format: none` on the frontend LLM entry in `services.yaml`. Custom LiveKit LLM endpoints use the prompt alone by default.
 
-When the Talker uses strict JSON Schema and speech is unpaused, LiveKit can begin a direct reply as the model generates it. The frontend applies routing decisions after the Talker's model response completes.
+When the Talker uses strict JSON Schema and speech is unpaused, LiveKit can begin a direct reply as the model generates it. The frontend applies a routing decision from the Talker after its model response completes.
 
 Each Talker routing request has one 10-second deadline, including retries. If the deadline expires, the frontend follows the same recovery path as for other Talker failures.
 
@@ -298,7 +298,9 @@ Set operator limits in [`examples_registry.yaml`](../../examples_registry.yaml).
 | `ice_urls` | `[]` | Additional ICE server URLs for WebRTC. |
 | `allowed_hosts` | `[]` | Additional host names, without ports, for a token-free deployment. |
 
-The LiveKit frontend accepts three settings under `livekit.examples.frontend-backend-live.frontend.cascade`. Set `memory.context_tokens` for the context budget, `delegation.app_wait_seconds` for the app-wait notice delay, and `speech.pause_check_in_seconds` for the check-in delay while speech is paused. Set either delay to `null` to disable its notice.
+The LiveKit frontend uses settings under `livekit.examples.frontend-backend-live.frontend.cascade`. Set `memory.context_tokens` for the context budget, `delegation.app_wait_seconds` for the app-wait notice delay, and `speech.pause_check_in_seconds` for the check-in delay while speech is paused. Set either delay to `null` to disable its notice.
+
+To use optional Audio or Text Decision models for new Pipecat or LiveKit sessions, follow [Frontend/Backend Live Decision Models](configure-services.md#frontendbackend-live-decision-models).
 
 ## Errors and Limits
 

@@ -157,6 +157,71 @@ pipecat:
             reasoning_budget: 256
 ```
 
+## Frontend/Backend Live Decision Models
+
+Frontend/Backend Live can use Dialog-DCN-1 to detect when a caller finishes speaking and Nemotron Decision 8B to classify a completed caller turn. Both features default to off and require a Server or Single GPU recipe. The settings apply to new Pipecat browser sessions, LiveKit Café rooms, and Live gateway sessions over WebSocket or WebRTC on either framework.
+
+### Enable a Decision Model
+
+1. In [`examples_registry.yaml`](../../examples_registry.yaml), open your framework's `frontend-backend-live` entry. For Pipecat, use `config.frontend.cascade.decision_models`. For LiveKit, use `frontend.cascade.decision_models`.
+2. Set `audio.enabled` to `true` for Audio Decision. Set `text.mode` to `route` to let Text Decision choose what the frontend does after the caller finishes speaking. To observe its choices before enabling routing, start with `shadow`. You can enable the two services independently.
+
+   ```yaml
+   decision_models:
+     audio:
+       enabled: true
+     text:
+       mode: route
+   ```
+
+3. Start the chosen sidecar. If you run the app through Compose, use the same project name, including any `-p` option.
+
+   - For Audio Decision, add the `audio-decisions` profile to your Server or Single GPU recipe. Replace `<recipe>` with your active recipe name.
+
+     ```bash
+     docker compose --profile <recipe> --profile audio-decisions up -d dialog-dcn
+     ```
+
+   - For the [Text Decision sidecar](../../docker/sidecars/docker-compose.nemotron35-decision.yaml), add the `nemotron-35-decision-single-gpu` profile to your Single GPU recipe.
+
+     ```bash
+     docker compose --profile <recipe> --profile nemotron-35-decision-single-gpu \
+       up -d nemotron-35-decision-vllm
+     ```
+
+4. After the sidecar is healthy, restart the app and start a new session. Plan for additional GPU 0 memory when you start the stock sidecars.
+
+To use a different self-hosted endpoint, set `audio.service` or `text.service` to its catalog key. Use a Dialog-DCN endpoint for Audio Decision and a compatible `/v1/systemone` endpoint for Text Decision. Put the entry in the same `server` or `single-gpu` section as your app's other local services. With `SERVICE_RECIPE=auto`, Pipecat selects that section using those other services. A host-native Pipecat deployment maps the stock catalog addresses to their published ports.
+
+For a LiveKit gateway running on the host, point `SERVICES_PATH` at your [copied service catalog](use-live-gateway.md#run-with-local-models). Set the selected `audio-decisions` entry's `base_url` to `http://127.0.0.1:8610`. Set the `text-decisions` entry's `base_url` to `http://127.0.0.1:18006/v1`. Use the address that the gateway can reach if the decision service runs on another host.
+
+### Tune and Disable the Models
+
+If a decision model's selected catalog entry or slot is missing or blank in `services.yaml`, the session uses that model's fallback. The other decision model still runs if it is enabled and its service is ready.
+
+- **Audio Decision.** Set `audio.threshold` to tune the probability that triggers an end-of-turn decision. If omitted, the frontend uses the service entry's threshold, which is `0.8` for the stock entry. If the decision service is unavailable at session setup, the frontend uses its normal turn detector.
+- **Text Decision.** Set `text.threshold` to the required confidence and `text.timeout_seconds` to a positive, finite number of seconds. The defaults are `0.95` and `0.3` s. The Talker takes over when the classifier returns an uncertain choice or the service fails.
+- **Turn a model off.** Set `audio.enabled` to `false` or `text.mode` to `"off"`. To disable both for the deployment, set `DISABLED_SERVICE_SLOTS=audio-decisions,text-decisions`. Use a single slot name to disable just that model. For Compose, set the variable in `.env` and recreate the app container. For host-native runs, set it in the app environment and restart the app. The setting applies to new sessions. Manage the sidecar containers separately through Compose.
+
+### Choose a Text Decision Mode
+
+The following modes control how the frontend uses the classifier's choice.
+
+| `text.mode` | Behavior |
+| --- | --- |
+| `route` | Choose `wait`, `speak`, or `delegate` using the finished caller turn, recent conversation, and current work state. This includes turns during active backend work. A `talker` choice uses the regular Talker route. |
+| `shadow` | Log classifier choices while the Talker routes the conversation. Compare `text_decision.scored` and `text_decision.talker` in the logs. |
+| `backchannel` | Stay quiet on a high-confidence acknowledgment when no work or reply is pending. The Talker handles other turns. |
+| `off` | Use the Talker for all routing. This is the default. |
+
+After Text Decision selects `speak` or `delegate` in `route` mode, the Talker words the reply or acknowledgment for that action. The Writer presents backend results.
+
+The frontend uses the regular Talker route for grouped caller turns and while speech is paused. If the wording for a selected `speak` is unusable before any speech goes out, the frontend can retry with the regular Talker once while the turn is current.
+
+If work changes before the frontend speaks a selected reply or hands off a selected request, it can use the regular Talker route with the updated state.
+
+The Talker response format is configured separately from Text Decision. Both frameworks support JSON with or without a schema. Pipecat also supports experimental tool calling through its [Talker style](../../src/nemotron_voice_agent/pipecat/examples/frontend_backend_live/README.md#talker-style) setting.
+
 ## Adding a Self-Hosted Service
 
 To configure a specific local model, check its Docker Compose file under [`docker/sidecars/`](../../docker/sidecars/) for the **service name**, **port**, and the **profile** that launches it, then point a catalog entry at that endpoint. For example, Nemotron ASR Streaming (English) is defined in [`docker/sidecars/docker-compose.nemotron-asr.yaml`](../../docker/sidecars/docker-compose.nemotron-asr.yaml):

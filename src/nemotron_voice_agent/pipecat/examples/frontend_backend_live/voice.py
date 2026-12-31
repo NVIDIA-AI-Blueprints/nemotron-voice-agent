@@ -60,6 +60,13 @@ from nemotron_voice_agent.core.fbl_schedule import (
     relay_scope,
     writer_related_sources,
 )
+from nemotron_voice_agent.core.fbl_text_decision import (
+    WORDING_FAILED,
+    TextRouting,
+    apply_worded_route,
+    routing_state,
+    wording_instruction,
+)
 from nemotron_voice_agent.core.fbl_worknote import ProgressKey, ProgressSource, WorkNote
 from nemotron_voice_agent.core.ids import approx_tokens
 from nemotron_voice_agent.core.observe import log_observation
@@ -72,6 +79,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import (
     WRITER_SPEC,
     WRITER_TEXT,
     TalkerCall,
+    ToolCalls,
     relay_line,
 )
 
@@ -80,6 +88,7 @@ if TYPE_CHECKING:
     from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator, LLMUserAggregator
 
     from nemotron_voice_agent.core.delegation_contract import DelegationPort, SettleCallerTurn
+    from nemotron_voice_agent.core.fbl_decision_models import TextDecisionEndpoint
     from nemotron_voice_agent.core.fbl_display import DisplaySink
     from nemotron_voice_agent.core.fbl_prompts import FixedLines, PromptSet
     from nemotron_voice_agent.core.fbl_requests import Request
@@ -184,6 +193,8 @@ class Routing:
     covers: tuple[dict, ...]
     request: str
     work_open: bool
+    selected: TalkerDecision | None = None
+    note: str = ""
 
     streams: ClassVar[bool] = True
 
@@ -201,13 +212,21 @@ class Routing:
 
     def finished(self, voice: Voice, call: TalkerCall, decision: TalkerDecision | None) -> str:
         """Carry the decision out; a hand-off reserves its work-note entry with nothing awaited before it."""
-        routing_failed = decision.diagnostics.get("recovery") in UNUSABLE
+        if self.selected is not None:
+            if call.said:
+                decision = replace(decision, diagnostics={**decision.diagnostics, **self.selected.diagnostics})
+            else:
+                decision = apply_worded_route(self.selected, decision, apology=voice.lines.apology)
+        recovery = decision.diagnostics.get("recovery")
+        routing_failed = recovery in UNUSABLE or recovery == WORDING_FAILED
         if call.said:
             decision = TalkerDecision("speak", call.said, decision.diagnostics)
         else:
             decision = floored(decision, work_open=self.work_open, holding=voice.lines.holding)
         voice.decided_by(self)
         voice.observe("talker.completed", action=decision.action, **decision.diagnostics)
+        if voice._text_routing is not None:
+            voice._text_routing.record_talker(voice._text_turns(self), decision)
         return voice._apply_routing(self, call, decision, routing_failed=routing_failed)
 
     def dropped(self, voice: Voice) -> None:
@@ -221,15 +240,30 @@ class Routing:
             voice._settle_caller_turns(self.covers)
 
     def failed(self, voice: Voice, call: TalkerCall) -> bool:
-        """Take its turns as decided; return whether the fallback is due: not when its words went to speech."""
+        """Settle the turn and handle a current selection before its snapshot can change."""
+        if self.selected is not None and (call.cut or voice.floor.caller_speaking) and not call.said:
+            self.dropped(voice)
+            return False
         voice.decided_by(self)
         if call.said:
             voice._settle_caller_turns(self.covers, routing_failed=True)
-        return not call.said
+            return False
+        if self.selected is not None:
+            self.recover(voice)
+            return False
+        return True
 
     def recover(self, voice: Voice) -> None:
         """Keep the failed turn at the frontend while work is open; otherwise delegate without a lead-in."""
         decision = after_failure({"recovery": "talker_failed"}, work_open=self.work_open, holding=voice.lines.holding)
+        if self.selected is not None:
+            decision = floored(
+                apply_worded_route(self.selected, decision, apology=voice.lines.apology),
+                work_open=self.work_open,
+                holding=voice.lines.holding,
+            )
+        if voice._text_routing is not None:
+            voice._text_routing.record_talker(voice._text_turns(self), decision)
         voice._apply_routing(self, None, decision, routing_failed=True)
 
 
@@ -496,6 +530,7 @@ class Voice:
         item_text: Callable[[dict], str],
         display: DisplaySink | None = None,
         preset_routing: str = "",
+        text_decision: TextDecisionEndpoint | None = None,
         observe: Callable[..., None] = log_observation,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -505,6 +540,7 @@ class Voice:
         self.layout = Layout(prompts, preset_routing=preset_routing)
         self.display = display or NullDisplay()
         self.routing_spec = CallSpec("talker", ACTIONS, prompts.call_hints.talker, prompts.call_hints.lead_in)
+        self._text_routing = TextRouting(text_decision, observe) if text_decision else None
         self.actions: dict[str, Callable[[Routing, TalkerCall | None, TalkerDecision], str]] = {
             "speak": self._spoke,
             "delegate": self._delegated,
@@ -637,6 +673,8 @@ class Voice:
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._text_routing is not None:
+            await self._text_routing.aclose()
         self.owed.clear()
         self.waiting_lines.clear()
         self._presentation_guards.clear()
@@ -1048,12 +1086,121 @@ class Voice:
             elif self.progress_due is not None:
                 call = self._progress()
         self.call = call
+        if (
+            self._text_routing is not None
+            and call is not None
+            and isinstance(plan := call.plan, Routing)
+            and plan.covers
+            and plan.request.strip()
+            and not self.instruction_due
+            and await self._route_with_text_decision(call, plan)
+        ):
+            return None
         if call is None:
             self._after_call()
         if call is not None and call.spec is not None:
             call.deadline = call.deadline or self._attempt_deadline()
         self._moved()
         return call
+
+    async def _route_with_text_decision(self, call: TalkerCall, plan: Routing) -> bool:
+        """Settle a selected wait immediately or ask the Talker to word a selected action."""
+        text_routing = self._text_routing
+        request = call.request
+        assert text_routing is not None and request is not None and call.spec is not None
+        turns = self._text_turns(plan)
+        if not turns:
+            return False
+
+        def current_state() -> tuple[bool, bool, bool]:
+            work = bool(self.worknote.open() or self.reader.open or self.reader.requests)
+            pending = bool(self.owed or self.waiting_lines or self.worknote.answer_ready() or self.spoken.in_flight())
+            return work, pending, self._speech_hold_since is not None
+
+        work_open, pending, held = current_state()
+        state = routing_state(
+            plan.request, request.messages(()), work_open=work_open, answer_pending=pending, speech_held=held
+        )
+        revision, writer_turn, starts = self.version, self._writer_turn, self.floor.caller_starts
+        eligible = len(plan.covers) == 1 and not (held or self._awaiting_input or self.floor.caller_speaking)
+        full_route = text_routing.mode == "route"
+        if full_route and not eligible:
+            return False
+        work_revision = self.worknote.routing_revision() if full_route else None
+        idle = eligible and not (work_open or pending)
+
+        def still_current() -> bool:
+            return not (
+                self._closed
+                or self.call is not call
+                or call.cut
+                or self.floor.caller_speaking
+                or starts != self.floor.caller_starts
+                or revision != self.version
+                or writer_turn != self._writer_turn
+                or tuple(map(id, self._undecided())) != tuple(map(id, plan.covers))
+                or ((idle or full_route) and self._awaiting_input)
+                or (
+                    full_route
+                    and (
+                        current_state() != (work_open, pending, held)
+                        or self.worknote.routing_revision() != work_revision
+                    )
+                )
+            )
+
+        try:
+            decision = await text_routing.decide(state, turns, idle=idle)
+        except asyncio.CancelledError:
+            self.cancelled(call)
+            raise
+        if self._closed or self.call is not call:
+            return True
+        if not still_current():
+            self.dropped(call)
+            return True
+        if decision is None or (not full_route and any(current_state())):
+            return False
+        if decision.action == "wait":
+            self.finished(call, decision)
+            return True
+
+        ordinary_spec = call.spec
+        instruction = wording_instruction(decision.action, tools=isinstance(call.format, ToolCalls))
+        wording = replace(self._routing_request(plan.covers, plan.note, wording=instruction), history=request.history)
+        if sum(map(message_tokens, wording.messages(()))) <= self.config.memory.context_tokens:
+            plan.selected = decision
+            call.request = wording
+            call.spec = replace(call.spec, actions=(decision.action,))
+            call.streams = call.streams and decision.action == "speak"
+            call.selection_current = still_current
+            if decision.action == "speak":
+
+                def retry_wording(worded: TalkerDecision | None) -> bool:
+                    if call.said or (
+                        worded is not None
+                        and apply_worded_route(decision, worded, apology=self.lines.apology).diagnostics.get("recovery")
+                        != WORDING_FAILED
+                    ):
+                        return False
+                    if asyncio.get_running_loop().time() >= call.deadline:
+                        return False
+                    plan.selected = None
+                    call.selection_current = None
+                    call.request, call.spec = request, ordinary_spec
+                    call.started, call.first_token_ms = time.monotonic(), None
+                    self.observe("text_decision.wording_fallback", action="speak")
+                    return True
+
+                call.retry_wording = retry_wording
+        return False
+
+    def _text_turns(self, plan: Routing) -> tuple[int, ...]:
+        return tuple(
+            sequence
+            for message in plan.covers
+            if (sequence := self.noted.get(id(message), (message, None))[1]) is not None
+        )
 
     def _attempt_deadline(self) -> float:
         return asyncio.get_running_loop().time() + self.config.reliability.talker_attempt_timeout_seconds
@@ -1085,7 +1232,7 @@ class Voice:
             self._writer_turn += 1
             self._incomplete_writer_items.clear()
         request = turn or (self.instructions[-1] if self.instruction_due else "")
-        plan = Routing(tuple(undecided), request, bool(self.worknote.open()))
+        plan = Routing(tuple(undecided), request, bool(self.worknote.open()), note=note)
         self._tidy()
         routing = self._routing_request(undecided, note)
         exclude = self._routing_exclude()
@@ -1117,11 +1264,11 @@ class Voice:
             plan=plan,
         )
 
-    def _routing_request(self, undecided: Sequence[dict], note: str = "") -> Request:
+    def _routing_request(self, undecided: Sequence[dict], note: str = "", *, wording: str = "") -> Request:
         """Frame routing instructions and mark where the latest caller turn starts."""
         if self._speech_hold_since is not None:
             note = "\n\n".join(part for part in (self.prompts.speech_hold_note, note) if part)
-        routing = self.layout.routing("\n\n".join(self.instructions), self.worknote.line(), note)
+        routing = self.layout.routing("\n\n".join(self.instructions), self.worknote.line(), note, wording=wording)
         return replace(routing, latest_turn_start=undecided[0]) if undecided else routing
 
     def _routing_exclude(self) -> frozenset[int]:
@@ -2420,7 +2567,8 @@ class Voice:
 
     def dropped(self, call: TalkerCall) -> None:
         """End the call, which a result reached before it said anything."""
-        self.call = None
+        if self.call is call:
+            self.call = None
         call.plan.dropped(self)
         self._after_call()
 
@@ -2478,6 +2626,8 @@ class Voice:
 
     def caller_started(self) -> None:
         """Note the caller speaking: drop the lead-ins not said yet, and say nothing meanwhile."""
+        if self._text_routing is not None:
+            self._text_routing.cancel_shadow()
         self.floor.caller(True)
         self.acknowledgements.drop_all()
         self._withdraw()
@@ -2833,6 +2983,8 @@ class Voice:
         """Pin a new direction, cut the line in progress, and decide it in turn; a blank one does nothing."""
         if not text.strip():
             return
+        if self._text_routing is not None:
+            self._text_routing.cancel_shadow()
         self.instructions.append(text)
         self.heard_log.instruction(text)
         self.instruction_due = True

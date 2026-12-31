@@ -24,16 +24,19 @@ from pydantic import ValidationError
 from nemotron_voice_agent.core.catalog import load_catalog
 from nemotron_voice_agent.core.delegation.items import dialogue_items
 from nemotron_voice_agent.core.delegation_contract import CALLER_CONTEXT, MAX_TRANSCRIPT_CHARS, WORK_PROVENANCE_KEY
+from nemotron_voice_agent.core.fbl_decision_models import AudioDecisionEndpoint, TextDecisionEndpoint
 from nemotron_voice_agent.core.fbl_delegations import Ending
 from nemotron_voice_agent.core.fbl_ownership import OwnerView
 from nemotron_voice_agent.core.fbl_prompts import load_prompts
 from nemotron_voice_agent.core.fbl_requests import message_tokens
 from nemotron_voice_agent.core.fbl_settings import ContextConfig
+from nemotron_voice_agent.core.text_decision_client import ChoiceAnswer, TextDecisionClient, TextDecisionResult
 from nemotron_voice_agent.core.work_provenance import Attribution, Binding, OwnerState, Provenance, encode_provenance
 from nemotron_voice_agent.livekit.examples.frontend_backend_live import backend, completions, pipeline, room
 from nemotron_voice_agent.livekit.examples.frontend_backend_live import frontend as implementation
 from nemotron_voice_agent.livekit.examples.generic_assistant.config import load_config
 from nemotron_voice_agent.livekit.examples.generic_assistant.scenarios import get_scenario
+from nemotron_voice_agent.livekit.shared.audio_decision import DialogDCNTurnDetector
 
 
 @pytest.mark.parametrize(
@@ -211,7 +214,7 @@ class Work:
 
 
 @pytest.fixture
-def voice(monkeypatch):
+def voice(monkeypatch, request):
     model = Model()
     monkeypatch.setattr(pipeline, "AgentSession", Session)
     monkeypatch.setattr(pipeline, "build_llm", lambda _, *, client: model)
@@ -223,17 +226,415 @@ def voice(monkeypatch):
     monkeypatch.setattr(pipeline, "build_stt", lambda _: object())
     monkeypatch.setattr(pipeline, "build_tts", lambda *_: object())
     monkeypatch.setattr(pipeline.silero.VAD, "load", lambda: object())
-    return pipeline.build_frontend(load_config("server"), Work(), instructions="Take inventory questions.")
+    return pipeline.build_frontend(
+        load_config("server"),
+        Work(),
+        instructions="Take inventory questions.",
+        text_decision=getattr(request, "param", None),
+    )
 
 
-async def route(voice, words, result):
+async def route(voice, words, result=None):
     message = llm.ChatMessage(role="user", content=[words])
     history = voice.agent.chat_ctx.copy()
     await voice.agent.on_user_turn_completed(history, message)
     assert voice.delegation.open_calls == 1
     history.items.append(message)
-    voice.model.replies.append(result)
+    if result is not None:
+        voice.model.replies.append(result)
     return [speech async for speech in voice.agent.llm_node(history, [], None)]
+
+
+@pytest.mark.parametrize(
+    "voice", [TextDecisionEndpoint("http://decision/v1", "test-decision", "backchannel", 0.95, 0.3)], indirect=True
+)
+def test_text_decision_waits_only_without_open_work(voice, monkeypatch):
+    probe = AsyncMock(return_value=TextDecisionResult({"turn_action": ChoiceAnswer("route", 0.99)}, 1))
+    monkeypatch.setattr(TextDecisionClient, "decide", probe)
+
+    async def exercise():
+        try:
+            assert await route(voice, "Check inventory", '{"action":"delegate","speech":""}') == []
+            assert probe.await_count == 1
+            probe.return_value = TextDecisionResult({"turn_action": ChoiceAnswer("backchannel", 0.99)}, 1)
+            assert await route(voice, "Yes, change the quantity", '{"action":"delegate","speech":""}') == []
+            assert probe.await_count == 1
+            assert len(voice.delegation.inputs) == 2
+            voice.worknote.ended("job-1")
+            voice.worknote.ended("job-2")
+            voice.reader.open.clear()
+            assert await route(voice, "Uh-huh", '{"action":"delegate","speech":""}') == []
+            assert probe.await_count == 2
+            assert len(voice.delegation.inputs) == 2
+            assert voice.delegation.settled == [False, False, False]
+
+            history = voice.agent.chat_ctx.copy()
+            for words in ("Check whether order A-1 shipped", "Okay"):
+                message = llm.ChatMessage(role="user", content=[words])
+                await voice.agent.on_user_turn_completed(history, message)
+                history.items.append(message)
+            voice.model.replies.clear()
+            voice.model.replies.append('{"action":"delegate","speech":""}')
+            assert [word async for word in voice.agent.llm_node(history, [], None)] == []
+            assert probe.await_count == 2
+            assert len(voice.delegation.inputs) == 3
+            assert voice.delegation.settled == [False, False, False, False, False]
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+ROUTE_DECISION = TextDecisionEndpoint("http://decision/v1", "test-decision", "route", 0.95, 0.3)
+
+
+@pytest.mark.parametrize("voice", [ROUTE_DECISION], indirect=True)
+def test_text_route_distinguishes_active_acknowledgment_from_approval(voice, monkeypatch):
+    probe = AsyncMock(
+        side_effect=[
+            None,
+            TextDecisionResult({"turn_action": ChoiceAnswer("wait", 0.99)}, 1),
+            TextDecisionResult({"turn_action": ChoiceAnswer("delegate", 0.99)}, 1),
+        ]
+    )
+    monkeypatch.setattr(TextDecisionClient, "decide", probe)
+    delegate = voice.delegation.delegate
+
+    async def delegate_with_receipt(items):
+        delegation_id = await delegate(items)
+        publish(
+            voice,
+            delegation_id,
+            {"type": "response.created", "response": {"id": delegation_id, "status": "in_progress"}},
+        )
+        return delegation_id
+
+    monkeypatch.setattr(voice.delegation, "delegate", delegate_with_receipt)
+
+    async def exercise():
+        try:
+            assert await route(voice, "Check inventory", '{"action":"delegate","speech":""}') == []
+            voice.agent._chat_ctx.add_message(role="assistant", content="I will check the inventory.")
+            assert await route(voice, "Okay, got it") == []
+            assert len(voice.model.calls) == len(voice.delegation.inputs) == 1
+            assert voice.worknote.open()
+
+            voice.agent._chat_ctx.add_message(role="assistant", content="Should I change the quantity?")
+            approval = '{"action":"delegate","speech":"","lead_in":"I will update it."}'
+            assert await route(voice, "Yes", approval) == ["I will update it."]
+            assert len(voice.model.calls) == len(voice.delegation.inputs) == 2
+            assert "Yes" in voice.delegation.inputs[-1][0]["content"][0]["text"]
+            assert voice.delegation.settled == [False, False, False]
+            for index, preceding in ((1, "I will check the inventory."), (2, "Should I change the quantity?")):
+                state = probe.await_args_list[index].kwargs["state"]
+                assert state["work_open"]
+                assert any(preceding in item["content"] for item in state["routing_messages"])
+            assert voice.model.calls[-1][1]["response_format"]["json_schema"]["schema"]["properties"]["action"][
+                "enum"
+            ] == ["delegate"]
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("voice", [ROUTE_DECISION], indirect=True)
+@pytest.mark.parametrize(
+    ("selected", "worded", "expected", "handoffs"),
+    [
+        ("speak", "speak", ["I am still checking."], 0),
+        ("speak", "delegate", ["I can help."], 0),
+        ("delegate", "speak", [], 1),
+    ],
+)
+def test_text_route_wording_cannot_change_the_selected_action(voice, monkeypatch, selected, worded, expected, handoffs):
+    probe = AsyncMock(return_value=TextDecisionResult({"turn_action": ChoiceAnswer(selected, 0.99)}, 1))
+    monkeypatch.setattr(TextDecisionClient, "decide", probe)
+
+    async def exercise():
+        try:
+            text = "I am still checking." if worded == "speak" else ""
+            body = json.dumps({"action": worded, "speech": text, "lead_in": "", "hold_speech": None})
+            reply = model_stream([(body[:-2], None), (body[-2:], "stop")])
+            voice.model.replies.append(reply)
+            if selected == "speak" and worded != selected:
+                voice.model.replies.append('{"action":"speak","speech":"I can help."}')
+            assert await route(voice, "Are you still checking?") == expected
+            assert voice.delegation.settled == [False]
+            assert len(voice.delegation.inputs) == handoffs
+            probe.assert_awaited_once()
+            assert len(voice.model.calls) == (2 if selected == "speak" and worded != selected else 1)
+            schema = voice.model.calls[0][1]["response_format"]["json_schema"]["schema"]
+            ordinary = voice.routing_format["json_schema"]["schema"]
+            assert schema == {
+                **ordinary,
+                "properties": {
+                    **ordinary["properties"],
+                    "action": {**ordinary["properties"]["action"], "enum": [selected]},
+                },
+            }
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("voice", [ROUTE_DECISION], indirect=True)
+@pytest.mark.parametrize("structured", [True, False])
+def test_text_route_empty_speech_retries_the_ordinary_talker_once(voice, monkeypatch, structured):
+    probe = AsyncMock(return_value=TextDecisionResult({"turn_action": ChoiceAnswer("speak", 0.99)}, 1))
+    monkeypatch.setattr(TextDecisionClient, "decide", probe)
+    if not structured:
+        voice.routing_format = None
+    timeout_at = asyncio.timeout_at
+    deadlines = []
+
+    def record_deadline(deadline):
+        deadlines.append(deadline)
+        return timeout_at(deadline)
+
+    monkeypatch.setattr(implementation.asyncio, "timeout_at", record_deadline)
+
+    async def exercise():
+        try:
+            voice.model.replies.append('{"action":"speak","speech":"","lead_in":"","hold_speech":null}')
+            reply = '{"action":"delegate","speech":"","lead_in":"I will check.","hold_speech":null}'
+            assert await route(voice, "How many are left?", reply) == ["I will check."]
+            probe.assert_awaited_once()
+            assert len(voice.delegation.inputs) == 1
+            assert voice.delegation.settled == [False]
+            assert len(set(deadlines)) == 1
+            (selected, selected_options), (ordinary, ordinary_options) = voice.model.calls
+            selected_prompt = selected.items[0].raw_text_content
+            ordinary_prompt = ordinary.items[0].raw_text_content
+            assert voice.instructions in selected_prompt
+            assert "Choose the action in this order" not in selected_prompt
+            assert "Choose the action in this order" in ordinary_prompt
+            assert all(
+                "Routing policy for the following caller turn" not in (item.raw_text_content or "")
+                for item in selected.items
+            )
+            assert selected.items[-1].raw_text_content == ordinary.items[-1].raw_text_content == "How many are left?"
+            if structured:
+                assert selected_options["response_format"]["json_schema"]["schema"]["required"] == [
+                    "action",
+                    "speech",
+                    "lead_in",
+                    "hold_speech",
+                ]
+                assert ordinary_options["response_format"] == voice.routing_format
+            else:
+                assert "response_format" not in selected_options
+                assert "response_format" not in ordinary_options
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("voice", [ROUTE_DECISION], indirect=True)
+@pytest.mark.parametrize("released", [True, False])
+def test_text_route_failure_leaves_released_speech_or_newer_turn_alone(voice, monkeypatch, released):
+    probe = AsyncMock(return_value=TextDecisionResult({"turn_action": ChoiceAnswer("speak", 0.99)}, 1))
+    monkeypatch.setattr(TextDecisionClient, "decide", probe)
+
+    async def exercise():
+        resume, waiting, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        prefix = '{"action":"speak","speech":"' + ("I can check." if released else "")
+        reply = model_stream([(prefix, None), ('"}', "length")], resume=resume, waiting=waiting, closed=closed)
+        try:
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                routed = tasks.create_task(route(voice, "Check the stock.", reply))
+                await waiting.wait()
+                if not released:
+                    voice._user_input_transcribed(SimpleNamespace(is_final=True, transcript="Check something else."))
+                resume.set()
+            assert routed.result() == (["I can check."] if released else [])
+            assert closed.is_set()
+            probe.assert_awaited_once()
+            assert len(voice.model.calls) == 1
+            assert voice.delegation.settled == [True]
+            assert not voice.delegation.inputs
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("voice", [ROUTE_DECISION], indirect=True)
+def test_text_route_delivers_a_result_that_arrives_during_classification(voice, monkeypatch):
+    async def exercise():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def classify(_client, *, state, **_):
+            if not state["work_open"]:
+                return None
+            started.set()
+            await release.wait()
+            return TextDecisionResult({"turn_action": ChoiceAnswer("wait", 0.99)}, 1)
+
+        monkeypatch.setattr(TextDecisionClient, "decide", classify)
+        answer = "There are six bags left."
+        try:
+            assert await route(voice, "Check inventory", '{"action":"delegate","speech":""}') == []
+            await voice.start()
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                reply = tasks.create_task(route(voice, "Okay, got it", '{"action":"wait","speech":""}'))
+                await started.wait()
+                publish(voice, "job-1", message(answer))
+                voice.model.replies.append(answer)
+                assert voice.session.utterances.empty()
+                release.set()
+
+            assert reply.result() == []
+            spoken, handle = await asyncio.wait_for(voice.session.utterances.get(), 1)
+            assert spoken == answer
+            handle.finish(spoken)
+            assert voice._playback[-1]["recorded_sentence_prefix"] == answer
+            assert len(voice.delegation.inputs) == 1
+            assert voice.delegation.settled == [False, False]
+            normal_route = voice.model.calls[1][1]["response_format"]
+            assert set(normal_route["json_schema"]["schema"]["properties"]["action"]["enum"]) == {
+                "speak",
+                "wait",
+                "delegate",
+            }
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("voice", [ROUTE_DECISION], indirect=True)
+@pytest.mark.parametrize(
+    ("selected", "update"),
+    [
+        ("speak", "before_speech"),
+        ("delegate", "before_speech"),
+        ("delegate", "provider_close"),
+        ("speak", "after_speech"),
+    ],
+    ids=["stale-speech", "stale-delegation", "result-at-stream-close", "speech-already-streaming"],
+)
+def test_text_route_keeps_worker_results_that_arrive_during_wording(voice, monkeypatch, selected, update):
+    classification = TextDecisionResult({"turn_action": ChoiceAnswer(selected, 0.99)}, 1)
+    probe = AsyncMock(side_effect=[None, classification])
+    monkeypatch.setattr(TextDecisionClient, "decide", probe)
+
+    async def exercise():
+        resume, waiting, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        answer = "There are six bags left."
+        started_speech = update == "after_speech"
+        question = (
+            "Start another lookup only if the first is pending. If it finished, tell me the result."
+            if selected == "delegate"
+            else "Are you still checking?"
+        )
+        wording = json.dumps({"action": selected, "speech": "Let me check." if selected == "speak" else ""})
+        parts = [(wording[:-2], None), (wording[-2:], "stop")]
+        if not started_speech:
+            parts.insert(0, ("", None))
+
+        def publish_answer():
+            assert not voice.worknote.answer_ready()
+            publish(voice, "job-1", message(answer))
+            publish(voice, "job-1", {"type": "response.completed", "response": {"id": "job-1", "status": "completed"}})
+            assert "job-1" not in voice.reader.open
+            assert voice.worknote.answer_ready()
+            assert voice.session.utterances.empty()
+
+        @asynccontextmanager
+        async def reply():
+            async with model_stream(parts, resume=resume, waiting=waiting, closed=closed) as stream:
+                yield stream
+            if update == "provider_close":
+                publish_answer()
+
+        try:
+            assert await route(voice, "Check inventory", '{"action":"delegate","speech":""}') == []
+            await voice.start()
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                routed = tasks.create_task(route(voice, question, reply()))
+                await waiting.wait()
+                if update != "provider_close":
+                    publish_answer()
+                if not started_speech:
+                    voice.model.replies.append('{"action":"wait","speech":""}')
+                voice.model.replies.append(answer)
+                resume.set()
+
+            assert closed.is_set()
+            assert routed.result() == (["Let me check."] if started_speech else [])
+            assert len(voice.delegation.inputs) == 1
+            assert probe.await_count == 2
+            assert voice.delegation.settled == [False, False]
+            if not started_speech:
+                ordinary, options = voice.model.calls[2]
+                assert options["response_format"] == voice.routing_format
+                assert ordinary.items[-1].raw_text_content == question
+                assert any(
+                    voice.prompts.work_texts.ready_results in (item.raw_text_content or "") for item in ordinary.items
+                )
+            spoken, handle = await asyncio.wait_for(voice.session.utterances.get(), 1)
+            assert spoken == answer
+            handle.finish(spoken)
+            assert voice._playback[-1]["recorded_sentence_prefix"] == answer
+            assert len(voice.model.calls) == (3 if started_speech else 4)
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "voice", [TextDecisionEndpoint("http://decision/v1", "test-decision", "backchannel", 0.95, 1)], indirect=True
+)
+@pytest.mark.parametrize(
+    ("classification", "update"),
+    [("route", "context"), ("backchannel", "context"), ("backchannel", "speech"), ("backchannel", "commit")],
+    ids=["route-with-context", "stale-backchannel-with-context", "caller-interrupts", "newer-caller-turn"],
+)
+def test_text_decision_rechecks_caller_turn_after_wait(voice, monkeypatch, classification, update):
+    async def exercise():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def classify(**_):
+            started.set()
+            await release.wait()
+            return TextDecisionResult({"turn_action": ChoiceAnswer(classification, 0.99)}, 1)
+
+        probe = AsyncMock(side_effect=classify)
+        monkeypatch.setattr(TextDecisionClient, "decide", probe)
+        question = "How many bags are left?"
+        note = "Check inventory at the main store."
+        try:
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                reply = tasks.create_task(route(voice, question, '{"action":"delegate","speech":""}'))
+                await started.wait()
+                await voice.append_thinking(note)
+                if update == "speech":
+                    voice.session.user_state = "speaking"
+                    voice._user_state_changed(SimpleNamespace(new_state="speaking"))
+                elif update == "commit":
+                    voice.caller_committed("next-turn", "Actually, check shoes instead.")
+                release.set()
+
+            assert reply.result() == []
+            probe.assert_awaited_once()
+            assert voice.delegation.settled == [update != "context"]
+            if update == "context":
+                assert len(voice.delegation.inputs) == 1
+                ((context, _),) = voice.model.calls
+                assert any(note in (item.raw_text_content or "") for item in context.items)
+                assert context.items[-1].raw_text_content == question
+            else:
+                assert not voice.delegation.inputs
+                assert not voice.model.calls
+                assert ("next-turn" in voice._pending_caller_turns) == (update == "commit")
+        finally:
+            await voice.aclose()
+
+    asyncio.run(exercise())
 
 
 def test_blank_app_instruction_does_not_interrupt(voice):
@@ -368,6 +769,21 @@ def test_direct_live_media_keeps_caller_audio_during_the_first_reply(voice):
     direct = pipeline.build_frontend(load_config("server"), Work(), instructions="Answer callers.", direct_media=True)
     assert voice.session.options["aec_warmup_duration"] is implementation.NOT_GIVEN
     assert direct.session.options["aec_warmup_duration"] is None
+
+
+@pytest.mark.parametrize("direct_media", [False, True])
+def test_opt_in_audio_decision_uses_the_native_turn_detector_slot(voice, direct_media):
+    assert voice.session.options["turn_handling"] == {"preemptive_generation": {"enabled": False}}
+    frontend = pipeline.build_frontend(
+        load_config("server"),
+        Work(),
+        instructions="Answer callers.",
+        direct_media=direct_media,
+        audio_decision=AudioDecisionEndpoint("http://dialog:8610", 0.8),
+    )
+    handling = frontend.session.options["turn_handling"]
+    assert handling["preemptive_generation"] == {"enabled": False}
+    assert isinstance(handling["turn_detection"], DialogDCNTurnDetector)
 
 
 def test_native_cafe_model_requests_include_channel_policy(voice, monkeypatch):
@@ -755,6 +1171,7 @@ def test_talker_routes_the_committed_caller_turn_and_never_speaks_json(voice, en
         assert voice.delegation.settled == [False]
         context, options = voice.model.calls[0]
         assert context.items[-1].raw_text_content == "How many are left?"
+        assert "Choose the action in this order" in context.items[0].raw_text_content
         if endpoint == "catalog":
             assert options["response_format"]["type"] == "json_schema"
         else:

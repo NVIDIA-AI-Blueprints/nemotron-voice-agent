@@ -19,6 +19,11 @@ from livekit.agents import AgentSession, stt
 from livekit.agents.voice import CloseEvent, CloseReason, ErrorEvent
 
 from nemotron_voice_agent.core.delegation.backend.harness import source as harness_source
+from nemotron_voice_agent.core.fbl_decision_models import (
+    AudioDecisionEndpoint,
+    DecisionModelEndpoints,
+    TextDecisionEndpoint,
+)
 from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
 from nemotron_voice_agent.core.live.gateway import LiveSettings
 from nemotron_voice_agent.core.live.gateway.websocket import MAX_EVENT_BYTES
@@ -515,6 +520,24 @@ def test_livekit_gateway_uses_one_current_catalog_per_session(tmp_path, monkeypa
         assert override.frontend.instructions == "Application instructions."
 
     asyncio.run(run())
+
+
+def test_livekit_gateway_passes_ready_decision_services_to_the_frontend(monkeypatch):
+    """Use the deployed decision endpoints when composing a LiveKit Live session."""
+    audio = AudioDecisionEndpoint("http://dialog-dcn:8610", 0.8)
+    text = TextDecisionEndpoint("http://decision:8000/v1", "decision-8b", "shadow", 0.95, 0.3)
+    ready = AsyncMock(return_value=DecisionModelEndpoints(audio, text))
+    monkeypatch.setattr(gateway, "frontend_decision_models", ready)
+    factories = []
+    monkeypatch.setattr(gateway, "mount_live", lambda _app, *, factory, **_options: factories.append(factory))
+    create_app(LiveSettings(api_token="test-token"))
+    (factory,) = factories
+
+    parts = asyncio.run(factory(SessionConfig.model_validate({"model": "live-1"}), "websocket", None))
+
+    ready.assert_awaited_once_with(parts.frontend.models.recipe)
+    assert parts.frontend.frontend_options["audio_decision"] == audio
+    assert parts.frontend.frontend_options["text_decision"] == text
 
 
 @pytest.mark.parametrize(

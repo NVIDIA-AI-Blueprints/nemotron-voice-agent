@@ -760,6 +760,13 @@ class WorkNote:
             entry.ready for entry in self.branches.values()
         )
 
+    def routing_revision(self) -> tuple[tuple[str, str | None, int, tuple[TaskFact, ...]], ...]:
+        """Capture work changes relevant to routing without using elapsed wall time."""
+        return tuple(
+            (entry.id, entry.branch_ref if isinstance(entry, BranchWork) else None, entry.revision, self._tasks(entry))
+            for entry in self.open()
+        )
+
     def pending_publications(self) -> frozenset[tuple[str, str]]:
         """Return only the original transport/item identities of results that still await settlement."""
         return frozenset(self._ready_items)

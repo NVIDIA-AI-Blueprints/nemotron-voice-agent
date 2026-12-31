@@ -33,6 +33,7 @@ from pipecat.services.nvidia.stt import NvidiaSTTService, NvidiaSTTSettings
 from pipecat.workers.runner import WorkerRunner
 
 from nemotron_voice_agent.core.settings import apply_service_settings
+from nemotron_voice_agent.core.text_decision_client import TextDecisionClient
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.media_analyzer import (
     MediaAnalyzerWorker,
     SpeechTranscriber,
@@ -64,7 +65,6 @@ from nemotron_voice_agent.pipecat.shared.audio_decision import (
 )
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import create_transport as _create_transport
 from nemotron_voice_agent.pipecat.shared.subagents import SubagentRegistry, load_subagent_registry
-from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
 load_dotenv(override=True)
 

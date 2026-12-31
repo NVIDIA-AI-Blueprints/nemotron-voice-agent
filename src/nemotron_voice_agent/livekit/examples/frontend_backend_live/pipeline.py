@@ -3,19 +3,25 @@
 
 """Build the native LiveKit pipeline for Café rooms and direct Live sessions."""
 
-from typing import Any
+from __future__ import annotations
 
-from livekit.agents import NOT_GIVEN, AgentSession
+from typing import TYPE_CHECKING, Any
+
+from livekit.agents import NOT_GIVEN, AgentSession, TurnHandlingOptions
 from livekit.plugins import nvidia, openai, silero
 from openai import AsyncOpenAI
 
 from nemotron_voice_agent.core.delegation_contract import DelegationPort
 from nemotron_voice_agent.core.fbl_prompts import Prompts, load_prompts
+from nemotron_voice_agent.livekit.shared.audio_decision import DialogDCNTurnDetector
 from nemotron_voice_agent.livekit.shared.config import AgentConfig
 from nemotron_voice_agent.livekit.shared.services import SwitchableTTS, api_key
 
 from .completions import Completions
 from .frontend import Frontend
+
+if TYPE_CHECKING:
+    from nemotron_voice_agent.core.fbl_decision_models import AudioDecisionEndpoint
 
 
 def build_stt(cfg: AgentConfig) -> nvidia.STT:
@@ -70,6 +76,7 @@ def build_frontend(
     voice: str | None = None,
     prompts: Prompts | None = None,
     direct_media: bool = False,
+    audio_decision: AudioDecisionEndpoint | None = None,
     **frontend_options: Any,
 ) -> Frontend:
     """Wire LiveKit services to the Talker, Writer, and delegation port."""
@@ -86,12 +93,15 @@ def build_frontend(
     )
     model = build_llm(config, client=client)
     speech = build_tts(config, voice)
+    turn_handling = TurnHandlingOptions(preemptive_generation={"enabled": False})
+    if audio_decision is not None:
+        turn_handling["turn_detection"] = DialogDCNTurnDetector(audio_decision.base_url, audio_decision.threshold)
     session = AgentSession(
         vad=silero.VAD.load(),
         stt=build_stt(config),
         llm=model,
         tts=speech,
-        turn_handling={"preemptive_generation": {"enabled": False}},
+        turn_handling=turn_handling,
         aec_warmup_duration=None if direct_media else NOT_GIVEN,
     )
     return Frontend(

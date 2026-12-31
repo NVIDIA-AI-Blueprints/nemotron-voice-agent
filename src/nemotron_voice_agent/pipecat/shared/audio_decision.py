@@ -15,10 +15,9 @@ Currently supported backends:
 
 import asyncio
 import contextlib
-import json
 import math
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,12 +33,11 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import MetricsData, TurnMetricsData
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from websockets.asyncio.client import connect
 
-TURN_QUESTION = "Has the user finished their turn, so the assistant should reply now?"
-TURN_OPTIONS = ("Yes.", "No, the user paused mid-thought and will keep talking.")
+from nemotron_voice_agent.core.audio_decision import SAMPLE_RATE, TURN_OPTIONS, dialog_dcn_start, stream_dialog_dcn
+
 TURN_LABELS = {TURN_OPTIONS[0]: "finished", TURN_OPTIONS[1]: "not_finished"}
-SAMPLE_RATE = 16000
+_MAX_PENDING_AUDIO_BYTES = 60 * SAMPLE_RATE * 2
 _STREAM_LOST_FALLBACK_MS = 1000.0
 _EMOTION_TAG_PREFIX = "[voice emotion:"
 _EMOTION_TAG_RE = re.compile(r"\[Voice emotion:[^\]]*\]\s*", re.IGNORECASE)
@@ -177,6 +175,7 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
         silence_fallback_secs: float | None = None,
         history_messages: int = 0,
         preroll_secs: float = 0.5,
+        vad_window_samples: int = 0,
         interval_ms: int = 100,
         extra_questions: Sequence[AudioDecisionQuestion] = (),
         on_update: Callable[[AudioDecisionUpdate], Awaitable[None]] | None = None,
@@ -192,21 +191,20 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
                 ``None`` to leave the turn to the model.
             history_messages: How many of the latest user and assistant messages to send; 0 sends audio only.
             preroll_secs: Seconds of audio before the first speech to send with it.
+            vad_window_samples: The VAD's analysis window in samples, for speech onset between windows.
             interval_ms: How often the server answers while audio arrives, in milliseconds.
             extra_questions: Additional multiple-choice questions answered on the same audio stream.
             on_update: Called with each streamed tick's answers.
             on_turn_end: Called with why each turn ended.
         """
         super().__init__()
-        base = base_url.rstrip("/")
-        if base.startswith(("ws://", "wss://")):
-            self._url = f"{base}/v1/stream"
-        else:
-            self._url = "ws" + base.removeprefix("http") + "/v1/stream"
+        self._base_url = base_url
         self._context = context
         self._threshold = threshold
         self._history_messages = history_messages
         self._preroll_bytes = int(preroll_secs * SAMPLE_RATE) * 2
+        self._vad_window_samples = vad_window_samples
+        self._vad_start_bytes = 0
         self._interval_ms = interval_ms
         self._extra_questions = tuple(extra_questions)
         self._on_update = on_update
@@ -222,8 +220,13 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
         self._pending = bytearray()
         self._new_audio = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._closing_tasks: set[asyncio.Task] = set()
         self._end_task: asyncio.Task | None = None
         self._stream_failed = False
+        self._stream_audio_bytes = 0
+        self._speech_end_bytes = 0
+        self._reported_audio_bytes: int | None = None
+        self._score_audio_bytes: int | None = None
         self._finished = 0.0
         self._peak_finished = 0.0
         self._latency_ms = 0.0
@@ -259,27 +262,34 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
                 self._warned_rate = True
             return EndOfTurnState.INCOMPLETE
         if is_speech:
-            if not self._speech_triggered:
-                self._stream_failed = False
             self._ended = False
-            self._speech_triggered = True
             self._silence_ms = 0.0
-            if (self._task is None or self._task.done()) and not self._stream_failed:
+            if not self._speech_triggered:
+                self._speech_triggered = True
+                self._stream_failed = False
                 self._open(bytes(self._preroll) + buffer)
                 self._preroll.clear()
                 return EndOfTurnState.INCOMPLETE
-        if self._task is None and not self._speech_triggered:
-            if self._preroll_bytes > 0:
+        if not self._speech_triggered:
+            vad_bytes = self._vad_start_bytes + len(buffer) if self._vad_start_bytes else 0
+            retained_bytes = max(self._preroll_bytes, vad_bytes)
+            if retained_bytes:
                 self._preroll += buffer
-                del self._preroll[: -self._preroll_bytes]
+                del self._preroll[:-retained_bytes]
             return EndOfTurnState.INCOMPLETE
         if self._task is not None and not self._task.done():
-            self._pending += buffer
+            self._pending.extend(buffer)
+            self._stream_audio_bytes += len(buffer)
+            if is_speech:
+                self._speech_end_bytes = self._stream_audio_bytes
+            if len(self._pending) > _MAX_PENDING_AUDIO_BYTES:
+                self._close()
+                self._stream_failed = True
             self._new_audio.set()
-        if is_speech or not self._speech_triggered:
+        if is_speech:
             return EndOfTurnState.INCOMPLETE
         self._silence_ms += len(buffer) / 2 / SAMPLE_RATE * 1000
-        if self._finished >= self._threshold:
+        if self._score_covers_speech() and self._finished >= self._threshold:
             return self._end(by_model=True)
         effective_stop_ms = (
             _STREAM_LOST_FALLBACK_MS if (self._stream_failed and self._stop_ms == math.inf) else self._stop_ms
@@ -294,7 +304,12 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
         Returns:
             Complete once the turn has ended, and the model's probability as turn metrics.
         """
-        if not self._ended and self._speech_triggered and self._finished >= self._threshold:
+        if (
+            not self._ended
+            and self._speech_triggered
+            and self._score_covers_speech()
+            and self._finished >= self._threshold
+        ):
             self._end(by_model=True)
         metrics, self._metrics = self._metrics, None
         return (EndOfTurnState.COMPLETE if self._ended else EndOfTurnState.INCOMPLETE), metrics
@@ -311,13 +326,12 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
     async def cleanup(self):
         """Close the stream and cancel any pending turn-end callback."""
         await super().cleanup()
-        for task in (self._task, self._end_task):
-            if task:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        self._task = None
-        self._end_task = None
+        self.clear()
+        task, self._end_task = self._end_task, None
+        if task:
+            task.cancel()
+        tasks = (*self._closing_tasks, task) if task else tuple(self._closing_tasks)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def set_silence_fallback(self, silence_fallback_secs: float | None) -> None:
         """Change the seconds of silence after speech that end the turn, during the call.
@@ -326,6 +340,14 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
             silence_fallback_secs: The new fallback, or ``None`` to leave the turn to the model.
         """
         self._stop_ms = math.inf if silence_fallback_secs is None else silence_fallback_secs * 1000
+
+    def update_vad_start_secs(self, vad_start_secs: float) -> None:
+        """Account for the confirmation delay and speech onset between VAD windows."""
+        samples = math.ceil(vad_start_secs * SAMPLE_RATE)
+        if self._vad_window_samples:
+            windows = math.ceil(samples / self._vad_window_samples)
+            samples = (windows + 1) * self._vad_window_samples
+        self._vad_start_bytes = samples * 2
 
     def set_threshold(self, threshold: float) -> None:
         """Change the probability of a finished turn from which the turn ends, during the call.
@@ -368,94 +390,100 @@ class DialogDCNStreamTurnAnalyzer(BaseTurnAnalyzer):
         except Exception as e:
             logger.warning(f"{type(self).__name__}: turn-end callback failed: {e!r}")
 
+    def _score_covers_speech(self) -> bool:
+        """Check that the current stream scored through the last VAD speech frame."""
+        return self._score_audio_bytes is not None and self._score_audio_bytes >= self._speech_end_bytes
+
     def _open(self, audio: bytes) -> None:
         self._finished = 0.0
         self._peak_finished = 0.0
+        self._latency_ms = 0.0
+        self._stream_audio_bytes = self._speech_end_bytes = len(audio)
         self._pending = bytearray(audio)
         self._new_audio.set()
-        questions = [{"id": "turn", "text": TURN_QUESTION, "options": list(TURN_OPTIONS)}]
-        questions.extend(
-            {"id": q.id, "text": q.text, "options": list(q.options.values())} for q in self._extra_questions
+        start = dialog_dcn_start(
+            messages=_conversation(self._context, self._history_messages),
+            extra_questions=(
+                {"id": q.id, "text": q.text, "options": list(q.options.values())} for q in self._extra_questions
+            ),
+            interval_ms=self._interval_ms,
         )
-        start = {
-            "type": "start",
-            "messages": _conversation(self._context, self._history_messages),
-            "questions": questions,
-            "interval_ms": self._interval_ms,
-        }
         self._task = asyncio.get_running_loop().create_task(self._stream(start))
 
     def _close(self) -> None:
         task, self._task = self._task, None
         if task:
             task.cancel()
+            self._closing_tasks.add(task)
+            task.add_done_callback(self._closing_tasks.discard)
         self._pending.clear()
+        self._stream_audio_bytes = self._speech_end_bytes = 0
+        self._reported_audio_bytes = self._score_audio_bytes = None
         self._finished = 0.0
         self._peak_finished = 0.0
 
+    async def _audio(self, owner: asyncio.Task) -> AsyncIterator[bytes]:
+        """Drain PCM for one model stream while it owns the analyzer."""
+        while self._task is owner:
+            await self._new_audio.wait()
+            if self._task is not owner:
+                return
+            self._new_audio.clear()
+            audio, self._pending = bytes(self._pending), bytearray()
+            if audio:
+                yield audio
+
     async def _stream(self, start: dict) -> None:
+        owner = asyncio.current_task()
+        assert owner is not None
         try:
-            async with connect(self._url, open_timeout=5, max_size=None) as websocket:
-                await websocket.send(json.dumps(start))
-
-                async def send() -> None:
-                    while True:
-                        await self._new_audio.wait()
-                        self._new_audio.clear()
-                        audio, self._pending = bytes(self._pending), bytearray()
-                        if audio:
-                            await websocket.send(audio)
-
-                sender = asyncio.create_task(send())
-                try:
-                    async for message in websocket:
-                        update = json.loads(message)
-                        if update.get("type") == "error":
-                            raise RuntimeError(update.get("message"))
-                        if update.get("type") == "answers":
-                            parsed: dict[str, dict[str, float]] = {}
-                            for item in update.get("answers", []):
-                                qid = item.get("id", "")
-                                labels = self._label_maps.get(qid, {})
-                                parsed[qid] = {
-                                    labels.get(opt, opt): float(prob) for opt, prob in item.get("probs", {}).items()
-                                }
-                            self._finished = parsed.get("turn", {}).get("finished", self._finished)
-                            self._peak_finished = max(self._peak_finished, self._finished)
-                            self._latency_ms = float(update.get("latency_ms", 0.0))
-                            audio_seconds = float(update.get("audio_seconds", 0.0))
-                            logger.debug(
-                                f"{type(self).__name__}: {audio_seconds:.2f}s heard, "
-                                f"finished {self._finished:.3f}, {self._latency_ms:.0f} ms, "
-                                f"silence {self._silence_ms:.0f} ms"
-                            )
-                            if self._on_update and parsed:
-                                try:
-                                    await self._on_update(
-                                        AudioDecisionUpdate(
-                                            audio_seconds=audio_seconds,
-                                            latency_ms=self._latency_ms,
-                                            finished=self._finished,
-                                            answers=parsed,
-                                        )
-                                    )
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as e:
-                                    logger.warning(f"{type(self).__name__}: update callback failed: {e!r}")
-                finally:
-                    sender.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await sender
+            async with contextlib.aclosing(stream_dialog_dcn(self._base_url, start, self._audio(owner))) as stream:
+                async for update in stream:
+                    if self._task is not owner:
+                        return
+                    await self._receive(update)
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.warning(f"{type(self).__name__}: lost the stream to {self._url}: {e!r}")
-            self._finished = 0.0
-            self._stream_failed = True
+            if self._task is owner:
+                logger.warning(f"{type(self).__name__}: lost the stream to {self._base_url}: {e!r}")
+                self._finished = 0.0
+                self._score_audio_bytes = None
+                self._stream_failed = True
         finally:
-            if self._task is asyncio.current_task():
+            if self._task is owner:
                 self._task = None
+
+    async def _receive(self, update: dict[str, Any]) -> None:
+        """Keep the previous tick's sample count as the score's coverage lower bound.
+
+        Dialog-DCN counts samples after inference. A tick can report audio added
+        during inference, but the next tick's snapshot includes that audio.
+        """
+        parsed: dict[str, dict[str, float]] = {}
+        for item in update.get("answers", []):
+            qid = item.get("id", "")
+            labels = self._label_maps.get(qid, {})
+            parsed[qid] = {labels.get(opt, opt): float(prob) for opt, prob in item.get("probs", {}).items()}
+        if (finished := parsed.get("turn", {}).get("finished")) is not None:
+            self._finished = finished
+            self._score_audio_bytes = self._reported_audio_bytes if 0 <= finished <= 1 else None
+        self._peak_finished = max(self._peak_finished, self._finished)
+        self._latency_ms = float(update.get("latency_ms", 0.0))
+        audio_seconds = float(update.get("audio_seconds", 0.0))
+        if math.isfinite(audio_seconds) and 0 <= audio_seconds <= self._stream_audio_bytes / (2 * SAMPLE_RATE):
+            self._reported_audio_bytes = round(audio_seconds * SAMPLE_RATE) * 2
+        logger.debug(
+            f"{type(self).__name__}: {audio_seconds:.2f}s heard, "
+            f"finished {self._finished:.3f}, {self._latency_ms:.0f} ms, silence {self._silence_ms:.0f} ms"
+        )
+        if self._on_update and parsed:
+            try:
+                await self._on_update(AudioDecisionUpdate(audio_seconds, self._latency_ms, self._finished, parsed))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"{type(self).__name__}: update callback failed: {e!r}")
 
 
 class EmotionContextInjector(FrameProcessor):

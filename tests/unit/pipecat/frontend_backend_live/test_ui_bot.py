@@ -28,6 +28,11 @@ from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from pipecat.runner.types import RunnerArguments
 
 from nemotron_voice_agent.core.delegation.app import build_core
+from nemotron_voice_agent.core.fbl_decision_models import (
+    AudioDecisionEndpoint,
+    DecisionModelEndpoints,
+    TextDecisionEndpoint,
+)
 from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
 from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live import factory, pipeline
@@ -82,6 +87,7 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.events, self.aggregator_welcome, self.welcome, self.close_fails = [], [], True, False
+        self.audio_decisions = []
         self.chat, self.body = frontend_helpers.ScriptedChat(), {"pipeline_mode": "frontend-backend-live"}
         self.frontends, self.running = [], asyncio.Event()
         self.transport, self.stt, self.tts = FakeTransport(), FakeSTT(), frontend_helpers.SentenceTTS()
@@ -117,8 +123,9 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
             def __init__(self, speech):
                 pass
 
-            def user_params(self, welcome):
+            def user_params(self, welcome, *, audio_decision=None):
                 case.aggregator_welcome.append(welcome)
+                case.audio_decisions.append(audio_decision)
                 return replace(transcript_turns(), user_turn_stop_timeout=0.3)
 
         def build(spec, edges):
@@ -178,6 +185,23 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
         return frontend
 
     until = staticmethod(frontend_helpers.wait_until)
+
+
+class DecisionServiceTests(BotCase):
+    async def test_the_browser_pipeline_receives_both_ready_decision_services(self):
+        audio = AudioDecisionEndpoint("http://dialog-dcn:8610", 0.8)
+        text = TextDecisionEndpoint("http://decision:8000/v1", "decision-8b", "shadow", 0.95, 0.3)
+        endpoints = DecisionModelEndpoints(audio, text)
+        root = pipeline.bot_root()
+        with (
+            patch.object(root.catalog, "self_hosted_recipe", "single-gpu"),
+            patch.object(pipeline, "frontend_decision_models", return_value=endpoints) as ready,
+        ):
+            frontend = await self.run_bot()
+
+        ready.assert_awaited_once_with(root.cascade.decision_models, "single-gpu")
+        self.assertEqual(self.audio_decisions, [audio])
+        self.assertEqual(frontend.voice._text_routing.mode, "shadow")
 
 
 class GreetingTests(BotCase):

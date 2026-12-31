@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from itertools import count, pairwise
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from livekit import rtc
 from livekit.agents import NOT_GIVEN, Agent, AgentSession, APIError, ModelSettings, llm, tts
@@ -40,6 +40,7 @@ from nemotron_voice_agent.core.fbl_decision import (
     decision_schema,
     floored,
     speech_hold_change,
+    unusable_decision,
 )
 from nemotron_voice_agent.core.fbl_delegations import DelegationReader, ReadyResult
 from nemotron_voice_agent.core.fbl_display import DisplaySink, NullDisplay
@@ -57,12 +58,23 @@ from nemotron_voice_agent.core.fbl_schedule import (
     relay_scope,
 )
 from nemotron_voice_agent.core.fbl_settings import AppWaitConfig, ContextConfig, SpeechHoldConfig
+from nemotron_voice_agent.core.fbl_text_decision import (
+    WORDING_FAILED,
+    TextRouting,
+    apply_worded_route,
+    routing_state,
+    wording_instruction,
+)
 from nemotron_voice_agent.core.fbl_worknote import WorkNote
+from nemotron_voice_agent.core.observe import log_observation
 from nemotron_voice_agent.core.work_provenance import Attribution
 
 from .completions import Completions
 from .playback import Presentation, record_playback
 from .writer import Result, UnfinishedWording, WriterContext, unfinished_wording
+
+if TYPE_CHECKING:
+    from nemotron_voice_agent.core.fbl_decision_models import TextDecisionEndpoint
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +94,7 @@ class _VoiceAgent(Agent):
     async def llm_node(
         self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
     ) -> AsyncIterator[str]:
-        """Run the Talker once, after LiveKit commits the caller turn."""
+        """Run the Talker after LiveKit commits the caller turn."""
         async with aclosing(self.frontend.route(chat_ctx)) as reply:
             async for speech in reply:
                 yield speech
@@ -108,12 +120,14 @@ class Frontend:
         delegation_settings: AppWaitConfig | None = None,
         speech_hold: SpeechHoldConfig | None = None,
         client_tool_timeout_seconds: float | None = None,
+        text_decision: TextDecisionEndpoint | None = None,
     ):
         """Bind a native LiveKit session to dialogue and delegation state."""
         self.session, self.completions = session, completions
         self.model, self.tts = session.llm, session.tts
         self.prompts, self.lines = prompts.cascade, prompts.lines
         self.layout = Layout(self.prompts, preset_routing=preset_routing)
+        self._text_routing = TextRouting(text_decision, log_observation) if text_decision else None
         self.memory = memory or ContextConfig()
         self.speech_hold = speech_hold or SpeechHoldConfig()
         self.instructions = instructions or prompts.text("Talker", "generic")
@@ -142,15 +156,8 @@ class Frontend:
         self.delegation = delegation
         self.display, self.display_label = display or NullDisplay(), display_label
         hints = self.prompts.call_hints
-        spec = CallSpec("talker", ACTIONS, hints.talker, hints.lead_in)
-        self.routing_format = (
-            {
-                "type": "json_schema",
-                "json_schema": {"name": "voice_decision", "strict": True, "schema": decision_schema(spec)},
-            }
-            if structured_routing
-            else None
-        )
+        self._routing_spec = CallSpec("talker", ACTIONS, hints.talker, hints.lead_in)
+        self.routing_format = self._routing_format(ACTIONS) if structured_routing else None
 
         self.caller_turns: list[tuple[int, str]] = []
         self._latest_caller_request: str | None = None
@@ -230,7 +237,11 @@ class Frontend:
         try:
             await self.session.aclose()
         finally:
-            await self.completions.aclose()
+            try:
+                if self._text_routing is not None:
+                    await self._text_routing.aclose()
+            finally:
+                await self.completions.aclose()
 
     def set_muted(self, muted: bool) -> None:
         """Gate audio at the native session input."""
@@ -292,6 +303,8 @@ class Frontend:
         self._notes.append(entry)
 
     def _new_input(self) -> None:
+        if self._text_routing is not None:
+            self._text_routing.cancel_shadow()
         self._input_revision += 1
         self._current_handoffs.clear()
 
@@ -324,6 +337,8 @@ class Frontend:
 
     def _user_state_changed(self, event) -> None:
         if event.new_state == "speaking":
+            if self._text_routing is not None:
+                self._text_routing.cancel_shadow()
             self._ack_revision += 1
             self._invalidate_turn()
         self._ready.set()
@@ -423,14 +438,21 @@ class Frontend:
                 return messages
         return None
 
-    def _routing_messages(self, history: llm.ChatContext) -> list[dict] | None:
+    def _routing_format(self, actions: tuple[str, ...]) -> dict:
+        spec = replace(self._routing_spec, actions=actions)
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": "voice_decision", "strict": True, "schema": decision_schema(spec)},
+        }
+
+    def _routing_messages(self, history: llm.ChatContext, *, wording: str = "") -> list[dict] | None:
         messages = self._history_messages(history)
         instructions, work = self._app_instructions(), self.worknote.line()
         hold = self.prompts.speech_hold_note if self._held else ""
 
         def build(retained: list[dict], notes: Sequence[str]) -> list[dict]:
             note = "\n\n".join(filter(None, (hold, *notes)))
-            request = self.layout.routing(instructions, work, note)
+            request = self.layout.routing(instructions, work, note, wording=wording)
             if retained and retained[-1]["role"] == "user":
                 request = replace(request, latest_turn_start=retained[-1])
             return request.messages(retained)
@@ -440,57 +462,168 @@ class Frontend:
     async def route(self, history: llm.ChatContext) -> AsyncIterator[str]:
         """Route a committed turn and yield only its local speech or acknowledgment."""
         revision = self._turn_revision
+        caller_turn_count = len(self._caller_sequences)
         self._routing += 1
-        settlements = [
-            self._pending_caller_turns.pop(item.id)
+        caller_items = [
+            item
             for item in history.items
             if isinstance(item, llm.ChatMessage) and item.id in self._pending_caller_turns
         ]
+        settlements = [self._pending_caller_turns.pop(item.id) for item in caller_items]
         work_open = bool(self.worknote.open())
         routing_failed = True
         released = ""
         speech = ""
+        selected = None
+        selected_turn = False
+        input_revision = self._input_revision
+        snapshot = None
+
+        def work_state() -> tuple:
+            return self.worknote.routing_revision(), tuple(self._pending), self._held
+
+        def selection_is_stale() -> bool:
+            return (
+                selected is not None
+                and not released
+                and (input_revision != self._input_revision or snapshot != work_state())
+            )
+
+        def turn_is_current() -> bool:
+            return (
+                not self._closed
+                and revision == self._turn_revision
+                and self.session.user_state != "speaking"
+                and (
+                    not selected_turn
+                    or (
+                        caller_turn_count == len(self._caller_sequences)
+                        and not self._transcript_pending
+                        and not self._pending_caller_turns
+                    )
+                )
+            )
+
         try:
             try:
                 messages = self._routing_messages(history)
+                decision = None
+                if self._text_routing is not None and caller_items and messages is not None:
+                    route_mode = self._text_routing.mode == "route"
+                    snapshot = work_state() if route_mode else None
+                    transcript_pending = self._transcript_pending
+                    decision = await self._route_with_text_decision(caller_items, messages)
+                    if (
+                        self._closed
+                        or revision != self._turn_revision
+                        or self.session.user_state == "speaking"
+                        or (
+                            route_mode
+                            and (
+                                caller_turn_count != len(self._caller_sequences)
+                                or (self._transcript_pending and not transcript_pending)
+                            )
+                        )
+                    ):
+                        return
+                    work_changed = snapshot is not None and snapshot != work_state()
+                    if input_revision != self._input_revision or work_changed:
+                        if self._pending_caller_turns:
+                            return
+                        decision = None
+                        work_open = bool(self.worknote.open())
+                        messages = self._routing_messages(history)
+                response_format = self.routing_format
+                if decision is not None and decision.action != "wait":
+                    if constrained := self._routing_messages(history, wording=wording_instruction(decision.action)):
+                        selected, messages = decision, constrained
+                        selected_turn = True
+                        if response_format is not None:
+                            response_format = self._routing_format((selected.action,))
+                    decision = None
                 if messages is None:
                     decision = TalkerDecision("speak", self.lines.apology, {"recovery": "context_budget"})
-                else:
+                elif decision is None:
                     loop = asyncio.get_running_loop()
                     deadline = loop.time() + DEFAULT_API_CONNECT_OPTIONS.timeout
-                    async with aclosing(
-                        self.completions.route(messages, response_format=self.routing_format, held=self._held)
-                    ) as reply:
-                        while True:
-                            if loop.time() >= deadline:
-                                raise TimeoutError("LiveKit Talker decision timed out")
-                            async with asyncio.timeout_at(deadline):
-                                part = await anext(reply, None)
-                            if part is None:
-                                break
-                            if self._closed or revision != self._turn_revision or self.session.user_state == "speaking":
-                                return
-                            if isinstance(part, TalkerDecision):
-                                decision = part
-                                break
-                            if part.startswith(released) and (words := part[len(released) :]) and part.strip():
-                                if self._held:
-                                    return
-                                released = part
-                                yield words
+                    while True:
+                        stale = False
+                        try:
+                            async with aclosing(
+                                self.completions.route(messages, response_format=response_format, held=self._held)
+                            ) as reply:
+                                while True:
+                                    if loop.time() >= deadline:
+                                        raise TimeoutError("LiveKit Talker decision timed out")
+                                    async with asyncio.timeout_at(deadline):
+                                        part = await anext(reply, None)
+                                    if part is None:
+                                        raise RuntimeError("Talker stream ended without a routing decision")
+                                    if not turn_is_current():
+                                        return
+                                    if stale := selection_is_stale():
+                                        break
+                                    if isinstance(part, TalkerDecision):
+                                        decision = (
+                                            apply_worded_route(selected, part, apology=self.lines.apology)
+                                            if selected is not None
+                                            else part
+                                        )
+                                        break
+                                    if selected is not None and selected.action == "delegate":
+                                        continue
+                                    if part.startswith(released) and (words := part[len(released) :]) and part.strip():
+                                        if self._held:
+                                            return
+                                        released = part
+                                        yield words
+                        except Exception:
+                            if selected is None:
+                                raise
+                            log.warning("LiveKit selected Talker wording failed", exc_info=True)
+                            decision = apply_worded_route(
+                                selected, unusable_decision({}, "incomplete_output"), apology=self.lines.apology
+                            )
+                        if stale or selection_is_stale():
+                            decision = TalkerDecision("speak", self.lines.apology, {"recovery": WORDING_FAILED})
+                        if (
+                            selected is None
+                            or decision.diagnostics.get("recovery") != WORDING_FAILED
+                            or released
+                            or loop.time() >= deadline
+                        ):
+                            break
+                        if not turn_is_current():
+                            return
+                        selected, response_format = None, self.routing_format
+                        work_open = bool(self.worknote.open())
+                        messages = self._routing_messages(history)
+                        if messages is None:
+                            decision = TalkerDecision("speak", self.lines.apology, {"recovery": "context_budget"})
+                            break
             except Exception:
                 log.warning("LiveKit Talker failed", exc_info=True)
-                decision = after_failure({"recovery": "talker_failed"}, work_open=work_open, holding=self.lines.holding)
-            else:
-                recovery = decision.diagnostics.get("recovery")
-                routing_failed = recovery in UNUSABLE or recovery == "context_budget"
-                decision = floored(decision, work_open=work_open, holding=self.lines.holding)
-            if self._closed or revision != self._turn_revision or self.session.user_state == "speaking":
+                decision = (
+                    apply_worded_route(selected, unusable_decision({}, "incomplete_output"), apology=self.lines.apology)
+                    if selected is not None
+                    else after_failure({"recovery": "talker_failed"}, work_open=work_open, holding=self.lines.holding)
+                )
+            recovery = decision.diagnostics.get("recovery")
+            routing_failed = recovery in UNUSABLE or recovery in (
+                "context_budget",
+                "holding",
+                "talker_failed",
+                WORDING_FAILED,
+            )
+            decision = floored(decision, work_open=work_open, holding=self.lines.holding)
+            if not turn_is_current():
                 routing_failed = True
                 return
             if released and (routing_failed or decision.action != "speak" or not decision.speech.startswith(released)):
                 routing_failed = True
                 return
+            if self._text_routing is not None:
+                self._text_routing.record_talker(tuple(item.id for item in caller_items), decision)
             hold = speech_hold_change(decision, from_caller=bool(settlements), routing_failed=routing_failed)
             if hold is not None:
                 self._set_speech_hold(hold)
@@ -517,6 +650,42 @@ class Frontend:
             self._ready.set()
         if speech:
             yield speech
+
+    async def _route_with_text_decision(
+        self, caller_items: Sequence[llm.ChatMessage], messages: Sequence[dict]
+    ) -> TalkerDecision | None:
+        """Classify a stable caller turn under the configured decision mode."""
+        text_routing = self._text_routing
+        assert text_routing is not None
+        caller_turn = "\n".join(item.raw_text_content or "" for item in caller_items).strip()
+        if not caller_turn:
+            return None
+
+        def current_state() -> tuple[bool, bool, bool]:
+            work = bool(self.worknote.open() or self.reader.open or self.reader.requests)
+            pending = bool(self._pending or self.worknote.answer_ready() or self.session.agent_state == "speaking")
+            return work, pending, self._held
+
+        work_open, pending, held = current_state()
+        single_turn = len(caller_items) == 1 and not (self._transcript_pending or self._pending_caller_turns)
+        route_mode = text_routing.mode == "route"
+        if route_mode and (not single_turn or held):
+            return None
+        state = routing_state(caller_turn, messages, work_open=work_open, answer_pending=pending, speech_held=held)
+        decision = await text_routing.decide(
+            state,
+            tuple(item.id for item in caller_items),
+            idle=single_turn and not (work_open or pending or held),
+        )
+        if self._transcript_pending or self._pending_caller_turns:
+            return None
+        if decision is None:
+            return None
+        current = current_state()
+        safely_routed = current == (work_open, pending, held) if route_mode else not any(current)
+        if not safely_routed:
+            return None
+        return decision
 
     async def _delegate(self) -> str:
         revision = self._input_revision

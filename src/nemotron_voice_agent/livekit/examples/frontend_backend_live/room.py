@@ -13,7 +13,7 @@ from nemotron_voice_agent.core.delegation.app import log_trace
 from nemotron_voice_agent.core.fbl_prompts import load_prompts
 from nemotron_voice_agent.livekit.shared.scenario import Scenario
 
-from .backend import cafe_tools, create_core, example_config, frontend_settings
+from .backend import cafe_tools, create_core, example_config, frontend_decision_models, frontend_settings
 from .task_cards import RoomTaskCards
 
 if TYPE_CHECKING:
@@ -57,6 +57,7 @@ async def _prepare_frontend(
 
     from .pipeline import build_frontend
 
+    decisions = await frontend_decision_models(config.recipe)
     cards = RoomTaskCards(emit)
 
     def observe(kind: str, **fields: object) -> None:
@@ -87,6 +88,8 @@ async def _prepare_frontend(
         prompts=prompts,
         voice=voice,
         display=cards,
+        audio_decision=decisions.audio,
+        text_decision=decisions.text,
         **frontend_settings(cafe=True),
     )
     return frontend

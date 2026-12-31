@@ -26,6 +26,7 @@ from nemotron_voice_agent.core.delegation.tables import pick
 from nemotron_voice_agent.core.fbl_prompts import PromptSet
 from nemotron_voice_agent.core.live.server_delegation import ServerDelegation
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.decision_models import frontend_decision_models
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.factory import (
     adapter_block,
     backend_defaults,
@@ -169,6 +170,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         f"prompt={prompt_key}, extra_params={frontend_endpoint.extra_params or '(none)'}"
     )
     turn_end = SmartTurn(cascade.speech)
+    decisions = await frontend_decision_models(cascade.decision_models, catalog.self_hosted_recipe)
     stt = build_stt(body, catalog.service("asr"))
     tts = build_tts(body, catalog.service("tts"), expand_currency_amounts=state.channel == "cafe")
 
@@ -244,7 +246,8 @@ async def bot(runner_args: RunnerArguments) -> None:
             seed=messages,
             stt=stt,
             tts=tts,
-            user_params=turn_end.user_params(welcome_enabled),
+            user_params=turn_end.user_params(welcome_enabled, audio_decision=decisions.audio),
+            text_decision=decisions.text,
             delegation=delegation,
             item_text=message_text,
             display=lambda worker: cards,

@@ -32,6 +32,7 @@ from pipecat.turns.user_start.external_user_turn_start_strategy import ExternalU
 from pipecat.turns.user_stop.external_user_turn_stop_strategy import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
+from nemotron_voice_agent.core.text_decision_client import TextDecisionClient
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.speaker.action_envelope import (
     apply_decision_guardrails,
     normalize_turn_action,
@@ -39,7 +40,6 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
 )
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.vlm_client import with_thinking
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_float, parse_env_int
-from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
 
 @dataclass(frozen=True)

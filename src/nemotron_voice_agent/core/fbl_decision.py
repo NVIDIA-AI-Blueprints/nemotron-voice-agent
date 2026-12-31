@@ -139,14 +139,14 @@ TOOL_DECISIONS: dict[str, Callable[[Any, dict], TalkerDecision]] = {
 
 
 def decision_schema(spec: CallSpec) -> dict:
-    """Return the schema for the routing call's actions and speech."""
+    """Return the decision schema, keeping the Talker's fields when actions are constrained."""
     speech = {"type": "string"}
     if spec.hint:
         speech["description"] = spec.hint
     properties = {"action": {"type": "string", "enum": list(spec.actions)}, "speech": speech}
     if spec.lead_in_hint is not None:
         properties["lead_in"] = {"type": "string", "description": spec.lead_in_hint}
-    if "wait" in spec.actions:
+    if spec.role == "talker" or "wait" in spec.actions:
         properties["hold_speech"] = {
             "type": ["boolean", "null"],
             "description": "For wait, true pauses speech and false resumes it. Use null otherwise.",

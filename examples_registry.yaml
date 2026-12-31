@@ -151,6 +151,9 @@ pipecat:
             slot: llm
             talker_style:
               nemotron-lightning: json
+            decision_models:
+              audio: {enabled: false}
+              text: {mode: "off"}
         core: *fbl_core
         ui_bot:
           channel: cafe
@@ -202,6 +205,11 @@ livekit:
         single-gpu: nemotron-lightning
       settings:
         thinker-llm: *fbl_thinker_settings
+      frontend:
+        cascade:
+          decision_models:
+            audio: {enabled: false}
+            text: {mode: "off"}
       core: *fbl_core
       cafe_core:
         <<: [*fbl_cafe_overrides, *fbl_core]

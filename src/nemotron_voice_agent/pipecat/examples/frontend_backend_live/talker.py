@@ -10,7 +10,8 @@ import contextvars
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -150,8 +151,9 @@ class ToolCalls:
         self.tools = tools
 
     def request_fields(self, spec: CallSpec) -> dict:
-        """Return the routing tools and ``tool_choice`` "auto", on this request alone: every call reads the context."""
-        return {"tools": self.tools, "tool_choice": "auto"}
+        """Return the tools allowed by this call's actions."""
+        tools = [tool for tool in self.tools if tool["function"]["name"] in spec.actions]
+        return {"tools": tools, "tool_choice": "auto"} if tools else {}
 
     def routing_texts(self, prompts: PromptSet) -> RoutingTexts:
         """Return the texts its :attr:`entries` name."""
@@ -345,6 +347,13 @@ class TalkerCall:
     prefetched: AsyncIterator[ChatCompletionChunk] | None = None
     started: float = field(default_factory=time.monotonic)
     first_token_ms: float | None = None
+    selection_current: Callable[[], bool] | None = None
+    retry_wording: Callable[[TalkerDecision | None], bool] | None = None
+
+    def cut_stale_selection(self) -> None:
+        """Withdraw a selected action that no longer reflects the turn before it releases speech."""
+        if not self.cut and not self.said and self.selection_current is not None and not self.selection_current():
+            self.cut = True
 
     @property
     def role(self) -> str:
@@ -429,7 +438,7 @@ class DecisionReplyMixin:
         call = _current_call.get()
         if call is not None:
             params["messages"] = call.request.messages(params["messages"])
-            if call.format is WRITER_TEXT:
+            if call.format is WRITER_TEXT or (isinstance(call.format, ToolCalls) and call.spec.actions == ("speak",)):
                 for name in ("response_format", "tools", "tool_choice", "parallel_tool_calls"):
                     params.pop(name, None)
             if _out_of_band.get():
@@ -491,22 +500,29 @@ class DecisionReplyMixin:
             return self._line("")
         if call.spec is None:
             return self._line(self.calls.finished(call, None))
-        if call.prefetched is not None:
-            stream, call.prefetched = call.prefetched, None
-            return self._decision_chunks(self._handle_reasoning_content(stream), call)
-        token = _current_call.set(call)
+        if call.selection_current is not None:
+            return self._decision_chunks(context, call)
         try:
-            async with asyncio.timeout_at(call.deadline):
-                stream = await super().get_chat_completions(context)
+            stream = await self._decision_stream(context, call)
         except asyncio.CancelledError:
             self.calls.cancelled(call)
             raise
         except Exception as exc:
             self.calls.failed(call, exc)
             raise
+        return self._decision_chunks(context, call, stream)
+
+    async def _decision_stream(self, context: LLMContext, call: TalkerCall) -> AsyncIterator[ChatCompletionChunk]:
+        """Open the provider stream or consume a prefetched Writer stream."""
+        if call.prefetched is not None:
+            stream, call.prefetched = call.prefetched, None
+            return self._handle_reasoning_content(stream)
+        token = _current_call.set(call)
+        try:
+            async with asyncio.timeout_at(call.deadline):
+                return await super().get_chat_completions(context)
         finally:
             _current_call.reset(token)
-        return self._decision_chunks(stream, call)
 
     async def _line(self, text: str) -> AsyncIterator[ChatCompletionChunk]:
         """Yield a line said with no model call, after what goes into the context with it."""
@@ -532,6 +548,7 @@ class DecisionReplyMixin:
         if direction is FrameDirection.DOWNSTREAM:
             if isinstance(frame, LLMTextFrame) and (reading := _reply_read.get()) is not None:
                 call, reply = reading
+                call.cut_stale_selection()
                 if call.cut and (not call.said or call.format is WRITER_TEXT):
                     return
                 first = not call.said
@@ -557,6 +574,8 @@ class DecisionReplyMixin:
         if call.first_token_ms is None:
             call.first_token_ms = round((time.monotonic() - call.started) * 1000, 3)
         text = reply.feed(delta)
+        if call.selection_current is not None and not call.said and not text.strip():
+            return ""
         if text:
             call.said += text
             if call.format is WRITER_TEXT and call.streams:
@@ -565,7 +584,7 @@ class DecisionReplyMixin:
         return text
 
     async def _decision_chunks(
-        self, stream: AsyncIterator[ChatCompletionChunk], call: TalkerCall
+        self, context: LLMContext, call: TalkerCall, stream: AsyncIterator[ChatCompletionChunk] | None = None
     ) -> AsyncIterator[ChatCompletionChunk]:
         """Pass eligible speech as it arrives and read the terminal decision when the stream ends.
 
@@ -575,8 +594,12 @@ class DecisionReplyMixin:
         """
         reply = call.format.reply(call.streams, call.spec)
         finish, calls, opened = None, [], False
-        chunks = stream.__aiter__()
+        chunks = None
+        error = None
         try:
+            if stream is None:
+                stream = await self._decision_stream(context, call)
+            chunks = stream.__aiter__()
             while True:
                 try:
                     async with asyncio.timeout_at(call.deadline):
@@ -604,6 +627,7 @@ class DecisionReplyMixin:
                     opened = opened or choice is not None
                     yield chunk
                     continue
+                call.cut_stale_selection()
                 if call.cut and not call.said:
                     self.calls.dropped(call)
                     return
@@ -627,12 +651,19 @@ class DecisionReplyMixin:
             self.calls.cancelled(call)
             raise
         except Exception as exc:
-            self.calls.failed(call, exc)
-            raise
+            if call.selection_current is None:
+                self.calls.failed(call, exc)
+                raise
+            error = exc
         finally:
             close = getattr(chunks, "aclose", None)
             if close is not None:
-                await close()
+                try:
+                    await close()
+                except Exception as exc:
+                    if call.selection_current is None:
+                        raise
+                    error = error or exc
         duration_ms = round((time.monotonic() - call.started) * 1000, 3)
         metadata = {
             "first_token_ms": call.first_token_ms,
@@ -644,14 +675,26 @@ class DecisionReplyMixin:
             f"finish_reason={finish or 'unknown'}, {duration_ms} ms in all): "
             f"{json.dumps(reply.raw, ensure_ascii=False)}"
         )
+        call.cut_stale_selection()
         if call.cut and not call.said:
             self.calls.dropped(call)
             return
-        decision = reply.decision(metadata, finish)
+        decision = reply.decision(metadata, finish) if error is None else None
+        if call.retry_wording is not None:
+            retry, call.retry_wording = call.retry_wording, None
+            if retry(decision):
+                async with aclosing(self._decision_chunks(context, call)) as ordinary:
+                    async for chunk in ordinary:
+                        yield chunk
+                return
+        if error is not None:
+            self.calls.failed(call, error)
+            raise error
+        assert decision is not None
         if call.format is WRITER_TEXT and call.streams and not call.cut and not decision.diagnostics.get("recovery"):
             self._discard_tts_tail = False
         text = self.calls.finished(call, decision)
-        if not decision.diagnostics.get("recovery"):
+        if not decision.diagnostics.get("recovery") and decision.action in call.spec.actions:
             for held in calls:
                 yield held
         async for line in self._line(text):

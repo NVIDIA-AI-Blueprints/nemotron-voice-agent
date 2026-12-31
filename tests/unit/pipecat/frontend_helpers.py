@@ -345,7 +345,9 @@ class Port:
 class CallHarness:
     """One call through the frontend's own build, step by step; ``style`` names the talker, on a scripted client."""
 
-    def __init__(self, *script, config=CONFIG, port=None, seed=SEED, tts=None, output=None, style="json"):
+    def __init__(
+        self, *script, config=CONFIG, port=None, seed=SEED, tts=None, output=None, style="json", text_decision=None
+    ):
         self.chat = ScriptedChat(*script)
         self.config, self.port = config, port or Port()
         level = pick(RESPONSE_FORMATS, ENDPOINT.response_format, "response_format")
@@ -364,6 +366,7 @@ class CallHarness:
             user_params=replace(transcript_turns(), user_turn_stop_timeout=0.3),  # a turn with no words ends soon
             delegation=self.port,
             item_text=message_text,
+            text_decision=text_decision,
         )
         worker = {"idle_timeout_secs": None, "observers": [self.interruptions]}
         built = build_frontend(spec, FrontendEdges(inputs=[], outputs=[self.output], worker=worker))

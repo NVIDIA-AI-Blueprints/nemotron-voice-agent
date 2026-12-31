@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from nemotron_voice_agent.core.delegation_contract import ModelEndpoint as SharedEndpoint
+from nemotron_voice_agent.core.fbl_decision_models import DecisionModelsConfig
 from nemotron_voice_agent.core.fbl_settings import DelegationConfig, MemoryConfig, SpeechHoldConfig
 from nemotron_voice_agent.core.strict_settings import Seconds, WholeNumber, with_blocks
 from nemotron_voice_agent.core.strict_settings import StrictSettings as StrictModel
@@ -74,13 +75,14 @@ class LiveConfig(StrictModel):
     delegation: DelegationConfig = Field(default_factory=DelegationConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     speech: SpeechConfig = Field(default_factory=SpeechConfig)
+    decision_models: DecisionModelsConfig = Field(default_factory=DecisionModelsConfig)
     # Reply audio held before playback starts, so uneven TTS chunks do not stall it; 0: off.
     tts_preroll_ms: Annotated[int, Field(strict=True, ge=0, le=2000)] = 0
     # The root hands these two over from the core's ``delegation`` block.
     display_label: Name = "delegation_core"
     client_tool_timeout_seconds: Seconds | None = None
 
-    @field_validator("talker_style", "reliability", "delegation", "memory", "speech", mode="before")
+    @field_validator("talker_style", "reliability", "delegation", "memory", "speech", "decision_models", mode="before")
     @classmethod
     def null_is_the_defaults(cls, part: Any) -> Any:
         """Keep a part's defaults when it is set to null."""

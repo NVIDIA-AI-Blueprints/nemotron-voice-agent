@@ -43,7 +43,7 @@ class TextDecisionResult:
 class TextDecisionClient:
     """Reusable HTTP client for ``POST <base_url>/systemone`` choice routing.
 
-    Any Pipecat example can configure this client from its ``text-decisions``
+    Any example can configure this client from its ``text-decisions``
     service slot without binding to a specific model or deployment topology.
     """
 
@@ -87,7 +87,7 @@ class TextDecisionClient:
             response = await self._client.post(self._endpoint, json=payload)
             response.raise_for_status()
             body = response.json()
-        except (httpx.HTTPError, ValueError, TypeError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError) as exc:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             logger.warning(f"Text decision request failed after {elapsed_ms:.1f}ms ({exc})")
             return None
@@ -106,7 +106,11 @@ class TextDecisionClient:
             if not isinstance(raw_choice, str) or not raw_choice.strip():
                 continue
             raw_conf = item.get("confidence")
-            conf = float(raw_conf) if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) else None
+            conf = None
+            if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+                if not 0 <= raw_conf <= 1:
+                    continue
+                conf = float(raw_conf)
             parsed[str(name)] = ChoiceAnswer(choice=raw_choice.strip(), confidence=conf)
 
         if not parsed:

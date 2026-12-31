@@ -15,6 +15,7 @@ from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+from nemotron_voice_agent.core.text_decision_client import TextDecisionClient
 from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.pipeline import (
     _speaker_decision_config,
     subagent_registry,
@@ -33,7 +34,6 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
     SubagentStateBoard,
 )
 from nemotron_voice_agent.pipecat.runtime.utils import load_prompt_catalog
-from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
 _PIPELINE_FILE = (
     Path(__file__).resolve().parents[3]

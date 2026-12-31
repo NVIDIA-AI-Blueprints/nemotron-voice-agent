@@ -14,7 +14,7 @@ from loguru import logger
 from nemotron_voice_agent.core.catalog import NVCF_LLM_BASE_URL
 from nemotron_voice_agent.core.delegation_contract import CHAT_COMPLETIONS
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import ModelEndpoint
-from nemotron_voice_agent.pipecat.runtime.utils import listed_services, nvidia_api_key, parse_json_dict
+from nemotron_voice_agent.pipecat.runtime.utils import listed_service_catalog, nvidia_api_key, parse_json_dict
 
 
 def resolve_endpoint(entry: dict, body: dict, *, slot: str) -> ModelEndpoint:
@@ -67,9 +67,10 @@ def _api_key(entry: dict, base_url: str, slot: str) -> str:
 class ExampleCatalog:
     """The bound example's catalog, read once: the entries of each services slot, the default first."""
 
-    def __init__(self, offered: Mapping[str, list[dict]]):
+    def __init__(self, offered: Mapping[str, list[dict]], *, self_hosted_recipe: str | None = None):
         """Hold ``offered``: each services slot's entries in the catalog's order, its default first."""
         self.offered = {slot: [dict(entry) for entry in entries] for slot, entries in offered.items()}
+        self.self_hosted_recipe = self_hosted_recipe
 
     @classmethod
     def read(cls) -> ExampleCatalog:
@@ -77,7 +78,8 @@ class ExampleCatalog:
 
         It may probe local endpoints (``SERVICE_RECIPE=auto``), so a root calls it off the event loop.
         """
-        return cls(listed_services())
+        listing = listed_service_catalog()
+        return cls(listing.entries, self_hosted_recipe=listing.self_hosted_recipe)
 
     def entry(self, slot: str, entry_id: str = "") -> dict:
         """Return the slot's entry whose ``id`` or key is ``entry_id``, else its default; ``{}`` when it lists none."""

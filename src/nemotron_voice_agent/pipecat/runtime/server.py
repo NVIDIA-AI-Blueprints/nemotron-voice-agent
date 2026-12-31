@@ -73,9 +73,11 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     _CONNECT_HEALTH_TIMEOUT_SECS,
     _SLOT_CONFIG_KEYS,
     SELF_HOSTED_SOURCE,
+    ServiceListing,
     _llm_health_url,
     _local_speech_ready_url,
     _run_blocking,
+    build_service_listing,
     build_services_api_response,
     default_prompt_key,
     filter_session_config,
@@ -86,8 +88,8 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     load_tools_catalog,
     service_recipe,
     set_active_services,
-    set_listed_services,
     set_service_context,
+    set_service_listing,
 )
 from nemotron_voice_agent.pipecat.runtime.webcam_frame_store import webcam_client_config
 from nemotron_voice_agent.pipecat.runtime.worker_balance import (
@@ -674,12 +676,13 @@ def _live_listing():
 
     The Live hooks share one; their root reads its catalog once per process, so later calls need no probe.
     """
-    listed: dict | None = None
+    listed: ServiceListing | None = None
 
-    async def listing() -> dict:
+    async def listing() -> ServiceListing:
         nonlocal listed
         if listed is None:
-            listed = await _with_service_status(build_services_api_response())
+            catalog = build_service_listing()
+            listed = ServiceListing(await _with_service_status(catalog.entries), catalog.self_hosted_recipe)
         return listed
 
     return listing
@@ -693,7 +696,7 @@ def _live_hook(example: dict, spec: str, what: str, listing):
 
     async def hook(*args):
         set_service_context(example)
-        set_listed_services(await listing())
+        set_service_listing(await listing())
         result = examples_registry.resolve_hook(spec, what)(*args)
         return await result if inspect.isawaitable(result) else result
 

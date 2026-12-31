@@ -281,18 +281,23 @@ class Layout:
             texts.routing,
         ]
 
-    def runtime_data(self, work_line: str = "", note: str = "") -> str:
-        """Put work status and routing guidance before the caller's words."""
+    def runtime_data(self, work_line: str = "", note: str = "", *, routing: bool = True) -> str:
+        """Put work status and any needed routing guidance before the caller's words."""
         prompts = self.prompts
         body = "\n\n".join(value for value in (work_line, note) if value)
         status = f"{prompts.runtime_label}\n{body}" if body else ""
         guidance = (
-            f"Routing policy for the following caller turn:\n{prompts.decision_cue}" if prompts.decision_cue else ""
+            f"Routing policy for the following caller turn:\n{prompts.decision_cue}"
+            if routing and prompts.decision_cue
+            else ""
         )
         return "\n\n".join(part for part in (status, guidance) if part)
 
-    def routing(self, instructions: str, work_line: str, note: str = "") -> Request:
-        """Return the routing call's request, which keeps the talker's tool calls and their results."""
+    def routing(self, instructions: str, work_line: str, note: str = "", *, wording: str = "") -> Request:
+        """Frame ordinary routing or word an action that has already been selected."""
+        if wording:
+            text = f"{wording}\n\n<application_instructions>\n{instructions}\n</application_instructions>"
+            return Request(text, self.runtime_data(work_line, note, routing=False), calls=True)
         parts = self.routing_parts([PromptPart("instructions", instructions)])
         text = "".join(part.sep + part.text for part in parts)
         runtime = self.runtime_data(work_line, note)

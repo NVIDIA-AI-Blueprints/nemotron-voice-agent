@@ -15,6 +15,11 @@ from nemotron_voice_agent.core.delegation.app import build_core, log_trace, tool
 from nemotron_voice_agent.core.delegation.config import CoreSettings, DelegationSettings
 from nemotron_voice_agent.core.delegation.im.input import BackendTask
 from nemotron_voice_agent.core.delegation_contract import ModelEndpoint
+from nemotron_voice_agent.core.fbl_decision_models import (
+    DecisionModelEndpoints,
+    DecisionModelsConfig,
+    ready_decision_models,
+)
 from nemotron_voice_agent.core.fbl_prompts import Prompts, load_prompts
 from nemotron_voice_agent.core.fbl_settings import AppWaitConfig, ContextConfig, SpeechHoldConfig
 from nemotron_voice_agent.core.registry import framework_section
@@ -47,6 +52,16 @@ def frontend_settings(*, cafe: bool = False, delegation: DelegationSettings | No
         "client_tool_timeout_seconds": delegation.client_tool_timeout_seconds,
         "display_label": delegation.display_label,
     }
+
+
+async def frontend_decision_models(recipe: str) -> DecisionModelEndpoints:
+    """Resolve configured decision services for a LiveKit room or Live session."""
+    cascade = example_config().get("frontend", {}).get("cascade", {})
+    config = DecisionModelsConfig.model_validate(cascade.get("decision_models") or {})
+    if recipe == "cloud" or not config.services():
+        return DecisionModelEndpoints()
+
+    return await ready_decision_models(config, load_catalog().get(recipe, {}))
 
 
 def _backend_entries(catalog: dict, recipe: str, keys: list[str]) -> dict[str, dict]:

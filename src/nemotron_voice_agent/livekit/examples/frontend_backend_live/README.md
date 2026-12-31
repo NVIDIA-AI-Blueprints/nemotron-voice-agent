@@ -47,6 +47,7 @@ Edit `livekit.examples.frontend-backend-live` in the example registry.
 | `services` | The available model and speech service slots. |
 | `llm_defaults` | The default Talker and Writer model for each recipe. |
 | `backend_llm_defaults` | The default direct backend model for each recipe. |
+| `frontend.cascade.decision_models` | Optional Audio Decision for turn endings and Text Decision for caller routing. Set `text.mode: route` to choose whether to wait, speak, or delegate during backend work. Follow [Enable a Decision Model](../../../../../docs/how-to/configure-services.md#enable-a-decision-model) for Café rooms and the Live gateway. |
 | `core` and `cafe_core` | The delegation settings for standalone gateway sessions and Café rooms, respectively. |
 
 NeMo Fabric workers use `models.default.model` from their [Fabric runtime profile](../../../../../docs/how-to/connect-an-agent-harness.md#connect-through-nemo-fabric).

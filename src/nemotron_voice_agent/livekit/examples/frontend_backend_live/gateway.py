@@ -23,7 +23,14 @@ from nemotron_voice_agent.core.live.server_delegation.responses_client import re
 from nemotron_voice_agent.livekit.shared.config import load_config
 
 from .adapter import LiveAdapter
-from .backend import backend_models, core_settings, create_core, example_config, frontend_settings
+from .backend import (
+    backend_models,
+    core_settings,
+    create_core,
+    example_config,
+    frontend_decision_models,
+    frontend_settings,
+)
 from .peer import LivePeer
 
 
@@ -43,8 +50,14 @@ def create_app(settings: LiveSettings | None = None) -> FastAPI:
             require_conversation_model(config.delegation.responses, fixed_model)
         prompts = await asyncio.to_thread(load_prompts)
         instructions = (config.instructions or "").strip() or prompts.text("Talker", "generic")
+        decisions = await frontend_decision_models(models.recipe)
         peer = LivePeer(ice_servers or []) if transport == "webrtc" else None
-        options = {**presentation, "prompts": prompts}
+        options = {
+            **presentation,
+            "prompts": prompts,
+            "audio_decision": decisions.audio,
+            "text_decision": decisions.text,
+        }
         return SessionParts(LiveAdapter(config, models, instructions, peer, frontend_options=options), peer)
 
     async def describe() -> dict:

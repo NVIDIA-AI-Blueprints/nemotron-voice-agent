@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Generic Assistant audio decisions.** The Single GPU recipe now includes Audio Decision model turn detection and voice emotion detection by default, and the Server recipe supports it as an optional overlay, plus inline tool-call indicators in the conversation panel.
 - **Speech pause check-in for Frontend/Backend Live.** Backend work continues while speech is paused. Set `frontend.cascade.speech.pause_check_in_seconds` to change the 20 s check-in delay or to `null` to disable the check-in.
 - **NeMo Fabric backend for Frontend/Backend Live.** Configure an agent harness or workflow to run delegated work through NeMo Fabric. Refer to [Connect an Agent Harness](docs/how-to/connect-an-agent-harness.md#connect-through-nemo-fabric).
+- **Optional decision models for Frontend/Backend Live.** On Pipecat and LiveKit, enable Dialog-DCN-1 for turn endings or use Nemotron Decision 8B to choose whether to wait, speak, or delegate while the backend works. Both features default to off. [Configure decision models](docs/how-to/configure-services.md#frontendbackend-live-decision-models)
 
 ### Removed
 

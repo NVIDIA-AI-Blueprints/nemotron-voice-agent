@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from pipecat.processors.frameworks.rtvi.models import SendTextData
 
     from nemotron_voice_agent.core.delegation_contract import DelegationPort
+    from nemotron_voice_agent.core.fbl_decision_models import TextDecisionEndpoint
     from nemotron_voice_agent.core.fbl_display import DisplaySink
     from nemotron_voice_agent.core.fbl_prompts import FixedLines, PromptSet
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig
@@ -116,6 +117,7 @@ class FrontendSpec:
     item_text: Callable[[dict], str]
     display: Callable[[PipelineWorker], DisplaySink] | None = None
     preset_routing: str = ""
+    text_decision: TextDecisionEndpoint | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +143,7 @@ def build_frontend(spec: FrontendSpec, edges: FrontendEdges) -> Frontend:
         delegation=spec.delegation,
         item_text=spec.item_text,
         preset_routing=spec.preset_routing,
+        text_decision=spec.text_decision,
     )
     context = LLMContext(voice.seed(spec.seed))
     empty_turn = EmptyUserTurnConfig(interrupted_prompt=spec.prompts.empty_turn_note, idle_prompt=None)

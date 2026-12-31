@@ -17,9 +17,12 @@ from pipecat.turns.user_start import MinWordsUserTurnStartStrategy, VADUserTurnS
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
+from nemotron_voice_agent.core.audio_decision import SAMPLE_RATE
+from nemotron_voice_agent.pipecat.shared.audio_decision import DialogDCNStreamTurnAnalyzer
 from nemotron_voice_agent.pipecat.shared.pipeline_utils import build_user_mute_strategies
 
 if TYPE_CHECKING:
+    from nemotron_voice_agent.core.fbl_decision_models import AudioDecisionEndpoint
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import SpeechConfig
 
 
@@ -44,7 +47,7 @@ class VADWhileBotSilentUserTurnStartStrategy(VADUserTurnStartStrategy):
 
 
 class SmartTurn:
-    """The caller's turns: a turn starts at the caller's sound or on their words, and Smart Turn judges each pause."""
+    """Configure the caller's sound or word start and the analyzer that judges their pauses."""
 
     def __init__(self, speech: SpeechConfig):
         """Read the ``speech`` settings, refusing a judged pause not below the turn silence or a VAD start above it."""
@@ -62,14 +65,27 @@ class SmartTurn:
         self.fallback = round(speech.turn_silence_seconds - speech.vad_stop_seconds, 3)
         self.min_words = speech.interrupt_min_words
 
-    def user_params(self, welcome_enabled: bool) -> LLMUserAggregatorParams:
+    def user_params(
+        self, welcome_enabled: bool, *, audio_decision: AudioDecisionEndpoint | None = None
+    ) -> LLMUserAggregatorParams:
         """Return new user-aggregator settings: Silero VAD, the turn strategies, and the shared mute.
 
         Pipecat's stop strategy ends only a turn with words: the stop timeout ends one with none at the same silence.
         """
-        analyzer = LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=self.fallback))
+        vad = SileroVADAnalyzer(params=VADParams(start_secs=self.vad_start, stop_secs=self.vad_stop))
+        if audio_decision is None:
+            analyzer = LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=self.fallback))
+        else:
+            vad.set_sample_rate(SAMPLE_RATE)
+            analyzer = DialogDCNStreamTurnAnalyzer(
+                base_url=audio_decision.base_url,
+                threshold=audio_decision.threshold,
+                silence_fallback_secs=self.fallback,
+                vad_window_samples=vad.num_frames_required(),
+            )
+            analyzer.update_vad_start_secs(self.vad_start)
         return LLMUserAggregatorParams(
-            vad_analyzer=SileroVADAnalyzer(params=VADParams(start_secs=self.vad_start, stop_secs=self.vad_stop)),
+            vad_analyzer=vad,
             user_mute_strategies=build_user_mute_strategies(welcome_enabled),
             user_turn_strategies=UserTurnStrategies(
                 start=[

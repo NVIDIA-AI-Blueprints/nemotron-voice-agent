@@ -53,9 +53,16 @@ class _ExampleBinding(NamedTuple):
     capabilities: frozenset[str]
 
 
+class ServiceListing(NamedTuple):
+    """The public service entries and the local recipe resolved for the example."""
+
+    entries: dict[str, list[dict]]
+    self_hosted_recipe: str | None
+
+
 _NO_BINDING = _ExampleBinding(None, {}, {}, frozenset())
 _service_context: ContextVar[_ExampleBinding | None] = ContextVar("service_context", default=None)
-_listed_services: ContextVar[dict | None] = ContextVar("listed_services", default=None)
+_service_listing: ContextVar[ServiceListing | None] = ContextVar("service_listing", default=None)
 _active_binding: _ExampleBinding = _NO_BINDING
 
 
@@ -522,20 +529,37 @@ def service_catalog_sources(example: ExampleServiceConfig | None = None) -> list
     :func:`set_service_context`.
     """
     binding = _effective_binding() if example is None else _example_binding(example)
+    sources, _ = _resolve_catalog_sources(binding)
+    return sources
+
+
+def _resolve_catalog_sources(binding: _ExampleBinding) -> tuple[list[tuple[str, dict]], str | None]:
     data = load_yaml_file(services_path(), required=True)
     recipe = service_recipe()
     sources: list[tuple[str, dict]] = []
+    self_hosted_recipe = None
     if recipe == "auto":
-        if self_hosted := _detect_self_hosted_catalog(data, binding):
+        self_hosted_recipe, self_hosted = _detect_self_hosted_catalog(data, binding)
+        if self_hosted:
             sources.append((SELF_HOSTED_SOURCE, self_hosted))
     elif recipe != "cloud":
+        self_hosted_recipe = recipe
         sources.append((SELF_HOSTED_SOURCE, _self_hosted_section(data, recipe, binding)))
     if nvidia_cloud_available():
         server_catalog = _normalize_services_catalog(data.get("server"))
         cloud_catalog = _select_example_services(_nvcf_catalog(server_catalog), binding)
         sources.append((CLOUD_SOURCE, cloud_catalog))
     profiles = load_settings_profiles()
-    return [(source, _attach_settings(catalog, profiles, binding.settings)) for source, catalog in sources]
+    hydrated = [(source, _attach_settings(catalog, profiles, binding.settings)) for source, catalog in sources]
+    return hydrated, self_hosted_recipe
+
+
+def self_hosted_services(recipe: str, services: Mapping[str, list[str]]) -> dict:
+    """Load additional services from an already resolved local recipe."""
+    binding = _example_binding({"services": services})
+    data = load_yaml_file(services_path(), required=True)
+    catalog = _self_hosted_section(data, recipe, binding)
+    return _attach_settings(catalog, load_settings_profiles(), binding.settings)
 
 
 def _self_hosted_section(data: dict, recipe: str, binding: _ExampleBinding) -> dict:
@@ -557,14 +581,14 @@ def _reachable_endpoints(endpoints: Iterable[str]) -> set[str]:
     return {endpoint for endpoint, ok in zip(unique, results, strict=True) if ok}
 
 
-def _detect_self_hosted_catalog(data: dict, binding: _ExampleBinding) -> dict:
+def _detect_self_hosted_catalog(data: dict, binding: _ExampleBinding) -> tuple[str | None, dict]:
     """Pick the self-hosted section with the most reachable entries.
 
     Within that section, a slot shows only its reachable entries, or all of
     them when none is up, so defaults still resolve and the session readiness
     check reports the stopped service. Ties go to the section listed first in
-    :data:`SELF_HOSTED_RECIPES`. When nothing is reachable, returns ``{}`` if
-    NVIDIA Cloud is available, else the first section.
+    :data:`SELF_HOSTED_RECIPES`. When nothing is reachable, returns no local
+    recipe if NVIDIA Cloud is available, else the first section.
     """
     sections = {recipe: _self_hosted_section(data, recipe, binding) for recipe in SELF_HOSTED_RECIPES}
     reachable = _reachable_endpoints(
@@ -579,8 +603,8 @@ def _detect_self_hosted_catalog(data: dict, binding: _ExampleBinding) -> dict:
     }
     best = max(SELF_HOSTED_RECIPES, key=lambda recipe: counts[recipe])
     if not counts[best]:
-        return {} if nvidia_cloud_available() else sections[best]
-    return {
+        return (None, {}) if nvidia_cloud_available() else (best, sections[best])
+    return best, {
         category: {key: entry for key, entry in entries.items() if _entry_endpoint(entry) in reachable} or entries
         for category, entries in sections[best].items()
     }
@@ -908,8 +932,14 @@ def service_api_entry(source: str, key: str, entry: dict) -> dict:
 
 def build_services_api_response() -> dict:
     """Build the payload for ``GET /api/services``: self-hosted entries first, then NVIDIA Cloud."""
-    sources = service_catalog_sources()
-    services = _effective_services()
+    return build_service_listing().entries
+
+
+def build_service_listing() -> ServiceListing:
+    """Resolve an example's services together with its selected local recipe."""
+    binding = _effective_binding()
+    sources, recipe = _resolve_catalog_sources(binding)
+    services = binding.services
     categories: list[str] = list(services) if services is not None else []
     for _, catalog in sources:
         categories.extend(category for category in catalog if category not in categories)
@@ -923,22 +953,22 @@ def build_services_api_response() -> dict:
         if entries:
             entries[0]["selected"] = True
         result[category] = entries
-    return result
+    return ServiceListing(result, recipe)
 
 
-def set_listed_services(services: dict | None) -> None:
-    """Bind the services as ``GET /api/services`` lists them to the current context; ``None`` unbinds them."""
-    _listed_services.set(services)
+def set_service_listing(listing: ServiceListing) -> None:
+    """Bind the service listing and recipe to the current context."""
+    _service_listing.set(listing)
 
 
-def listed_services() -> dict:
-    """Return the services bound to the current context, else :func:`build_services_api_response`.
+def listed_service_catalog() -> ServiceListing:
+    """Return the services bound to the current context, else resolve the active example.
 
     ``GET /api/services`` leaves out an offline self-hosted entry unless its slot has nothing else, so the first entry
     of each slot it lists is the one the UI selects.
     """
-    services = _listed_services.get()
-    return build_services_api_response() if services is None else services
+    listing = _service_listing.get()
+    return build_service_listing() if listing is None else listing
 
 
 def parse_json_dict(raw: object, label: str = "JSON") -> dict:

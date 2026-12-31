@@ -25,6 +25,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.attachment impo
     resume_presentation,
 )
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import LiveConfig, ModelEndpoint
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.decision_models import frontend_decision_models
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import FrontendSpec, build_frontend
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services import (
     build_stt,
@@ -144,6 +145,7 @@ class CascadeAdapter(PipelineHost):
         talker: type[TalkerChat] = TalkerChat,
         response_format: RoutingFormat = RESPONSE_FORMATS[JsonSchema.name],
         preset_routing: str = "",
+        self_hosted_recipe: str | None = None,
     ):
         """Hold everything the session needs; nothing runs until :meth:`start`."""
         super().__init__()
@@ -154,6 +156,7 @@ class CascadeAdapter(PipelineHost):
         self.prompts, self.talker = prompts, talker
         self.item_text, self.response_format = item_text, response_format
         self.preset_routing = preset_routing
+        self.self_hosted_recipe = self_hosted_recipe
         self.frontend: Frontend | None = None
         self.voice: Voice | None = None
         self._closed = False
@@ -186,9 +189,12 @@ class CascadeAdapter(PipelineHost):
             stt=build_stt(overrides, catalog.service("asr")),
             tts=build_tts(overrides, tts_entry),
             item_text=settings.message_text,
-            user_params=settings.turn_end.user_params(welcome_enabled=False),
+            user_params=(
+                None if live.decision_models.audio.enabled else settings.turn_end.user_params(welcome_enabled=False)
+            ),
             talker=settings.talkers(live.style_of(endpoint.service_key)),
             response_format=settings.response_formats(endpoint.response_format),
+            self_hosted_recipe=catalog.self_hosted_recipe,
         )
 
     @classmethod
@@ -224,7 +230,12 @@ class CascadeAdapter(PipelineHost):
         """Build the frontend on the session's edges, start the voice, and return once the pipeline runs."""
         self.session, self.delegation = session, delegation
         live = self.live_config
+        decisions = await frontend_decision_models(live.decision_models, self.self_hosted_recipe)
+        if self._closed:
+            return
         talker = self.talker.from_config(self.frontend_endpoint, live.reliability, self.response_format)
+        if self.user_params is None:
+            self.user_params = SmartTurn(live.speech).user_params(welcome_enabled=False, audio_decision=decisions.audio)
         spec = FrontendSpec(
             config=live,
             talker=talker,
@@ -234,6 +245,7 @@ class CascadeAdapter(PipelineHost):
             stt=self.stt,
             tts=self.tts,
             user_params=self.user_params,
+            text_decision=decisions.text,
             delegation=delegation,
             item_text=self.item_text,
             preset_routing=self.preset_routing,

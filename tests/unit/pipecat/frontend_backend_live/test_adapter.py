@@ -24,8 +24,10 @@ import nemotron_voice_agent.pipecat.runtime.utils as utils
 from nemotron_voice_agent.core.catalog import NVCF_GRPC_SERVER, NVCF_LLM_BASE_URL
 from nemotron_voice_agent.core.delegation.items import message_text
 from nemotron_voice_agent.core.delegation.tables import pick
+from nemotron_voice_agent.core.fbl_decision_models import DecisionModelEndpoints
 from nemotron_voice_agent.core.fbl_prompts import load_prompts
 from nemotron_voice_agent.core.live.protocol import SessionConfig
+from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter import adapter as adapter_module
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter import readiness as readiness_module
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.adapter.adapter import (
     CascadeAdapter,
@@ -77,6 +79,7 @@ class FakeCatalog:
 
     def __init__(self, recipe=LOCAL, **tts):
         self.recipe, self.tts, self.asked = recipe, tts, []
+        self.self_hosted_recipe = "single-gpu"
 
     def model(self, slot, overrides=None):
         self.asked.append(("model", slot, dict(overrides or {})))
@@ -181,6 +184,7 @@ class FromConfigTests(unittest.TestCase):
         tts.assert_called_once_with(voice, catalog.service("tts"))
         self.assertEqual(adapter.user_params.user_mute_strategies, [])  # a live session has no welcome to wait for
         self.assertEqual((adapter.transport, adapter.live_config), ("websocket", TALKER_CONFIG))
+        self.assertEqual(adapter.self_hosted_recipe, catalog.self_hosted_recipe)
         self.assertIs(adapter.talker, TalkerChat)
         self.assertEqual((adapter.frontend, adapter.task), (None, None))
 
@@ -368,6 +372,53 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
         with probe, patch("urllib.request.urlopen", answer):
             await EndpointReadiness(NIMS).ensure_ready()
         self.assertEqual((asked, calls), (READY_URLS, []))
+
+
+class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_close_during_decision_probe_does_not_start_the_frontend(self):
+        config = parse(decision_models={"audio": {"enabled": True}}).live
+        adapter = CascadeAdapter(
+            session(),
+            "websocket",
+            None,
+            live_config=config,
+            frontend_endpoint=ENDPOINT,
+            instructions="Be brief.",
+            prompts=HELPERS["prompts"],
+            stt=None,
+            tts=None,
+            item_text=message_text,
+            user_params=None,
+            self_hosted_recipe="single-gpu",
+        )
+        probe_started, release_probe = asyncio.Event(), asyncio.Event()
+
+        async def probe(settings, recipe):
+            self.assertEqual(settings, config.decision_models)
+            self.assertEqual(recipe, "single-gpu")
+            probe_started.set()
+            await release_probe.wait()
+            return DecisionModelEndpoints()
+
+        with (
+            patch.object(adapter_module, "frontend_decision_models", probe),
+            patch.object(TalkerChat, "from_config"),
+            patch.object(adapter, "edges"),
+            patch.object(adapter_module, "build_frontend") as build,
+            patch.object(adapter, "run_pipeline") as run,
+        ):
+            starting = asyncio.create_task(adapter.start(SimpleNamespace(), Port()))
+            try:
+                async with asyncio.timeout(1):
+                    await probe_started.wait()
+                await adapter.close()
+            finally:
+                release_probe.set()
+                await starting
+
+        build.assert_not_called()
+        run.assert_not_awaited()
+        self.assertIsNone(adapter.voice)
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):

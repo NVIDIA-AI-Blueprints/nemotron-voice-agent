@@ -65,6 +65,7 @@ Edit the `config` block of the `pipecat.examples.frontend-backend-live` entry in
 | Block | What It Controls |
 | --- | --- |
 | `frontend.cascade` | Talker model slot, [routing format](#talker-style), and [turn and speech settings](#turns-and-interruptions). Refer to the [frontend settings](config_manager/schema.py). |
+| `frontend.cascade.decision_models` | Optional Audio Decision for turn endings and Text Decision for caller routing. Set `text.mode: route` to choose whether to wait, speak, or delegate during backend work. Follow [Enable a Decision Model](../../../../../docs/how-to/configure-services.md#enable-a-decision-model) for the browser and Live gateway. |
 | `core` | Backend adapter, model slot, and delegation behavior. Refer to [Choose a Backend Adapter](#choose-a-backend-adapter) and the [Core settings](../../../core/delegation/config.py). |
 | `ui_bot` | The cafe's channel and overrides for its backend prompt and tools. The shipped `ui_bot.core` selects `llm` for the UI. |
 
@@ -90,9 +91,9 @@ Set `frontend.cascade.talker_style` by the model's service key, such as `nemotro
 
 ### Turns and Interruptions
 
-While the assistant speaks, the first recognized caller word starts a turn by default. Set `frontend.cascade.speech.interrupt_min_words` to require more words. Smart Turn checks pauses to decide when the caller has finished.
+While the assistant speaks, the first recognized caller word starts a turn by default. Set `frontend.cascade.speech.interrupt_min_words` to require more words. By default, Smart Turn checks pauses to decide when the caller has finished. Enable [Audio Decision](../../../../../docs/how-to/configure-services.md#frontendbackend-live-decision-models) to use Dialog-DCN-1 for turn endings.
 
-The Talker handles requests to stop speaking and delegates requests to stop, pause, or resume work. With per-sentence synthesis, the frontend records a sentence after its audio clears the server output. If you interrupt, the frontend carries the completed sentences into the next delegated request.
+The frontend handles requests to stop speaking and delegates requests to stop, pause, or resume work. With per-sentence synthesis, the frontend records a sentence after its audio clears the server output. If you interrupt, the frontend carries the completed sentences into the next delegated request.
 
 If you ask for time, speech pauses while backend work continues. The assistant can check in once after 20 s. Set `frontend.cascade.speech.pause_check_in_seconds` to change the delay or to `null` to disable the check-in.
 

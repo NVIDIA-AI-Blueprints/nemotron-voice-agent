@@ -19,7 +19,7 @@ import nemotron_voice_agent.pipecat.runtime.server as server
 import nemotron_voice_agent.pipecat.runtime.utils as utils
 from nemotron_voice_agent.core.fbl_prompts import FBL_PROMPT_FILE
 from nemotron_voice_agent.core.live.gateway import LiveSettings
-from nemotron_voice_agent.pipecat.runtime.utils import listed_services
+from nemotron_voice_agent.pipecat.runtime.utils import ServiceListing, listed_service_catalog
 from tests.unit.pipecat.frontend_helpers import module
 
 FBL = "frontend-backend-live"
@@ -195,12 +195,12 @@ class HookTests(MountCase):
         os.environ["LIVE_ENABLED"] = "true"
         self.calls: list[tuple] = []
         self.bound: list[str] = []
-        self.listed: list[dict] = []
+        self.listed: list[ServiceListing] = []
         self.probes = 0
         self.enterContext(
             patch.object(server, "set_service_context", lambda example: self.bound.append(example["key"]))
         )
-        self.enterContext(patch.object(server, "build_services_api_response", dict))
+        self.enterContext(patch.object(server, "build_service_listing", return_value=ServiceListing({}, "single-gpu")))
 
         async def with_status(services):
             self.probes += 1
@@ -211,7 +211,7 @@ class HookTests(MountCase):
         def resolve(spec, what):
             async def hook(*args):
                 self.calls.append((what, spec, args, list(self.bound)))
-                self.listed.append(listed_services())
+                self.listed.append(listed_service_catalog())
                 return what
 
             return hook
@@ -245,7 +245,7 @@ class HookTests(MountCase):
         asyncio.run(kwargs["describe"]())
         asyncio.run(kwargs["factory"]("config", "websocket", None))
         self.assertEqual([call[3] for call in self.calls], [[FBL], [FBL] * 2, [FBL] * 3, [FBL] * 4])
-        self.assertEqual((self.probes, self.listed), (1, [LISTED] * 4))
+        self.assertEqual((self.probes, self.listed), (1, [ServiceListing(LISTED, "single-gpu")] * 4))
 
 
 class ReadinessTests(unittest.IsolatedAsyncioTestCase):
