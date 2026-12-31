@@ -249,7 +249,7 @@ def _sanitize_session_config(data: dict, fallback_example_key: str = "") -> dict
         raise ValueError("session config must be a JSON object")
     example = _bind_example_context_by_key(str(data.get("pipeline_mode", "")) or fallback_example_key)
     config = dict(data)
-    if not config.get("prompt_key") and not config.get("prompt_content"):
+    if config.get("prompt_key") in ("", None) and not config.get("prompt_content"):
         prompt_key = examples_registry.prompt_default_key(example["key"])
         if prompt_key:
             config["prompt_key"] = prompt_key

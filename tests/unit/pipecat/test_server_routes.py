@@ -89,7 +89,7 @@ class ServerRouteTests(unittest.TestCase):
             patch.object(examples_registry, "_SELECTION", selection),
             TestClient(server.create_app()) as client,
         ):
-            for bad_value in (["generic_assistant"], {"k": "v"}, 123):
+            for bad_value in (["generic_assistant"], {"k": "v"}, 123, [], {}, 0, False):
                 with self.subTest(prompt_key=bad_value):
                     response = client.post("/api/session-config", json={"prompt_key": bad_value})
                     self.assertEqual(response.status_code, 400, response.text)

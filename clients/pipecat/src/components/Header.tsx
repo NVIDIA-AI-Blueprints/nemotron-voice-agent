@@ -227,6 +227,7 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
   const { isConnected, isConnecting } = useConnectionState();
   const mountedRef = useRef(true);
   const actionInFlightRef = useRef(false);
+  const disconnectingRef = useRef(false);
   const [actionInFlight, setActionInFlight] = useState(false);
   const {
     selectedExample,
@@ -261,9 +262,14 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
   }, []);
 
   const handleClick = async () => {
-    if (actionInFlightRef.current) return;
-    actionInFlightRef.current = true;
-    setActionInFlight(true);
+    if (isConnected) {
+      if (disconnectingRef.current) return;
+      disconnectingRef.current = true;
+    } else {
+      if (actionInFlightRef.current) return;
+      actionInFlightRef.current = true;
+      setActionInFlight(true);
+    }
     setConnectionError("");
 
     try {
@@ -332,9 +338,13 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
       }
       console.error("Connection error:", err);
     } finally {
-      actionInFlightRef.current = false;
-      if (mountedRef.current) {
-        setActionInFlight(false);
+      if (isConnected) {
+        disconnectingRef.current = false;
+      } else {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) {
+          setActionInFlight(false);
+        }
       }
     }
   };
@@ -360,7 +370,7 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
           <button
             className={isConnected ? "btn-secondary" : "btn-primary"}
             onClick={handleClick}
-            disabled={actionInFlight || isConnecting || (!isConnected && (awaitingAudioDefault || promptEditsStatus !== "ready"))}
+            disabled={(actionInFlight && !isConnected) || isConnecting || (!isConnected && (awaitingAudioDefault || promptEditsStatus !== "ready"))}
           >
             {buttonText}
           </button>

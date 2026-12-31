@@ -79,6 +79,8 @@ For a host-native run, follow [Local Development Without Docker](../../../../../
 docker compose --profile generic-assistant/server --profile audio-decisions up -d
 ```
 
+If an earlier release started `dialog-dcn` for `generic-assistant/server`, stop it first with `docker compose --profile audio-decisions stop dialog-dcn`.
+
 Cloud does not start it.
 
 - **Audio decisions** (`audio-decisions`, `dialog-dcn`, host port `8610`): By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. Switch audio decisions **Off** in the browser to disable both Dialog-DCN features.

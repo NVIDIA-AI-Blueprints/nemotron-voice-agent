@@ -112,6 +112,12 @@ docker compose --profile generic-assistant/server --profile audio-decisions up -
 
 Cloud does not start it.
 
+If an earlier release started `dialog-dcn` for `generic-assistant/server`, stop it before you start the recipe again. Compose does not stop services from inactive profiles:
+
+```bash
+docker compose --profile audio-decisions stop dialog-dcn
+```
+
 - **Audio decisions** (`audio-decisions`): [`dialog-dcn`](../../docker/sidecars/docker-compose.dialog-dcn.yaml) uses host port `8610` and targets 13 GiB. By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. You can turn off audio decisions in the browser.
 
 Budget this extra VRAM in addition to the main model and speech services. This target does not guarantee that the full recipe fits on your GPU.

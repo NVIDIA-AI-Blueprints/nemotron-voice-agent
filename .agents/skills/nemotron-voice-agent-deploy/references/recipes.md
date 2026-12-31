@@ -29,7 +29,7 @@ Every app service except the `*-dynamo` ones sets `SERVICE_RECIPE`. `server` and
 
 `generic-assistant/single-gpu`, `vision-assistant-subagents/server`, and `vision-assistant-subagents/single-gpu` start the audio decision service on GPU `0` without extra profiles. `generic-assistant/server` leaves it opt-in via `--profile audio-decisions` so the default NIMs fit on an 80 GB GPU. `vision-assistant-subagents/single-gpu` also starts `nemotron-35-decision-vllm` on GPU `0`. Cloud does not start either service.
 
-- `audio-decisions` uses `dialog-dcn` on host port `8610`. By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. You can turn off audio decisions in the browser.
+- `audio-decisions` uses `dialog-dcn` on host port `8610`. Add `--profile audio-decisions` to `down` too, or the sidecar keeps running. By default, Silero detects speech and Dialog-DCN detects turn endings and voice emotion. You can turn off audio decisions in the browser.
 - `text-decisions` uses `nemotron-35-decision-vllm` on host port `18006` for `/v1/systemone` turn-action routing.
 
 `NVIDIA_API_KEY` is required for cloud-only, `*/server`, and `generic-assistant/server-perf`. `HF_TOKEN` is required for `*/single-gpu`. NVIDIA Cloud entries appear only when `NVIDIA_API_KEY` is set. Host-native `uv run` leaves `SERVICE_RECIPE` unset and picks the section whose sidecars are reachable.
