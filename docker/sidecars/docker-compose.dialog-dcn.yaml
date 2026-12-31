@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Dialog-DCN-1 7B (W4A16) sidecar for audio-only streaming turn detection and voice emotion decisions.
+#
+# Opt-in overlay for recipes that do not start audio decisions by default (for example generic-assistant/server):
+#   docker compose --profile generic-assistant/server --profile audio-decisions up -d
 services:
   dialog-dcn:
     profiles:
-      - generic-assistant/server
+      - audio-decisions
       - generic-assistant/single-gpu
       - vision-assistant-subagents/server
       - vision-assistant-subagents/single-gpu

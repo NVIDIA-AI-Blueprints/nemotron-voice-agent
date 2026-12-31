@@ -53,7 +53,7 @@ docker compose --profile <recipe> --profile transcribe-asr-single-gpu up -d nemo
 
 ### 3. Calculate the vLLM Budget
 
-For `generic-assistant/single-gpu`, also measure the extra VRAM used by `dialog-dcn` on GPU `0`. Start it with `docker compose --profile generic-assistant/single-gpu up -d dialog-dcn` after measuring speech. Audio targets 13 GiB. This target does not guarantee that the full recipe fits. For other recipes, use zero for `measured_decision_bytes`.
+For `generic-assistant/single-gpu`, also measure the extra VRAM used by `dialog-dcn` on GPU `0`. Start it with `docker compose --profile generic-assistant/single-gpu up -d dialog-dcn` after measuring speech, and wait until `curl -f http://localhost:8610/docs` succeeds before you record the drop. Audio decisions target 13 GiB. For `vision-assistant-subagents/single-gpu`, start both `dialog-dcn` and `nemotron-35-decision-vllm` with `docker compose --profile vision-assistant-subagents/single-gpu up -d dialog-dcn nemotron-35-decision-vllm` after measuring speech, and sum their VRAM drop into `measured_decision_bytes`. Before you record a drop, wait until `dialog-dcn` answers `curl -f http://localhost:8610/docs`, and for Vision also until `nemotron-35-decision-vllm` answers `curl -f http://localhost:18006/health`, because compose returns before the models finish loading. `dialog-dcn` targets 13 GiB, and `nemotron-35-decision-vllm` targets 10 GiB (clamped to `0.08` through `0.25` via `DECISION_GPU_MEMORY_UTILIZATION`). These targets do not guarantee that the full recipe fits. For other recipes, use zero for `measured_decision_bytes`.
 
 Reserve extra memory for the OS, agent, CUDA context, request spikes, and model warm-up (`operational_headroom_bytes`). Calculate the remaining safe vLLM budget after normalizing values to bytes:
 
@@ -90,7 +90,7 @@ The `frontend-backend-live/single-gpu` recipe runs `nvidia-llm-vllm-lightning-fr
 
 Lightning vLLM health: `curl -f http://localhost:18000/health`. The same server serves chat completions and OpenAI Realtime text sessions for streaming input at `ws://localhost:18000/v1/realtime`.
 
-For `generic-assistant/single-gpu`, also check `dialog-dcn` with `curl -f http://localhost:8610/docs`.
+For `generic-assistant/single-gpu` and `vision-assistant-subagents/single-gpu`, also check `dialog-dcn` with `curl -f http://localhost:8610/docs`. For `vision-assistant-subagents/single-gpu`, also check `nemotron-35-decision-vllm` with `curl -f http://localhost:18006/health`.
 
 The Bolt E4B command scales Lightning to zero, so port `18000` does not answer. Bolt E4B vLLM health: `curl -f http://localhost:18004/health`.
 

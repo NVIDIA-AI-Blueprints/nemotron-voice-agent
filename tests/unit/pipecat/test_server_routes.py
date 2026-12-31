@@ -63,6 +63,38 @@ class ServerRouteTests(unittest.TestCase):
         clear_service_context()
         set_active_services(None)
 
+    def test_create_app_rejects_invalid_service_recipe(self) -> None:
+        with (
+            patch.dict(os.environ, {"SERVICE_RECIPE": "nonexistent-recipe"}),
+            self.assertRaisesRegex(RuntimeError, "SERVICE_RECIPE='nonexistent-recipe' must be one of"),
+        ):
+            server.create_app()
+
+    def test_deployment_returns_503_when_cloud_recipe_has_no_api_key(self) -> None:
+        selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
+        with (
+            patch.object(examples_registry, "_SELECTION", selection),
+            patch.dict(os.environ, {"SERVICE_RECIPE": "cloud", "NVIDIA_API_KEY": ""}),
+            TestClient(server.create_app()) as client,
+        ):
+            response = client.get("/api/deployment")
+            self.assertEqual(response.status_code, 503, response.text)
+            body = response.json()
+            self.assertIn("detail", body)
+            self.assertIn("NVIDIA_API_KEY", body["detail"])
+
+    def test_session_config_rejects_non_string_prompt_key(self) -> None:
+        selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
+        with (
+            patch.object(examples_registry, "_SELECTION", selection),
+            TestClient(server.create_app()) as client,
+        ):
+            for bad_value in (["generic_assistant"], {"k": "v"}, 123, [], {}, 0, False):
+                with self.subTest(prompt_key=bad_value):
+                    response = client.post("/api/session-config", json={"prompt_key": bad_value})
+                    self.assertEqual(response.status_code, 400, response.text)
+                    self.assertEqual(response.json(), {"detail": "prompt_key must be a string"})
+
     def test_decision_defaults_in_session_tickets(self) -> None:
         selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
         with (

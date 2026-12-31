@@ -2,7 +2,7 @@
 
 Use only for `*/server` and `generic-assistant/server-perf` on a **workstation**. Skip for cloud and `*/single-gpu`.
 
-For `generic-assistant/server`, budget extra VRAM on GPU `0` for `dialog-dcn` (targets 13 GiB). This target does not guarantee that the full recipe fits. Check it with `curl -f http://localhost:8610/docs`.
+For `vision-assistant-subagents/server`, or for `generic-assistant/server` when `--profile audio-decisions` is enabled, budget extra VRAM on GPU `0` for `dialog-dcn` (targets 13 GiB). This target does not guarantee that the full recipe fits. Check it with `curl -f http://localhost:8610/docs`.
 
 **Not supported on DGX Spark or Jetson Thor.** If the hardware readout is Spark or Thor, stop. Use `*/single-gpu` or cloud. Do not run NGC login or this file on those platforms.
 
@@ -53,7 +53,7 @@ The optional `transcribe-asr` sidecar uses GPU `1` and publishes HTTP port `9002
 
 Device placement is **not** an `.env` knob. Standard `*/server` sidecars default to GPU `0`. The Super VL NIM uses GPUs `1` and `2`: `frontend-backend-live/server` starts it, and other recipes add it as an optional sidecar. `generic-assistant/server-perf` places ASR on `0`, TTS on `1`, tensor-parallel LLM on `2` and `3`. To move a service, edit `device_ids` under `deploy.resources.reservations.devices` in its Compose file:
 
-- Server: `docker/sidecars/docker-compose.nemotron-asr.yaml`, `docker/sidecars/docker-compose.nemotron-transcribe.yaml`, `docker/sidecars/docker-compose.magpie-tts.yaml`, `docker/sidecars/docker-compose.chatterbox-tts.yaml`, `docker/sidecars/docker-compose.nemotron35-lightning-nim.yaml`, `docker/sidecars/docker-compose.nemotron3-omni-nim.yaml`, `docker/sidecars/docker-compose.nemotron35-super-vl.yaml`, `docker/sidecars/docker-compose.nemotron35-bolt-e4b.yaml`
+- Server: `docker/sidecars/docker-compose.nemotron-asr.yaml`, `docker/sidecars/docker-compose.nemotron-transcribe.yaml`, `docker/sidecars/docker-compose.magpie-tts.yaml`, `docker/sidecars/docker-compose.chatterbox-tts.yaml`, `docker/sidecars/docker-compose.dialog-dcn.yaml`, `docker/sidecars/docker-compose.nemotron35-lightning-nim.yaml`, `docker/sidecars/docker-compose.nemotron3-omni-nim.yaml`, `docker/sidecars/docker-compose.nemotron35-super-vl.yaml`, `docker/sidecars/docker-compose.nemotron35-bolt-e4b.yaml`
 - A `tp=N` LLM needs N free GPUs. List every index it uses and keep those GPUs free of ASR and TTS. Each target index must appear in the hardware readout. One GPU: keep everything on `0`, or use cloud.
 
 Apply only what the hardware readout indicates. Never silently change values.

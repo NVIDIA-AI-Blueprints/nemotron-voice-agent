@@ -226,6 +226,9 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
   const client = usePipecatClient() as StartBotClient | undefined;
   const { isConnected, isConnecting } = useConnectionState();
   const mountedRef = useRef(true);
+  const actionInFlightRef = useRef(false);
+  const disconnectingRef = useRef(false);
+  const [actionInFlight, setActionInFlight] = useState(false);
   const {
     selectedExample,
     selectedTransport,
@@ -259,6 +262,14 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
   }, []);
 
   const handleClick = async () => {
+    if (isConnected) {
+      if (disconnectingRef.current) return;
+      disconnectingRef.current = true;
+    } else {
+      if (actionInFlightRef.current) return;
+      actionInFlightRef.current = true;
+      setActionInFlight(true);
+    }
     setConnectionError("");
 
     try {
@@ -326,11 +337,20 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
         setConnectionError(getConnectionErrorMessage(err));
       }
       console.error("Connection error:", err);
+    } finally {
+      if (isConnected) {
+        disconnectingRef.current = false;
+      } else {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) {
+          setActionInFlight(false);
+        }
+      }
     }
   };
 
   let buttonText = "Connect";
-  if (isConnecting) {
+  if (isConnecting || (actionInFlight && !isConnected)) {
     buttonText = "Connecting...";
   } else if (isConnected) {
     buttonText = "Disconnect";
@@ -350,7 +370,7 @@ export function Header({ onClientReset }: Readonly<HeaderProps>) {
           <button
             className={isConnected ? "btn-secondary" : "btn-primary"}
             onClick={handleClick}
-            disabled={isConnecting || (!isConnected && (awaitingAudioDefault || promptEditsStatus !== "ready"))}
+            disabled={(actionInFlight && !isConnected) || isConnecting || (!isConnected && (awaitingAudioDefault || promptEditsStatus !== "ready"))}
           >
             {buttonText}
           </button>

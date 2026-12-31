@@ -40,7 +40,7 @@ def _session_id_for_eval(body: dict, runner_args: RunnerArguments) -> str:
 def _prepare_body(body: dict, example: dict, runner_args: RunnerArguments) -> dict:
     config = dict(body)
     config["pipeline_mode"] = example["key"]
-    if not config.get("prompt_key") and not config.get("prompt_content"):
+    if config.get("prompt_key") in ("", None) and not config.get("prompt_content"):
         prompt_key = examples_registry.prompt_default_key(example["key"], ignore_lock=True)
         if prompt_key:
             config["prompt_key"] = prompt_key

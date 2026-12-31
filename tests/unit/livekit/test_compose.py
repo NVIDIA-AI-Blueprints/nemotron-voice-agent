@@ -148,3 +148,17 @@ def test_agents_pass_audio_dump_env_vars_and_mount_dump_directory(services, name
 
 def test_ui_does_not_mount_audio_dumps(services):
     assert "../../audio_dumps:/app/audio_dumps" not in services["livekit-ui"]["volumes"]
+
+
+def test_only_livekit_init_builds_the_shared_app_image(services):
+    """Ensure only livekit-init builds the shared image to avoid parallel BuildKit export races."""
+    builders = [
+        name
+        for name, svc in services.items()
+        if svc.get("image") == "generic-assistant-livekit:latest" and "build" in svc
+    ]
+    assert builders == ["livekit-init"]
+    assert services["livekit-init"]["pull_policy"] == "build"
+    for name in ("livekit-ui", *AGENTS):
+        assert services[name]["image"] == "generic-assistant-livekit:latest"
+        assert services[name]["pull_policy"] == "never"
