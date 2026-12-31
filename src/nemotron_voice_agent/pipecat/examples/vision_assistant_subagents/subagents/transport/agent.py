@@ -61,6 +61,18 @@ from nemotron_voice_agent.pipecat.runtime.attachment_store import (
     latest_attachment,
     register_attachment_listener,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import (
+    RealtimeInputClearFrame,
+    RealtimeInputGeneration,
+    bind_split_user_input,
+    stale_input,
+)
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
+    bind_realtime_synthesis,
+    open_realtime_client_text,
+    realtime_input_generation,
+    realtime_welcome_mute,
+)
 from nemotron_voice_agent.pipecat.runtime.session_uploads import UploadError, UploadReceiver
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
@@ -210,6 +222,7 @@ class VisionTransportAgent(PipelineWorker):
         if tts_zero_shot_audio_prompt_file:
             tts_kwargs["zero_shot_audio_prompt_file"] = tts_zero_shot_audio_prompt_file
         self._tts = NvidiaTTSService(**tts_kwargs)
+        bind_realtime_synthesis(transport, self._tts)
         logger.info(
             f"Vision Assistant Subagents TTS: server={tts_server}, ssl={tts_ssl}, "
             f"voice={tts_voice}, model={tts_model or '(pipecat default)'}, "
@@ -288,10 +301,26 @@ class VisionTransportAgent(PipelineWorker):
         """Build the transport pipeline with a bus bridge in the LLM slot."""
         assistant_aggregator = LLMAssistantAggregator(self._context)
         self._user_turn_processor = _build_user_turn_processor(self._audio_turn_analyzer)
+        input_generation = self.realtime_input_generation
+        vad = VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2)))
+
+        if input_generation is not None:
+            user_mute = UserMuteProcessor(mute_while=realtime_welcome_mute(self._transport))
+            bind_split_user_input(vad, self._user_turn_processor, input_generation)
+
+            @self._user_turn_processor.event_handler("on_before_process_frame")
+            async def _discard_vision_turn(_processor, frame) -> None:
+                if isinstance(frame, RealtimeInputClearFrame) and not stale_input(frame):
+                    self._user_speaking = False
+                    self._user_turn_open = False
+                    self._user_turn_started_at = None
+        else:
+            user_mute = UserMuteProcessor(strategies=[MuteUntilFirstBotCompleteUserMuteStrategy()])
+
         processors: list[Any] = [
             self._transport.input(),
-            UserMuteProcessor(strategies=[MuteUntilFirstBotCompleteUserMuteStrategy()]),
-            VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2))),
+            user_mute,
+            vad,
             self._stt,
             self._user_turn_processor,
             BusBridgeProcessor(
@@ -314,6 +343,11 @@ class VisionTransportAgent(PipelineWorker):
             processors.append(EmotionTagFilter())
         processors.extend([self._tts, self._transport.output(), assistant_aggregator])
         return Pipeline(processors)
+
+    @property
+    def realtime_input_generation(self) -> RealtimeInputGeneration | None:
+        """Share this session's input boundary with the local Speaker worker."""
+        return realtime_input_generation(self._transport)
 
     def record_voice_emotion(self, update: AudioDecisionUpdate) -> None:
         """Track the latest vocal emotion probabilities streamed by the audio decision model."""
@@ -403,10 +437,7 @@ class VisionTransportAgent(PipelineWorker):
 
         if runner_protocol(self._runner_args) == "realtime":
             if not welcome_enabled:
-                serializer = getattr(self._transport, "_realtime_serializer", None)
-                conversation = getattr(serializer, "conversation", None)
-                if conversation is not None:
-                    conversation.open_client_text()
+                open_realtime_client_text(self._transport)
 
             @self._transport.event_handler("on_client_connected")
             async def on_realtime_connected(transport, client):  # noqa: ARG001

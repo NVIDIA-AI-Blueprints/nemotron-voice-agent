@@ -47,6 +47,8 @@ from nemotron_voice_agent.pipecat.examples.vision_assistant_subagents.subagents.
     WebcamAgent,
     WebcamSteeringPrompts,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.stt import ResettableNvidiaSTTService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import realtime_tool_turn_gate
 from nemotron_voice_agent.pipecat.runtime.utils import (
     is_nvcf,
     load_prompt_catalog,
@@ -66,7 +68,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import create_transport 
 from nemotron_voice_agent.pipecat.shared.subagents import SubagentRegistry, load_subagent_registry
 from nemotron_voice_agent.pipecat.shared.text_decision_client import TextDecisionClient
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 _SUBAGENTS_YAML = Path(__file__).resolve().parent / "subagents.yaml"
 _FRAGMENT_PATTERN = re.compile(r"\{\{(\w+)\}\}")
@@ -193,7 +195,7 @@ def _speaker_decision_config(catalog: dict, body: dict) -> SpeakerDecisionConfig
     )
 
 
-def _create_asr(body: dict) -> tuple[NvidiaSTTService, SpeechTranscriber]:
+def _create_asr(body: dict, *, realtime: bool = False) -> tuple[NvidiaSTTService, SpeechTranscriber]:
     """Create the session's Nemotron streaming ASR and matching upload transcriber."""
     default_asr = load_service_entry("asr", "")
     asr_entry = load_service_entry_by_id("asr", body["asr_id"]) if body.get("asr_id") else default_asr
@@ -222,12 +224,14 @@ def _create_asr(body: dict) -> tuple[NvidiaSTTService, SpeechTranscriber]:
         model=model,
         language_code=language_code if language_code and language_code != "auto" else "en-US",
     )
-    return NvidiaSTTService(**kwargs, stop_history=320), transcriber
+    service = ResettableNvidiaSTTService if realtime else NvidiaSTTService
+    return service(**kwargs, stop_history=320), transcriber
 
 
 async def bot(runner_args: RunnerArguments) -> None:
     """Build and run the Vision Assistant Subagents pipeline for one session."""
     transport = await _create_transport(runner_args)
+    admit_turn = realtime_tool_turn_gate(transport)
     body = runner_args.body if isinstance(runner_args.body, dict) else {}
     body_session_id = str(body.get("session_id") or "").strip()
     runner_session_id = str(getattr(runner_args, "session_id", "") or "").strip()
@@ -285,7 +289,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         "zero_shot_audio_prompt_file", ""
     )
     api_key = nvidia_api_key()
-    stt, transcriber = _create_asr(body)
+    stt, transcriber = _create_asr(body, realtime=admit_turn is not None)
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     audio_turn_analyzer = None
@@ -367,10 +371,13 @@ async def bot(runner_args: RunnerArguments) -> None:
     transport_agent_ref.append(transport_agent)
     speaker_agent = SpeakerVisionAgent(
         context=context,
+        admit_turn=admit_turn,
+        input_generation=transport_agent.realtime_input_generation,
         api_key=api_key,
         base_url=base_url,
         model_id=model_id,
         extra_params=extra_params,
+        realtime_session_view=body.get("realtime_session_view") if admit_turn is not None else None,
         media_analysis_prompt_handler=transport_agent.queue_media_analysis_prompt,
         uploaded_attachment_available=transport_agent.has_uploaded_attachment,
         attachment_pending=transport_agent.is_attachment_pending,

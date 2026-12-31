@@ -38,7 +38,7 @@ from nemotron_voice_agent.core.paths import REPO_ROOT
 from nemotron_voice_agent.core.service_status import ServiceStatus, probe_http, probe_tcp
 from nemotron_voice_agent.pipecat.runtime.utils import parse_env_bool, parse_env_int
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 import argparse
 import asyncio
@@ -54,7 +54,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, Query, Request, WebSocket
+from fastapi import APIRouter, BackgroundTasks, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from loguru import logger
@@ -69,6 +69,7 @@ from pipecat.transports.smallwebrtc.request_handler import (
 import nemotron_voice_agent.pipecat.runtime.config_store as config_store
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 import nemotron_voice_agent.pipecat.runtime.session_ticket as session_ticket
+from nemotron_voice_agent.pipecat.runtime.service_readiness import ServiceNotReadyError
 from nemotron_voice_agent.pipecat.runtime.utils import (
     _CONNECT_HEALTH_TIMEOUT_SECS,
     _SLOT_CONFIG_KEYS,
@@ -80,10 +81,13 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     default_prompt_key,
     filter_session_config,
     is_nvcf,
+    is_streaming_llm_url,
     load_prompt_catalog,
     load_service_entry,
     load_service_entry_by_id,
     load_tools_catalog,
+    resolve_prompt,
+    resolve_tools_available,
     service_recipe,
     set_active_services,
     set_listed_services,
@@ -132,11 +136,12 @@ class WorkerAppConfig:
 
     host: str = "localhost"
     prompt_file: str = ""
+    realtime_only: bool = False
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "WorkerAppConfig":
         """Build a config from an already-parsed argparse namespace."""
-        return cls(host=args.host, prompt_file=args.prompt_file)
+        return cls(host=args.host, prompt_file=args.prompt_file, realtime_only=getattr(args, "realtime_only", False))
 
     @classmethod
     def from_argv(cls, argv: list[str]) -> "WorkerAppConfig":
@@ -144,6 +149,7 @@ class WorkerAppConfig:
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument("--host", type=str, default="localhost")
         parser.add_argument("--prompt-file", type=str, default="")
+        parser.add_argument("--realtime-only", action="store_true")
         args, _ = parser.parse_known_args(argv)
         return cls.from_args(args)
 
@@ -158,7 +164,7 @@ def _parse_min_int(value: str, minimum: int = 1) -> int:
 
 def _run_single_worker(args: argparse.Namespace, app: FastAPI, ssl_kwargs: dict) -> None:
     """Run uvicorn with a pre-built app instance."""
-    uvicorn.run(app, host=args.host, port=args.port, ws_per_message_deflate=False, **ssl_kwargs)
+    uvicorn.run(app, host=args.host, port=args.port, workers=1, ws_per_message_deflate=False, **ssl_kwargs)
 
 
 def _run_multi_worker(args: argparse.Namespace, workers: int, ssl_kwargs: dict) -> None:
@@ -243,14 +249,35 @@ def _asr_supports_diarization(config: dict) -> bool:
     return entry.get("speaker_diarization_supported") is True
 
 
-def _sanitize_session_config(data: dict, fallback_example_key: str = "") -> dict:
+def _speaker_prompt_requires_fallback(prompt: object, config: dict, *, speaker_labels: bool) -> bool:
+    """Check whether the prompt's speaker requirement exceeds the session's ASR settings."""
+    return (
+        isinstance(prompt, dict)
+        and prompt.get("multi_speaker_support") is True
+        and (not speaker_diarization_requested(config) or not speaker_labels or not _asr_supports_diarization(config))
+    )
+
+
+def _speaker_prompt_fallback_key(example_key: str, catalog: dict, *, realtime: bool) -> str | None:
+    """Prefer a usable Realtime default when a speaker-dependent preset cannot run."""
+    if realtime:
+        key = examples_registry.prompt_default_key(example_key, realtime=True)
+        prompt = catalog.get(key or "")
+        if isinstance(prompt, dict) and "content" in prompt and prompt.get("multi_speaker_support") is not True:
+            return key
+    return examples_registry.prompt_default_key(example_key)
+
+
+def _sanitize_session_config(data: dict, fallback_example_key: str = "", *, realtime: bool = False) -> dict:
     """Bind the catalog for the requested pipeline_mode and drop unknown slot keys."""
     if not isinstance(data, dict):
         raise ValueError("session config must be a JSON object")
     example = _bind_example_context_by_key(str(data.get("pipeline_mode", "")) or fallback_example_key)
     config = dict(data)
+    if realtime:
+        config["pipeline_mode"] = example["key"]
     if config.get("prompt_key") in ("", None) and not config.get("prompt_content"):
-        prompt_key = examples_registry.prompt_default_key(example["key"])
+        prompt_key = examples_registry.prompt_default_key(example["key"], realtime=realtime)
         if prompt_key:
             config["prompt_key"] = prompt_key
     capabilities = set(_served_capabilities(example.get("capabilities"), list(example.get("services", ()))))
@@ -269,13 +296,10 @@ def _sanitize_session_config(data: dict, fallback_example_key: str = "") -> dict
             isinstance(key, str) and isinstance(value, str) and value.strip() for key, value in overrides.items()
         ):
             raise ValueError("prompt_overrides must map prompt keys to non-empty text")
-    prompt = load_prompt_catalog(examples_registry.example_prompt_source(example)).get(config.get("prompt_key", ""), {})
-    multi_speaker_prompt = isinstance(prompt, dict) and prompt.get("multi_speaker_support") is True
-    diarization_disabled = not speaker_diarization_requested(config)
-    if multi_speaker_prompt and (
-        "speaker_labels" not in capabilities or not _asr_supports_diarization(config) or diarization_disabled
-    ):
-        fallback_key = examples_registry.prompt_default_key(example["key"])
+    catalog = load_prompt_catalog(examples_registry.example_prompt_source(example))
+    prompt = catalog.get(config.get("prompt_key", ""), {})
+    if _speaker_prompt_requires_fallback(prompt, config, speaker_labels="speaker_labels" in capabilities):
+        fallback_key = _speaker_prompt_fallback_key(example["key"], catalog, realtime=realtime)
         if fallback_key:
             config["prompt_key"] = fallback_key
         config.pop("prompt_content", None)
@@ -437,11 +461,13 @@ def _remembered_status(target: str, status: ServiceStatus) -> ServiceStatus:
 
 def _raise_unless_ready(label: str, target: str, status: ServiceStatus) -> None:
     if status == "starting":
-        raise RuntimeError(_service_starting_message(label))
+        raise ServiceNotReadyError(label, "starting", _service_starting_message(label))
     if status != "ready":
-        raise RuntimeError(
+        raise ServiceNotReadyError(
+            label,
+            "unavailable",
             f"Selected {label} service is not running at {target}. "
-            f"Start it, or pick another {label} in the Services tab."
+            f"Start it, or pick another {label} in the Services tab.",
         )
 
 
@@ -509,8 +535,11 @@ async def _run_http_readiness_check(
             timeout=_CONNECT_HEALTH_TIMEOUT_SECS + 1,
         )
     except TimeoutError as exc:
-        raise RuntimeError(
-            f"Selected {label} service is still starting. Health check timed out after {_CONNECT_HEALTH_TIMEOUT_SECS}s."
+        raise ServiceNotReadyError(
+            label,
+            "timeout",
+            f"Selected {label} service is still starting. "
+            f"Health check timed out after {_CONNECT_HEALTH_TIMEOUT_SECS}s.",
         ) from exc
 
 
@@ -544,8 +573,10 @@ async def _ensure_asr_ready_for_connection(config: dict, example: dict) -> None:
             timeout=_CONNECT_HEALTH_TIMEOUT_SECS + 1,
         )
     except TimeoutError as exc:
-        raise RuntimeError(
-            f"Selected ASR service is still starting. Health check timed out after {_CONNECT_HEALTH_TIMEOUT_SECS}s."
+        raise ServiceNotReadyError(
+            "ASR",
+            "timeout",
+            f"Selected ASR service is still starting. Health check timed out after {_CONNECT_HEALTH_TIMEOUT_SECS}s.",
         ) from exc
 
 
@@ -576,8 +607,11 @@ async def _ensure_tts_ready_for_connection(config: dict, example: dict) -> None:
             )
             return
         except TimeoutError as exc:
-            raise RuntimeError(
-                f"Selected TTS service is still starting. Health check timed out after {_CONNECT_HEALTH_TIMEOUT_SECS}s."
+            raise ServiceNotReadyError(
+                "TTS",
+                "timeout",
+                "Selected TTS service is still starting. "
+                f"Health check timed out after {_CONNECT_HEALTH_TIMEOUT_SECS}s.",
             ) from exc
 
     try:
@@ -590,14 +624,19 @@ async def _ensure_tts_ready_for_connection(config: dict, example: dict) -> None:
             timeout=_CONNECT_PREWARM_TIMEOUT_SECS,
         )
     except TimeoutError as exc:
-        raise RuntimeError(
+        raise ServiceNotReadyError(
+            "TTS",
+            "timeout",
             f"Selected TTS service is not available at {tts_server}; "
-            f"health check timed out after {_CONNECT_PREWARM_TIMEOUT_SECS}s."
+            f"health check timed out after {_CONNECT_PREWARM_TIMEOUT_SECS}s.",
         ) from exc
 
     if not is_ready:
-        raise RuntimeError(
-            f"Selected TTS service is not available at {tts_server}. Check that the TTS service is running and healthy."
+        raise ServiceNotReadyError(
+            "TTS",
+            "unavailable",
+            f"Selected TTS service is not available at {tts_server}. "
+            "Check that the TTS service is running and healthy.",
         )
 
 
@@ -729,7 +768,131 @@ def _mount_live(app: FastAPI) -> None:
     )
 
 
-def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
+def _create_realtime_router(fallback_example_key: str) -> APIRouter:
+    """Mount the same Realtime gateway in either Pipecat server mode."""
+    router = APIRouter()
+
+    @router.websocket("/v1/realtime")
+    async def realtime_websocket_endpoint(websocket: WebSocket):
+        """OpenAI Realtime–compatible session endpoint (no REST bootstrap).
+
+        After ``session.update`` + the same readiness checks as ``/api/ws``,
+        hands the socket to the selected example bot (``protocol=realtime``).
+        A slot whose id key ``session.nvidia`` does not take gets the entry
+        that ``GET /api/services`` selects, as the UI sends it, so the
+        readiness checks and the bot use that entry.
+        """
+        from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError
+        from nemotron_voice_agent.core.realtime.settings import REASONING_EVENTS_PARAM
+        from nemotron_voice_agent.pipecat.runtime.gateways.realtime import handle_realtime_websocket
+        from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import CLIENT_TOOLS_CAPABILITY
+        from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import REASONING_EVENTS_CAPABILITY
+
+        def _sanitize_realtime_config(config: dict, *, fallback_example_key: str) -> dict:
+            return _sanitize_session_config(config, fallback_example_key, realtime=True)
+
+        async def _ensure_ready(config: dict) -> None:
+            example = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
+            await _select_unnamed_slots(config, example)
+            if config.get("reasoning_events") and (
+                REASONING_EVENTS_CAPABILITY not in (example.get("capabilities") or ())
+                or is_streaming_llm_url(config.get("base_url") or _get_default_llm_base_url())
+            ):
+                raise RealtimeProtocolError(
+                    "This pipeline does not support Realtime reasoning summaries",
+                    "invalid_session",
+                    param=REASONING_EVENTS_PARAM,
+                )
+            if (config.get("client_tools") or "parallel_tool_calls" in config) and is_streaming_llm_url(
+                config.get("base_url") or _get_default_llm_base_url()
+            ):
+                feature = "session.tools" if config.get("client_tools") else "session.parallel_tool_calls"
+                raise RealtimeProtocolError(
+                    f"{feature} requires an HTTP LLM endpoint", "invalid_session", param=feature
+                )
+            await _ensure_services_ready_for_connection(config, example)
+
+        def _resolve_session_prompt(config: dict) -> tuple[str | None, list[str]]:
+            example = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
+            source = examples_registry.example_prompt_source(example)
+            catalog = load_prompt_catalog(source)
+            if not catalog:
+                return None, []
+            requested_key = config.get("prompt_key", "")
+            prompt_content = config.get("prompt_content", "")
+            requested_prompt = catalog.get(requested_key)
+            selected_key = requested_key
+            if not prompt_content and (not isinstance(requested_prompt, dict) or "content" not in requested_prompt):
+                selected_key = examples_registry.prompt_default_key(example["key"], realtime=True) or requested_key
+            try:
+                prompt_key, _ = resolve_prompt(source, prompt_content, selected_key, catalog=catalog)
+                if (
+                    not prompt_content
+                    and prompt_key != requested_key
+                    and _speaker_prompt_requires_fallback(
+                        catalog.get(prompt_key), config, speaker_labels="speaker_labels" in example["capabilities"]
+                    )
+                ):
+                    fallback_key = _speaker_prompt_fallback_key(example["key"], catalog, realtime=True)
+                    if fallback_key:
+                        prompt_key, _ = resolve_prompt(source, prompt_key=fallback_key, catalog=catalog)
+            except KeyError:
+                return None, []
+            return prompt_key, resolve_tools_available(source, prompt_key, catalog=catalog)
+
+        def _resolve_initial_prompt_key() -> str | None:
+            config = _sanitize_realtime_config({}, fallback_example_key=fallback_example_key)
+            prompt_key, _ = _resolve_session_prompt(config)
+            return prompt_key
+
+        def _validate_client_tools(config: dict) -> None:
+            example = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
+            feature = "session.tools" if config.get("client_tools") else "session.parallel_tool_calls"
+            if CLIENT_TOOLS_CAPABILITY not in (example.get("capabilities") or ()):
+                message = (
+                    f"session.tools: pipeline {example['key']!r} does not run client tools"
+                    if config.get("client_tools")
+                    else f"{feature}: pipeline {example['key']!r} does not support this tool setting"
+                )
+                raise RealtimeProtocolError(message, "invalid_session", param=feature)
+
+        async def _start_bot(ws: WebSocket, config: dict, session_view: dict) -> None:
+            selected = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
+            bot_fn = examples_registry.resolve_bot(selected)
+            _bind_example_context_by_key(selected["key"])
+            session_id = str(session_view.get("id") or "")
+            runner_args = SimpleNamespace(
+                websocket=ws,
+                body={
+                    **config,
+                    "protocol": "realtime",
+                    "realtime_session_view": session_view,
+                    "session_id": session_id,
+                },
+                handle_sigint=False,
+                pipeline_idle_timeout_secs=parse_env_int("PIPELINE_IDLE_TIMEOUT_SECS", 600, min_value=300),
+            )
+            await bot_fn(runner_args)
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await ws.close()
+
+        initial_prompt_key = await asyncio.to_thread(_resolve_initial_prompt_key)
+        await handle_realtime_websocket(
+            websocket,
+            sanitize_session_config=_sanitize_realtime_config,
+            ensure_services_ready=_ensure_ready,
+            start_bot=_start_bot,
+            resolve_session_prompt=_resolve_session_prompt,
+            validate_client_tools=_validate_client_tools,
+            fallback_example_key=fallback_example_key,
+            default_pipeline_mode=fallback_example_key,
+            default_prompt_key=initial_prompt_key,
+        )
+
+    return router
+
+
+def create_app(host: str = "localhost", prompt_file: str = "", *, realtime_only: bool = False) -> FastAPI:
     """Build and return the FastAPI application with all routes."""
     if prompt_file:
         os.environ["PROMPT_FILE_PATH"] = prompt_file
@@ -745,7 +908,7 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
         f"transports={examples_registry.visible_transports()})"
     )
 
-    handler = SmallWebRTCRequestHandler(host=host)
+    handler = None if realtime_only else SmallWebRTCRequestHandler(host=host)
     workers = parse_env_int("UVICORN_WORKERS", 1, min_value=1)
     balancing = balancing_enabled(workers)
 
@@ -761,10 +924,11 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
         yield
         if app.state.worker_balancer is not None:
             await app.state.worker_balancer.stop()
-        await handler.close()
+        if handler is not None:
+            await handler.close()
         executor.shutdown(wait=False, cancel_futures=True)
 
-    app = FastAPI(lifespan=lifespan)
+    app = FastAPI(lifespan=lifespan, openapi_url=None if realtime_only else "/openapi.json")
     app.state.worker_balancer = None
     if balancing:
         app.add_middleware(BalanceMiddleware, balancer_ref=lambda: app.state.worker_balancer)
@@ -776,6 +940,15 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    app.include_router(_create_realtime_router(fallback_example_key))
+    if realtime_only:
+        return app
+    assert handler is not None
 
     # ---- Live session protocol (/v1/live) ----
     _mount_live(app)
@@ -961,72 +1134,6 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
                     await websocket.close()
 
     # ---- OpenAI Realtime–shaped JSON WebSocket ----
-
-    @app.websocket("/v1/realtime")
-    async def realtime_websocket_endpoint(websocket: WebSocket):
-        """OpenAI Realtime–compatible session endpoint (no REST bootstrap).
-
-        After ``session.update`` + the same readiness checks as ``/api/ws``,
-        hands the socket to the selected example bot (``protocol=realtime``).
-        A slot whose id key ``session.nvidia`` does not take gets the entry
-        that ``GET /api/services`` selects, as the UI sends it, so the
-        readiness checks and the bot use that entry.
-        """
-        from nemotron_voice_agent.pipecat.runtime.gateways.realtime import (
-            DEFAULT_PIPELINE_MODE,
-            handle_realtime_websocket,
-        )
-
-        async def _ensure_ready(config: dict) -> None:
-            example = _resolve_example(config)
-            await _select_unnamed_slots(config, example)
-            await _ensure_services_ready_for_connection(config, example)
-
-        def _resolve_server_tools(config: dict) -> list[str]:
-            example = examples_registry.find(str(config.get("pipeline_mode", "")) or fallback_example_key)
-            prompt = load_prompt_catalog(examples_registry.example_prompt_source(example)).get(
-                str(config.get("prompt_key", "")), {}
-            )
-            if not isinstance(prompt, dict):
-                return []
-            raw_tools = prompt.get("tools_available")
-            if not isinstance(raw_tools, list):
-                return []
-            return [name for name in raw_tools if isinstance(name, str) and name]
-
-        async def _start_bot(ws: WebSocket, config: dict, session_view: dict) -> None:
-            selected = examples_registry.find(config.get("pipeline_mode", fallback_example_key))
-            bot_fn = examples_registry.resolve_bot(selected)
-            _bind_example_context_by_key(selected["key"])
-            session_id = str(session_view.get("id") or "")
-            runner_args = SimpleNamespace(
-                websocket=ws,
-                body={
-                    **config,
-                    "protocol": "realtime",
-                    "realtime_session_view": session_view,
-                    "session_id": session_id,
-                },
-                handle_sigint=False,
-                pipeline_idle_timeout_secs=parse_env_int("PIPELINE_IDLE_TIMEOUT_SECS", 600, min_value=300),
-            )
-            try:
-                await bot_fn(runner_args)
-            except Exception as e:
-                logger.error(f"Realtime pipeline session error: {e}")
-            finally:
-                with contextlib.suppress(Exception):
-                    await ws.close()
-
-        await handle_realtime_websocket(
-            websocket,
-            sanitize_session_config=_sanitize_session_config,
-            ensure_services_ready=_ensure_ready,
-            start_bot=_start_bot,
-            resolve_server_tools=_resolve_server_tools,
-            fallback_example_key=fallback_example_key,
-            default_pipeline_mode=DEFAULT_PIPELINE_MODE,
-        )
 
     # ---- Prompt catalog (read-only, scoped to the active example) ----
 
@@ -1220,10 +1327,6 @@ def create_app(host: str = "localhost", prompt_file: str = "") -> FastAPI:
         """
         return {"iceServers": _build_ice_servers(request)}
 
-    @app.get("/health")
-    async def health():
-        return {"status": "ok"}
-
     # ---- Static client UI ----
 
     if CLIENT_DIST.is_dir():
@@ -1276,6 +1379,7 @@ def main():
         default=None,
         help="Number of workers to use for the server",
     )
+    parser.add_argument("--realtime-only", action="store_true", help="Serve only the Realtime WebSocket and health")
     parser.add_argument("-v", "--verbose", action="count", default=0)
     args = parser.parse_args()
 
@@ -1298,7 +1402,7 @@ def main():
 
     app = None
     if workers == 1:
-        app = create_app(host=args.host, prompt_file=args.prompt_file)
+        app = create_app(host=args.host, prompt_file=args.prompt_file, realtime_only=args.realtime_only)
 
     tls_enabled = parse_env_bool("PIPELINE_TLS", default=True)
     ssl_kwargs: dict = {}
@@ -1315,7 +1419,10 @@ def main():
         scheme = "https"
 
     ui_url = f"{scheme}://{args.host}:{args.port}/"
-    if CLIENT_DIST.is_dir():
+    if args.realtime_only:
+        realtime_scheme = "wss" if tls_enabled else "ws"
+        logger.info(f"Realtime ready -> {realtime_scheme}://{args.host}:{args.port}/v1/realtime (workers={workers})")
+    elif CLIENT_DIST.is_dir():
         logger.info(f"Server ready -> {ui_url} (workers={workers})")
     else:
         logger.info(f"Server ready (API only) -> {ui_url} (workers={workers})")
@@ -1330,7 +1437,7 @@ def main():
 def app_factory():
     """Build an app instance for uvicorn multi-worker mode."""
     config = WorkerAppConfig.from_argv(sys.argv[1:])
-    return create_app(host=config.host, prompt_file=config.prompt_file)
+    return create_app(host=config.host, prompt_file=config.prompt_file, realtime_only=config.realtime_only)
 
 
 if __name__ == "__main__":

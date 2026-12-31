@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import math
 from collections import deque
-from dataclasses import dataclass
 from typing import Any
 
 from pipecat.frames.frames import MetricsFrame
@@ -21,16 +20,10 @@ from pipecat.metrics.metrics import (
 )
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 
+from nemotron_voice_agent.core.realtime.lifecycle import RealtimeResponseTelemetry as RealtimeResponseTelemetry
+
 _METADATA_KEY = "nvidia_metrics"
 _METADATA_VALUE_MAX_CHARS = 512
-
-
-@dataclass(frozen=True)
-class RealtimeResponseTelemetry:
-    """Standard response usage plus schema-compatible NVIDIA metadata."""
-
-    usage: dict[str, Any] | None = None
-    metadata: dict[str, str] | None = None
 
 
 def _processor_category(processor: str) -> str | None:

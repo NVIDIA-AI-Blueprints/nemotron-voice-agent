@@ -7,13 +7,24 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import uuid
 from collections.abc import Collection
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from openai import NOT_GIVEN as OPENAI_NOT_GIVEN
 
-from nemotron_voice_agent.pipecat.runtime.gateways.realtime.audio import validate_session_audio_config
+from nemotron_voice_agent.core.realtime.protocol import RealtimeProtocolError, validate_utf8_text
+from nemotron_voice_agent.core.realtime.settings import DEFAULT_REALTIME_MODEL as DEFAULT_REALTIME_MODEL
+from nemotron_voice_agent.core.realtime.settings import merge_session_patch as merge_session_patch
+from nemotron_voice_agent.core.realtime.settings import parse_parallel_tool_calls
+from nemotron_voice_agent.core.realtime.settings import validate_input_transcription as validate_input_transcription
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.audio import (
+    canonicalize_session_pcm,
+    validate_session_audio_config,
+)
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.client_tools import normalize_client_tools
 from nemotron_voice_agent.pipecat.runtime.utils import (
     _CATALOG_HYDRATION,
     _SLOT_AGNOSTIC_KEYS,
@@ -21,10 +32,13 @@ from nemotron_voice_agent.pipecat.runtime.utils import (
     SESSION_CONFIG_KEYS,
 )
 
+if TYPE_CHECKING:
+    from pipecat.services.nvidia.llm import NvidiaLLMSettings
+
 DEFAULT_PIPELINE_MODE = "generic-assistant"
 DEFAULT_PROMPT_KEY = "generic_assistant_without_tools"
+REASONING_EVENTS_CAPABILITY = "realtime_reasoning_events"
 
-# Flat keys owned by OpenAI top-level session fields — not accepted under ``session.nvidia``.
 _OPENAI_MAPPED_FLAT_KEYS = frozenset(
     {
         "prompt_content",
@@ -33,10 +47,10 @@ _OPENAI_MAPPED_FLAT_KEYS = frozenset(
         "temperature",
         "max_tokens",
         "tool_choice",
+        "parallel_tool_calls",
     }
 )
 
-# Endpoints / function ids — accepted under ``session.nvidia`` but redacted from public echo.
 _NVIDIA_INTERNAL_KEYS = frozenset(
     {
         "base_url",
@@ -59,12 +73,8 @@ def _nvidia_keys_from_slot_config() -> frozenset[str]:
     return frozenset(keys)
 
 
-# Client ``session.nvidia`` allowlist: catalog / routing ids only. Endpoints and
-# function ids are not accepted from the client (SSRF); sanitize/hydrate fills
-# them from the selected catalog entries.
 _NVIDIA_SESSION_KEYS = _nvidia_keys_from_slot_config() - _NVIDIA_INTERNAL_KEYS
-# Echoed on session.created/updated. ``server_tools`` is server-generated only.
-_NVIDIA_PUBLIC_KEYS = _NVIDIA_SESSION_KEYS | {"server_tools"}
+_NVIDIA_PUBLIC_KEYS = _NVIDIA_SESSION_KEYS | {"server_tools", "reasoning_events"}
 
 _DEFAULT_AUDIO = {
     "input": {
@@ -76,25 +86,6 @@ _DEFAULT_AUDIO = {
         "voice": "",
     },
 }
-
-
-def merge_session_patch(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge ``patch`` into a copy of ``base`` (dicts only).
-
-    Nested dicts are merged; ``None`` values overwrite. Lists and scalars
-    replace. Used for OpenAI-style partial ``session.update`` patches so
-    ``audio.output.voice`` does not wipe sibling ``audio.input`` state.
-    """
-    out = copy.deepcopy(base)
-    for key, value in patch.items():
-        if value is None:
-            out[key] = None
-            continue
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = merge_session_patch(out[key], value)
-        else:
-            out[key] = copy.deepcopy(value)
-    return out
 
 
 def _audio_output_voice(session_patch: dict[str, Any]) -> str | None:
@@ -139,11 +130,40 @@ def _map_temperature(raw: Any) -> float | None:
         raise ValueError("session.temperature must be a number")
     try:
         value = float(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("session.temperature must be a number") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RealtimeProtocolError(
+            "session.temperature must be a finite number", "invalid_session", "session.temperature"
+        ) from exc
+    if not math.isfinite(value):
+        raise RealtimeProtocolError(
+            "session.temperature must be a finite number", "invalid_session", "session.temperature"
+        )
     if value < 0.0:
         raise ValueError("session.temperature must be >= 0")
     return value
+
+
+def apply_realtime_generation_settings(settings: NvidiaLLMSettings, session_view: Any) -> None:
+    """Make explicitly negotiated generation fields win over provider extras."""
+    if not isinstance(session_view, dict):
+        return
+    temperature = _map_temperature(session_view.get("temperature"))
+    max_tokens = _map_max_output_tokens(
+        session_view.get("max_output_tokens", session_view.get("max_response_output_tokens"))
+    )
+    overridden: set[str] = set()
+    if temperature is not None:
+        settings.temperature = temperature
+        overridden.add("temperature")
+    if max_tokens is not None:
+        settings.max_tokens = max_tokens
+        settings.max_completion_tokens = OPENAI_NOT_GIVEN
+        overridden.update(("max_tokens", "max_completion_tokens"))
+    if overridden and isinstance(settings.extra, dict):
+        extra = {key: value for key, value in settings.extra.items() if key not in overridden}
+        if isinstance(body := extra.get("extra_body"), dict):
+            extra["extra_body"] = {key: value for key, value in body.items() if key not in overridden}
+        settings.extra = extra
 
 
 def _map_tool_choice(raw: Any) -> Any:
@@ -169,7 +189,6 @@ def _map_tool_choice(raw: Any) -> Any:
         if isinstance(function, dict) and isinstance(function.get("name"), str):
             name = function["name"].strip() or None
         elif isinstance(raw.get("name"), str):
-            # OpenAI Realtime shape: {"type":"function","name":"..."}
             name = raw["name"].strip() or None
         if not name:
             raise ValueError("session.tool_choice function name is required")
@@ -188,26 +207,6 @@ def _validate_modalities_field(raw: Any, *, field: str) -> None:
         raise ValueError(f"{param} entries must be strings")
     if "audio" not in raw:
         raise ValueError(f"{param} must include 'audio' for Nemotron Voice Agent v1")
-
-
-def validate_input_transcription(session_patch: dict[str, Any]) -> None:
-    """Accept OpenAI transcription selectors as compatibility no-ops."""
-    audio = session_patch.get("audio")
-    transcription = None
-    if isinstance(audio, dict):
-        inp = audio.get("input")
-        if isinstance(inp, dict) and "transcription" in inp:
-            transcription = inp.get("transcription")
-    if transcription is None and "input_audio_transcription" in session_patch:
-        transcription = session_patch.get("input_audio_transcription")
-    if transcription is None:
-        return
-    if not isinstance(transcription, dict):
-        raise ValueError("session input audio transcription selector must be an object or null")
-    model = transcription.get("model")
-    if model is not None and not isinstance(model, str):
-        raise ValueError("session input audio transcription model must be a string")
-    logger.info("Ignoring input transcription selector; pipeline ASR provides transcript events")
 
 
 def validate_server_vad(session_patch: dict[str, Any]) -> None:
@@ -243,13 +242,16 @@ def map_session_update_to_flat_config(
     session_patch: dict[str, Any],
     *,
     default_pipeline_mode: str = DEFAULT_PIPELINE_MODE,
+    default_prompt_key: str | None = DEFAULT_PROMPT_KEY,
 ) -> dict[str, Any]:
     """Map a Realtime ``session.update`` payload to flat session-config keys.
 
     OpenAI top-level fields (``instructions``, ``voice``, ``temperature``, …) map onto
-    the cascaded pipeline. ``session.nvidia`` holds catalog fields with no OpenAI
-    equivalent. OpenAI ``model`` and ``tools`` (client-registered schemas) are
-    ignored — catalog tools follow ``prompt.id`` / ``prompt_key`` only.
+    the cascaded pipeline. ``session.nvidia`` accepts catalog fields with no
+    OpenAI equivalent. Service endpoints and function IDs come from the server
+    catalog to prevent client-directed requests to arbitrary hosts. The gateway
+    ignores OpenAI ``model`` and maps ``tools`` to client-executed functions
+    offered alongside the catalog tools selected by ``prompt.id`` or ``prompt_key``.
     """
     if not isinstance(session_patch, dict):
         raise ValueError("session must be a JSON object")
@@ -259,11 +261,7 @@ def map_session_update_to_flat_config(
             f"Ignoring session.model={session_patch.get('model')!r}; using Nemotron Voice Agent cascaded pipeline"
         )
 
-    if "tools" in session_patch:
-        logger.info(
-            "Ignoring session.tools; client-registered tool schemas are not supported as of now. "
-            "Catalog tools follow prompt.id / prompt_key / prompts.yaml tools_available"
-        )
+    client_tools = normalize_client_tools(session_patch.get("tools")) if "tools" in session_patch else None
 
     _validate_modalities_field(session_patch.get("output_modalities"), field="output_modalities")
     _validate_modalities_field(session_patch.get("modalities"), field="modalities")
@@ -281,9 +279,16 @@ def map_session_update_to_flat_config(
             if value not in ("", None):
                 flat[key] = value
 
-    instructions = session_patch.get("instructions")
-    if isinstance(instructions, str) and instructions.strip():
-        flat["prompt_content"] = instructions.strip()
+    if "instructions" in session_patch:
+        instructions = session_patch["instructions"]
+        if not isinstance(instructions, str):
+            raise RealtimeProtocolError(
+                "session.instructions must be a string", "invalid_session", "session.instructions"
+            )
+        if instructions.strip():
+            flat["prompt_content"] = validate_utf8_text(
+                instructions.strip(), code="invalid_session", param="session.instructions"
+            )
 
     voice = None
     if "voice" in session_patch and session_patch.get("voice") is not None:
@@ -319,18 +324,27 @@ def map_session_update_to_flat_config(
     if "tool_choice" in session_patch and session_patch.get("tool_choice") is not None:
         flat["tool_choice"] = _map_tool_choice(session_patch.get("tool_choice"))
 
+    if "parallel_tool_calls" in session_patch:
+        flat["parallel_tool_calls"] = parse_parallel_tool_calls(session_patch["parallel_tool_calls"])
+
+    if client_tools is not None:
+        flat["client_tools"] = client_tools
+
     if not flat.get("pipeline_mode"):
         flat["pipeline_mode"] = default_pipeline_mode
 
-    if not flat.get("prompt_key") and not flat.get("prompt_content"):
-        flat["prompt_key"] = DEFAULT_PROMPT_KEY
+    if default_prompt_key and not flat.get("prompt_key") and not flat.get("prompt_content"):
+        flat["prompt_key"] = default_prompt_key
 
     return flat
 
 
 def nvidia_public_view(nvidia: dict[str, Any]) -> dict[str, Any]:
     """Return a client-safe ``session.nvidia`` object (no internal service endpoints)."""
-    return {key: value for key, value in nvidia.items() if key in _NVIDIA_PUBLIC_KEYS}
+    public = {key: value for key, value in nvidia.items() if key in _NVIDIA_PUBLIC_KEYS}
+    if not public.get("reasoning_events"):
+        public.pop("reasoning_events", None)
+    return public
 
 
 def unnamed_slot_ids(services: Collection[str]) -> dict[str, str]:
@@ -345,10 +359,16 @@ def unnamed_slot_ids(services: Collection[str]) -> dict[str, str]:
 class RealtimeSession:
     """In-memory OpenAI-shaped session view plus last sanitized flat config."""
 
-    def __init__(self, *, default_pipeline_mode: str = DEFAULT_PIPELINE_MODE) -> None:
+    def __init__(
+        self,
+        *,
+        default_pipeline_mode: str = DEFAULT_PIPELINE_MODE,
+        default_prompt_key: str | None = DEFAULT_PROMPT_KEY,
+    ) -> None:
         """Create a session with OpenAI-shaped defaults."""
         self.id = f"sess_{uuid.uuid4().hex}"
         self.default_pipeline_mode = default_pipeline_mode
+        self.default_prompt_key = default_prompt_key
         self.view: dict[str, Any] = {
             "id": self.id,
             "object": "realtime.session",
@@ -358,18 +378,17 @@ class RealtimeSession:
             "audio": copy.deepcopy(_DEFAULT_AUDIO),
             "tools": [],
             "tool_choice": "auto",
+            "model": DEFAULT_REALTIME_MODEL,
             "nvidia": {
                 "pipeline_mode": default_pipeline_mode,
-                "prompt_key": DEFAULT_PROMPT_KEY,
             },
         }
-        self.flat_config: dict[str, Any] = {
-            "pipeline_mode": default_pipeline_mode,
-            "prompt_key": DEFAULT_PROMPT_KEY,
-        }
+        if default_prompt_key is not None:
+            self.view["nvidia"]["prompt_key"] = default_prompt_key
+        self.flat_config: dict[str, Any] = {"pipeline_mode": default_pipeline_mode}
 
     def public_session(self) -> dict[str, Any]:
-        """Return the session object embedded in created/updated events."""
+        """Return the session view with server-generated tool names and public settings."""
         return copy.deepcopy(self.view)
 
     def apply_update(
@@ -386,8 +405,9 @@ class RealtimeSession:
         if not isinstance(session_patch, dict):
             raise ValueError("session must be a JSON object")
 
-        patch_without_nvidia = {k: v for k, v in session_patch.items() if k != "nvidia"}
-        self.view = merge_session_patch(self.view, patch_without_nvidia)
+        public_patch = {k: v for k, v in session_patch.items() if k not in {"model", "nvidia"}}
+        previous_view = self.view
+        self.view = merge_session_patch(previous_view, public_patch)
         if any(
             key in session_patch
             for key in (
@@ -411,6 +431,7 @@ class RealtimeSession:
             audio["input"] = inp
             audio["output"] = output
             self.view["audio"] = audio
+        canonicalize_session_pcm(self.view, previous_view)
         self.view["id"] = self.id
         self.view["object"] = "realtime.session"
         self.view["type"] = "realtime"
@@ -428,17 +449,20 @@ class RealtimeSession:
         nvidia = nvidia_public_view(nvidia)
         if not nvidia.get("pipeline_mode"):
             nvidia["pipeline_mode"] = self.default_pipeline_mode
-        if not nvidia.get("prompt_key"):
-            nvidia["prompt_key"] = sanitized_flat.get("prompt_key") or DEFAULT_PROMPT_KEY
+        if not nvidia.get("prompt_key") and self.default_prompt_key:
+            nvidia["prompt_key"] = self.default_prompt_key
 
         self.view["nvidia"] = nvidia
+
+        prompt = self.view.get("prompt")
+        if isinstance(prompt, dict) and "id" in prompt and sanitized_flat.get("prompt_key"):
+            self.view["prompt"] = {**prompt, "id": sanitized_flat["prompt_key"]}
 
         if session_patch.get("instructions") is not None:
             self.view["instructions"] = session_patch.get("instructions") or ""
 
-        # Client-registered tools are ignored; public session always reports no client tools.
         if "tools" in session_patch:
-            self.view["tools"] = []
+            self.view["tools"] = copy.deepcopy(sanitized_flat.get("client_tools") or [])
 
         if sanitized_flat.get("tts_voice_id"):
             audio = dict(self.view.get("audio") or {})
@@ -452,11 +476,10 @@ class RealtimeSession:
         return self.public_session()
 
 
-# Post-handoff live keys only; unchanged agent fields may be echoed by clients.
 _LIVE_SESSION_KEYS = frozenset(
     {
         "type",
-        "model",  # ignored no-op (same as connect)
+        "model",
         "voice",
         "turn_detection",
         "input_audio_transcription",
@@ -479,10 +502,10 @@ def _jsonish_equal(left: Any, right: Any) -> bool:
 
 
 def live_session_patch(session_patch: dict[str, Any]) -> dict[str, Any]:
-    """Return only the subset of a session patch that can take effect live."""
+    """Return live settings from a patch. A model echo leaves the active model in place."""
     out: dict[str, Any] = {}
     for key in session_patch:
-        if key in _LIVE_SESSION_KEYS and key not in {"audio", "turn_detection"}:
+        if key in _LIVE_SESSION_KEYS and key not in {"audio", "model", "turn_detection"}:
             out[key] = copy.deepcopy(session_patch[key])
 
     audio = session_patch.get("audio")
@@ -517,7 +540,7 @@ def unsupported_live_session_fields(
 
     When ``current`` is omitted, any non-live key is treated as unsupported
     (strict mode for unit tests). With ``current``, identical re-sends of the
-    active session are allowed; only differing non-live values are returned.
+    active session are allowed. Compare echoed tool schemas after normalization.
     """
     bad: list[str] = []
     current = current or {}
@@ -545,15 +568,23 @@ def unsupported_live_session_fields(
                 bad.append("nvidia")
                 continue
             cur_n = dict(current.get("nvidia") or {})
+            if current:
+                cur_n.setdefault("reasoning_events", False)
             for nkey, nval in value.items():
-                if nkey not in _NVIDIA_SESSION_KEYS:
+                if nkey not in _NVIDIA_SESSION_KEYS and nkey != "reasoning_events":
                     continue
                 if nkey not in cur_n or not _jsonish_equal(nval, cur_n[nkey]):
                     bad.append(f"nvidia.{nkey}")
             continue
         if key not in current:
-            # Newly introduced non-live field after handoff — reject (do not silent-drop).
             bad.append(key)
+            continue
+        if key == "tools":
+            try:
+                if not _jsonish_equal(normalize_client_tools(value), normalize_client_tools(current[key])):
+                    bad.append(key)
+            except ValueError:
+                bad.append(key)
             continue
         if not _jsonish_equal(value, current[key]):
             bad.append(key)
@@ -579,7 +610,6 @@ def unsupported_live_session_fields(
                 if key not in _LIVE_AUDIO_OUTPUT_KEYS:
                     bad.append(f"audio.output.{key}")
 
-    # Deduplicate while preserving order.
     seen: set[str] = set()
     ordered: list[str] = []
     for item in bad:

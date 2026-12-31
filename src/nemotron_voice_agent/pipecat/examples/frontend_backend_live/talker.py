@@ -10,7 +10,8 @@ import contextvars
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -19,7 +20,9 @@ from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.frames.frames import (
+    Frame,
     InterruptionFrame,
+    LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
@@ -43,12 +46,14 @@ from nemotron_voice_agent.core.fbl_decision import (
     unusable_decision,
 )
 from nemotron_voice_agent.core.fbl_requests import JSON_ROUTING_ENTRIES, Request, RoutingTexts
+from nemotron_voice_agent.core.realtime.response_outcome import INCOMPLETE_FINISH_REASONS
 from nemotron_voice_agent.core.strict_settings import Tool
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.tool_handlers import build_handlers
 from nemotron_voice_agent.pipecat.shared.json_stream import JsonStringFieldStreamer
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
+    from pipecat.services.nvidia.llm import NvidiaLLMSettings
 
     from nemotron_voice_agent.core.fbl_prompts import PromptSet
     from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.schema import (
@@ -345,6 +350,7 @@ class TalkerCall:
     prefetched: AsyncIterator[ChatCompletionChunk] | None = None
     started: float = field(default_factory=time.monotonic)
     first_token_ms: float | None = None
+    provider_cutoff: bool = False
 
     @property
     def role(self) -> str:
@@ -406,6 +412,26 @@ def _bare(chunk: ChatCompletionChunk) -> ChatCompletionChunk:
     bare.choices[0].delta.content = None
     bare.choices[0].delta.tool_calls = None
     return bare
+
+
+class TalkerFrameScope(Protocol):
+    """Optional request and output frame handling supplied by the session host."""
+
+    def track(self, frame: LLMContextFrame) -> AbstractContextManager[None]:
+        """Set the frame scope for one model request."""
+        ...
+
+    async def prepare(self, frame: Frame) -> bool:
+        """Prepare an outgoing frame and report whether it should be sent."""
+        ...
+
+    def record_incomplete(self, reason: str | None) -> bool:
+        """Record a provider cutoff for the current response."""
+        ...
+
+    def complete_silently(self) -> None:
+        """Record a valid decision that intentionally produced no speech."""
+        ...
 
 
 class DecisionReplyMixin:
@@ -521,6 +547,10 @@ class DecisionReplyMixin:
 
     async def process_frame(self, frame, direction: FrameDirection):
         """Tell the voice when the caller starts speaking or an interruption passes the talker."""
+        if isinstance(frame, LLMContextFrame) and self._frame_scope is not None:
+            with self._frame_scope.track(frame):
+                await super().process_frame(frame, direction)
+            return
         if isinstance(frame, InterruptionFrame) and direction is FrameDirection.DOWNSTREAM:
             frame.metadata[RESPONSE_KEY] = self.calls.interrupted()
         elif isinstance(frame, UserStartedSpeakingFrame):
@@ -550,6 +580,8 @@ class DecisionReplyMixin:
                 frame.metadata[RESPONSE_KEY] = self.calls.response_ended()
                 if self._discard_tts_tail:
                     frame.metadata[DISCARD_TTS_TAIL] = True
+            if self._frame_scope is not None and not await self._frame_scope.prepare(frame):
+                return
         await super().push_frame(frame, direction)
 
     def _read_delta(self, call: TalkerCall, reply: Reply, delta: ChoiceDelta) -> str:
@@ -593,7 +625,9 @@ class DecisionReplyMixin:
                 choice = chunk.choices[0] if chunk.choices else None
                 finish = (choice.finish_reason if choice is not None else None) or finish
                 delta = choice.delta if choice is not None else None
-                if call.format is WRITER_TEXT and call.streams and finish not in (None, "stop"):
+                if (self._frame_scope is not None and finish in INCOMPLETE_FINISH_REASONS) or (
+                    call.format is WRITER_TEXT and call.streams and finish not in (None, "stop")
+                ):
                     if delta is not None:
                         delta.content = delta.tool_calls = delta.function_call = None
                     yield chunk
@@ -648,10 +682,14 @@ class DecisionReplyMixin:
             self.calls.dropped(call)
             return
         decision = reply.decision(metadata, finish)
+        if self._frame_scope is not None:
+            call.provider_cutoff = self._frame_scope.record_incomplete(finish)
         if call.format is WRITER_TEXT and call.streams and not call.cut and not decision.diagnostics.get("recovery"):
             self._discard_tts_tail = False
         text = self.calls.finished(call, decision)
-        if not decision.diagnostics.get("recovery"):
+        if not call.provider_cutoff and not decision.diagnostics.get("recovery"):
+            if self._frame_scope is not None and not (call.cut or call.said or text):
+                self._frame_scope.complete_silently()
             for held in calls:
                 yield held
         async for line in self._line(text):
@@ -666,21 +704,31 @@ class TalkerChat(DecisionReplyMixin, NvidiaLLMService):
     def __init__(self, *, reliability: ReliabilityConfig, response_format: RoutingFormat, **kwargs):
         """Create the service, asking at ``response_format``'s level."""
         self.reliability, self.response_format = reliability, response_format
+        self._frame_scope: TalkerFrameScope | None = None
         super().__init__(**kwargs)
         self.add_event_handler("on_error", _stay_usable)
 
+    def bind_frame_scope(self, scope: TalkerFrameScope) -> None:
+        """Associate the model's output frames with the session host's requests."""
+        self._frame_scope = scope
+
     @classmethod
     def from_config(
-        cls, endpoint: ModelEndpoint, reliability: ReliabilityConfig, response_format: RoutingFormat
+        cls,
+        endpoint: ModelEndpoint,
+        reliability: ReliabilityConfig,
+        response_format: RoutingFormat,
+        *,
+        configure_settings: Callable[[NvidiaLLMSettings], None] | None = None,
     ) -> TalkerChat:
         """Return the talker on a services entry's model endpoint, with the frontend's reliability settings."""
-        extra = dict(endpoint.extra_params)
         settings = cls.Settings(
             model=endpoint.model,
             temperature=0.0,
-            # The entry's own sampling and reasoning settings win.
-            extra=extra,
+            extra=dict(endpoint.extra_params),
         )
+        if configure_settings is not None:
+            configure_settings(settings)
         return cls(
             reliability=reliability,
             response_format=response_format,

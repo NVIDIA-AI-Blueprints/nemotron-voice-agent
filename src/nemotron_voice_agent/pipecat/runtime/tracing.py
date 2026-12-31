@@ -14,7 +14,7 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 IS_TRACING_ENABLED: bool = os.getenv("ENABLE_TRACING", "").lower() == "true"
 

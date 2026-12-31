@@ -10,10 +10,13 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 import urllib.error
+from argparse import Namespace
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,6 +28,7 @@ from starlette.websockets import WebSocketDisconnect
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
 import nemotron_voice_agent.pipecat.runtime.server as server
 from nemotron_voice_agent.pipecat.runtime.utils import clear_service_context, set_active_services
+from tests.unit.realtime_sdk import realtime_sdk_connection, receive_until
 
 # A single-gpu catalog whose first backend entry for Frontend/Backend Live (thinker-llm: super, then lightning) is down.
 REALTIME_CATALOG = dedent(
@@ -94,6 +98,245 @@ class ServerRouteTests(unittest.TestCase):
                     response = client.post("/api/session-config", json={"prompt_key": bad_value})
                     self.assertEqual(response.status_code, 400, response.text)
                     self.assertEqual(response.json(), {"detail": "prompt_key must be a string"})
+
+    def test_single_worker_runner_ignores_inherited_web_concurrency(self) -> None:
+        app = server.FastAPI()
+        args = Namespace(host="127.0.0.1", port=7860)
+        with patch.dict(os.environ, {"WEB_CONCURRENCY": "3"}), patch.object(server.uvicorn, "run") as run:
+            server._run_single_worker(args, app, {})
+            config = server.uvicorn.Config(*run.call_args.args, **run.call_args.kwargs)
+        self.assertEqual(config.workers, 1)
+
+    def test_realtime_only_serves_health_and_realtime_routes(self) -> None:
+        app = server.create_app(realtime_only=True)
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/health").json(), {"status": "ok"})
+            for uri in ("/", "/docs", "/api/deployment", "/v1/live/info"):
+                with self.subTest(uri=uri):
+                    self.assertEqual(client.get(uri).status_code, 404)
+            with client.websocket_connect("/v1/realtime") as websocket:
+                self.assertEqual(websocket.receive_json()["type"], "session.created")
+
+    def test_realtime_uses_locked_example_and_its_realtime_prompt(self) -> None:
+        scenarios = (
+            ("generic-assistant", "multilingual-assistant", "generic_assistant_without_tools", "generic_assistant"),
+            (
+                "multilingual-assistant",
+                "generic-assistant",
+                "multilingual_voice_assistant",
+                "multilingual_voice_assistant",
+            ),
+        )
+        for selected, requested, realtime_prompt, browser_prompt in scenarios:
+            with self.subTest(example=selected):
+                self._assert_locked_realtime_example(selected, requested, realtime_prompt, browser_prompt)
+
+    def test_realtime_advertises_the_effective_registry_prompt(self) -> None:
+        registry = server.examples_registry
+        example_key = "generic-assistant"
+        prompt_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / "prompts.yaml"
+        prompt_file.write_text(
+            "generic_assistant:\n  content: Default prompt.\n"
+            "flowershop:\n  content: Talk about flowers.\n"
+            "multi_speaker_assistant:\n  content: Address each speaker.\n"
+            "  default: true\n  multi_speaker_support: true\n"
+            "metadata:\n  description: Has no prompt content.\n",
+            encoding="utf-8",
+        )
+
+        async def check_session(expected_prompt, *, explicit_unknown=False):
+            async with realtime_sdk_connection(server.create_app(realtime_only=True)) as connection:
+                [created] = await receive_until(connection, "session.created", raw=True)
+                self.assertEqual(created["session"]["nvidia"]["prompt_key"], expected_prompt)
+                if explicit_unknown:
+                    await connection.send(
+                        {
+                            "type": "session.update",
+                            "event_id": "choose-preset",
+                            "session": {"type": "realtime", "prompt": {"id": "unknown"}},
+                        }
+                    )
+                    [warning] = await receive_until(connection, "error", raw=True)
+                    self.assertEqual(warning["error"]["code"], "unknown_prompt_id")
+                    self.assertEqual(warning["error"]["event_id"], "choose-preset")
+                    self.assertEqual(warning["error"]["param"], "session.prompt.id")
+                    self.assertIn(expected_prompt, warning["error"]["message"])
+                else:
+                    await connection.session.update(session={"type": "realtime"})
+                [updated] = await receive_until(connection, "session.updated", raw=True)
+                self.assertEqual(updated["session"]["nvidia"]["prompt_key"], expected_prompt)
+                if explicit_unknown:
+                    self.assertEqual(updated["session"]["prompt"]["id"], expected_prompt)
+
+        scenarios = (
+            ("flowershop", "false", "flowershop"),
+            ("missing", "false", "generic_assistant"),
+            ("missing", "true", "multi_speaker_assistant"),
+            ("metadata", "false", "generic_assistant"),
+            ("multi_speaker_assistant", "false", "generic_assistant"),
+            ("multi_speaker_assistant", "true", "multi_speaker_assistant"),
+        )
+        for configured_prompt, diarization, expected_prompt in scenarios:
+            with (
+                self.subTest(configured_prompt=configured_prompt, diarization=diarization),
+                patch.object(registry, "_SELECTION", registry._parse_selection(example_key, registry.EXAMPLES)),
+                patch.dict(registry.EXAMPLES[example_key]["defaults"], realtime_prompt=configured_prompt),
+                patch.dict(
+                    os.environ,
+                    {
+                        "SERVICE_RECIPE": "single-gpu",
+                        "NVIDIA_API_KEY": "test-key",
+                        "PROMPT_FILE_PATH": str(prompt_file),
+                        "ENABLE_SPEAKER_DIARIZATION": diarization,
+                    },
+                ),
+                patch.object(registry, "resolve_bot", return_value=AsyncMock()) as resolve_bot,
+                patch.object(server, "_ensure_services_ready_for_connection", new_callable=AsyncMock),
+                patch(
+                    "nemotron_voice_agent.pipecat.runtime.gateways.realtime.gateway.resolve_realtime_tts_voice",
+                    return_value=None,
+                ),
+            ):
+                request_modes = (False, True)
+                for explicit_unknown in request_modes:
+                    asyncio.run(check_session(expected_prompt, explicit_unknown=explicit_unknown))
+                self.assertEqual(resolve_bot.return_value.await_count, len(request_modes))
+                for call in resolve_bot.return_value.await_args_list:
+                    [runner_args] = call.args
+                    self.assertEqual(runner_args.body["prompt_key"], expected_prompt)
+                self.assertEqual(registry.prompt_default_key(example_key), "generic_assistant")
+
+    def _assert_locked_realtime_example(
+        self, selected: str, requested: str, realtime_prompt: str, browser_prompt: str
+    ) -> None:
+        received = []
+
+        def resolve_pipeline(example):
+            self.assertEqual(example["key"], selected)
+
+            async def bot(runner_args):
+                received.append(runner_args.body)
+
+            return bot
+
+        registry = server.examples_registry
+        with (
+            patch.object(registry, "_SELECTION", registry._parse_selection(selected, registry.EXAMPLES)),
+            patch.dict(os.environ, {"SERVICE_RECIPE": "cloud", "NVIDIA_API_KEY": "test-key"}),
+            patch.object(registry, "resolve_bot", side_effect=resolve_pipeline),
+            patch.object(server, "_ensure_services_ready_for_connection", new_callable=AsyncMock),
+            patch(
+                "nemotron_voice_agent.pipecat.runtime.gateways.realtime.gateway.resolve_realtime_tts_voice",
+                return_value=None,
+            ),
+            TestClient(server.create_app(realtime_only=True)) as client,
+            client.websocket_connect("/v1/realtime") as websocket,
+        ):
+            expected = {"pipeline_mode": selected, "prompt_key": realtime_prompt}
+            created = websocket.receive_json()
+            self.assertEqual(created["type"], "session.created")
+            self.assertEqual(created["session"]["nvidia"], expected)
+            websocket.send_json(
+                {
+                    "type": "session.update",
+                    "session": {"type": "realtime", "nvidia": {"pipeline_mode": requested}},
+                }
+            )
+            updated = websocket.receive_json()
+            self.assertEqual(updated["type"], "session.updated")
+            self.assertEqual({key: updated["session"]["nvidia"][key] for key in expected}, expected)
+            with self.assertRaises(WebSocketDisconnect):
+                websocket.receive_json()
+            [body] = received
+            self.assertEqual({key: body[key] for key in expected}, expected)
+            self.assertEqual(registry.prompt_default_key(selected), browser_prompt)
+
+    def test_process_environment_takes_precedence_during_server_and_pipeline_imports(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env_file = directory / ".env"
+        env_file.write_text("SERVICE_RECIPE=cloud\nPIPELINE_TLS=true\nTEST_DOTENV_FALLBACK=read\n", encoding="utf-8")
+        script = dedent("""\
+            import importlib
+            import os
+
+            import dotenv
+
+            load_dotenv = dotenv.load_dotenv
+
+            def read_fixture(**kwargs):
+                return load_dotenv(dotenv_path=os.environ["TEST_DOTENV_PATH"], **kwargs)
+
+            dotenv.load_dotenv = read_fixture
+            for module in (
+                "runtime.server",
+                "runtime.tracing",
+                "examples.generic.pipeline",
+                "examples.multilingual.pipeline",
+                "examples.omni_assistant.pipeline",
+                "examples.vision_assistant_subagents.pipeline",
+                "examples.frontend_backend_live.pipeline",
+            ):
+                importlib.import_module(f"nemotron_voice_agent.pipecat.{module}")
+                assert os.environ["SERVICE_RECIPE"] == "server", module
+                assert os.environ["PIPELINE_TLS"] == "false", module
+                assert os.environ["TEST_DOTENV_FALLBACK"] == "read", module
+            """)
+        env = dict(os.environ, SERVICE_RECIPE="server", PIPELINE_TLS="false", TEST_DOTENV_PATH=str(env_file))
+        env.pop("PYTHON_DOTENV_DISABLED", None)
+        env.pop("TEST_DOTENV_FALLBACK", None)
+        subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30)
+
+    def test_realtime_rejects_tool_settings_when_the_selected_model_uses_streaming_input(self) -> None:
+        async def select_streaming_slot(config, _example):
+            config["base_url"] = "ws://model.test/v1/realtime"
+
+        def close_pipeline(_example):
+            async def close(runner_args):
+                await runner_args.websocket.close()
+
+            return close
+
+        with (
+            patch.object(server, "_get_default_llm_base_url", return_value="http://model.test/v1"),
+            patch.object(server, "_select_unnamed_slots", side_effect=select_streaming_slot),
+            patch.object(server, "_ensure_services_ready_for_connection", new_callable=AsyncMock),
+            patch.object(examples_registry, "resolve_bot", side_effect=close_pipeline),
+            patch(
+                "nemotron_voice_agent.pipecat.runtime.gateways.realtime.gateway.resolve_realtime_tts_voice",
+                return_value=None,
+            ),
+            TestClient(server.create_app(realtime_only=True)) as client,
+            client.websocket_connect("/v1/realtime") as websocket,
+        ):
+            self.assertEqual(websocket.receive_json()["type"], "session.created")
+            websocket.send_json(
+                {
+                    "type": "session.update",
+                    "event_id": "register",
+                    "session": {
+                        "type": "realtime",
+                        "tools": [{"type": "function", "name": "lookup"}],
+                        "nvidia": {"pipeline_mode": "generic-assistant"},
+                    },
+                }
+            )
+            rejected = websocket.receive_json()
+            self.assertEqual(rejected["type"], "error")
+            self.assertEqual(rejected["error"]["code"], "invalid_session")
+            self.assertEqual(rejected["error"]["event_id"], "register")
+            self.assertIn("HTTP LLM", rejected["error"]["message"])
+            websocket.send_json(
+                {
+                    "type": "session.update",
+                    "event_id": "serial-policy",
+                    "session": {"type": "realtime", "parallel_tool_calls": False},
+                }
+            )
+            rejected = websocket.receive_json()["error"]
+            self.assertEqual(rejected["param"], "session.parallel_tool_calls")
+            self.assertEqual(rejected["event_id"], "serial-policy")
+            websocket.send_json({"type": "session.update", "session": {"type": "realtime"}})
+            self.assertEqual(websocket.receive_json()["type"], "session.updated")
 
     def test_decision_defaults_in_session_tickets(self) -> None:
         selection = examples_registry.Selection("all", False, tuple(examples_registry.EXAMPLES), "generic-assistant")
@@ -487,3 +730,68 @@ class RealtimeRouteTests(unittest.TestCase):
         body = self.start_bot({"pipeline_mode": "generic-assistant"})
         self.assertEqual(sorted(set(self.probed)), ["asr.test", "lightning.test", "tts.test"])
         self.assertNotIn("thinker_llm_id", body)
+
+    def test_readiness_failure_hides_address_and_accepts_retry(self) -> None:
+        server._seen_service_targets.clear()
+        server._failed_service_targets.clear()
+        self.down = frozenset({"lightning.test"})
+        request = {
+            "type": "session.update",
+            "event_id": "readiness-check",
+            "session": {"type": "realtime", "nvidia": {"pipeline_mode": "generic-assistant"}},
+        }
+        with TestClient(server.create_app()) as client, client.websocket_connect("/v1/realtime") as ws:
+            self.assertEqual(ws.receive_json()["type"], "session.created")
+            ws.send_json(request)
+            failure = ws.receive_json()
+            self.assertEqual(failure["type"], "error")
+            self.assertEqual(
+                failure["error"],
+                {
+                    "type": "server_error",
+                    "code": "services_not_ready",
+                    "event_id": "readiness-check",
+                    "message": "Selected LLM service is unavailable.",
+                },
+            )
+            self.assertIn("lightning.test", self.probed)
+            self.assertFalse(self.bodies)
+            self.down = frozenset()
+            ws.send_json({**request, "event_id": "ready-retry"})
+            self.assertEqual(ws.receive_json()["type"], "session.updated")
+            with self.assertRaises(WebSocketDisconnect) as close:
+                ws.receive_json()
+            self.assertEqual(close.exception.code, 1000)
+        self.assertEqual(len(self.bodies), 1)
+
+    def test_pipeline_failure_hides_details_and_closes_with_internal_error(self) -> None:
+        async def crash(_runner_args) -> None:
+            raise RuntimeError("Fixture pipeline exception at /private/service.yml")
+
+        request = {
+            "type": "session.update",
+            "event_id": "pipeline-start",
+            "session": {"type": "realtime", "nvidia": {"pipeline_mode": "generic-assistant"}},
+        }
+        with (
+            patch.object(examples_registry, "resolve_bot", return_value=crash),
+            TestClient(server.create_app()) as client,
+            client.websocket_connect("/v1/realtime") as ws,
+        ):
+            self.assertEqual(ws.receive_json()["type"], "session.created")
+            ws.send_json(request)
+            self.assertEqual(ws.receive_json()["type"], "session.updated")
+            failure = ws.receive_json()
+            self.assertEqual(failure["type"], "error")
+            self.assertEqual(
+                failure["error"],
+                {
+                    "type": "server_error",
+                    "code": "runtime_error",
+                    "event_id": "pipeline-start",
+                    "message": "The Realtime pipeline failed.",
+                },
+            )
+            with self.assertRaises(WebSocketDisconnect) as close:
+                ws.receive_json()
+            self.assertEqual(close.exception.code, 1011)

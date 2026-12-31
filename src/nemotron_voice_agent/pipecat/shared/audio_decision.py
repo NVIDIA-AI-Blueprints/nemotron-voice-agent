@@ -36,6 +36,8 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from websockets.asyncio.client import connect
 
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
+
 TURN_QUESTION = "Has the user finished their turn, so the assistant should reply now?"
 TURN_OPTIONS = ("Yes.", "No, the user paused mid-thought and will keep talking.")
 TURN_LABELS = {TURN_OPTIONS[0]: "finished", TURN_OPTIONS[1]: "not_finished"}
@@ -520,7 +522,10 @@ class EmotionContextInjector(FrameProcessor):
             else:
                 return None
             logger.info(f"EmotionContextInjector: injected {tag} (p={prob:.2f})")
-            return LLMContextFrame(context=LLMContext(messages, tools=source.tools, tool_choice=source.tool_choice))
+            context = LLMContext(messages, tools=source.tools, tool_choice=source.tool_choice)
+            tagged = LLMContextFrame(context=context, speculation=frame.speculation)
+            tagged.metadata.update(frame.metadata)
+            return tagged
         return None
 
 
@@ -535,7 +540,7 @@ class EmotionTagFilter(FrameProcessor):
     def __init__(self) -> None:
         """Start with an empty partial-tag buffer."""
         super().__init__()
-        self._buf = ""
+        self._pending: tuple[LLMTextFrame, str] | None = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Forward frames, removing any echoed voice-emotion tags from LLM text."""
@@ -545,38 +550,57 @@ class EmotionTagFilter(FrameProcessor):
             return
 
         if isinstance(frame, InterruptionFrame):
-            self._buf = ""
+            self._pending = None
             await self.push_frame(frame, direction)
             return
 
+        pending = self._pending
+        if pending is not None and (
+            pending[0].metadata.get(REALTIME_RESPONSE_OWNER) != frame.metadata.get(REALTIME_RESPONSE_OWNER)
+        ):
+            pending = None
         if isinstance(frame, LLMFullResponseEndFrame):
-            if self._buf:
-                remainder = _EMOTION_TAG_RE.sub("", self._buf)
-                self._buf = ""
-                if remainder:
-                    await self.push_frame(LLMTextFrame(text=remainder), direction)
+            if pending is not None:
+                source, remainder = pending
+                self._pending = None
+                await self.push_frame(self._with_text(source, remainder), direction)
             await self.push_frame(frame, direction)
             return
 
         if isinstance(frame, LLMTextFrame):
-            if not self._buf and "[" not in frame.text:
+            self._pending = None
+            prefix = pending[1] if pending is not None else ""
+            if not prefix and "[" not in frame.text:
                 await self.push_frame(frame, direction)
                 return
 
-            text = _EMOTION_TAG_RE.sub("", self._buf + frame.text)
-            self._buf = ""
+            text = _EMOTION_TAG_RE.sub("", prefix + frame.text)
             idx = text.rfind("[")
             if idx != -1:
                 tail = text[idx:]
                 low = tail.lower()
                 if "]" not in tail and (_EMOTION_TAG_PREFIX.startswith(low) or low.startswith(_EMOTION_TAG_PREFIX)):
-                    self._buf = tail
+                    self._pending = (frame, tail)
                     text = text[:idx]
             if text:
-                await self.push_frame(LLMTextFrame(text=text), direction)
+                await self.push_frame(self._with_text(frame, text), direction)
             return
 
         await self.push_frame(frame, direction)
+
+    @staticmethod
+    def _with_text(source: LLMTextFrame, text: str) -> LLMTextFrame:
+        """Give filtered text its own frame ID while keeping its response and delivery options."""
+        rewritten = LLMTextFrame(text=text)
+        rewritten.metadata.update(source.metadata)
+        rewritten.pts = source.pts
+        rewritten.transport_source = source.transport_source
+        rewritten.transport_destination = source.transport_destination
+        rewritten.interruptible = source.interruptible
+        rewritten.skip_tts = source.skip_tts
+        rewritten.includes_inter_frame_spaces = source.includes_inter_frame_spaces
+        rewritten.append_to_context = source.append_to_context
+        return rewritten
 
 
 def create_audio_decision_turn_analyzer(

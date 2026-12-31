@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import unittest
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
@@ -19,7 +20,11 @@ import yaml
 from pipecat.frames.frames import (
     InputTransportMessageFrame,
     LLMMessagesAppendFrame,
+    LLMTextFrame,
     OutputTransportMessageUrgentFrame,
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
+    TranscriptionFrame,
     TTSAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -36,12 +41,19 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.config_manager.
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.frontend import build_frontend
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.models.endpoints import ExampleCatalog
 from nemotron_voice_agent.pipecat.examples.frontend_backend_live.talker import TalkerChat, TalkerTools
+from nemotron_voice_agent.pipecat.runtime import server
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.input import RealtimeInputClearFrame
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.lifecycle import announce_response, finish_response
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.observer import RealtimeLifecycleObserver
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
 from nemotron_voice_agent.pipecat.runtime.gateways.realtime.serializer import RealtimeFrameSerializer
 from nemotron_voice_agent.pipecat.shared.audio_recorder import AudioDump
+from nemotron_voice_agent.pipecat.shared.pipeline_utils import create_transport
 from tests.unit.pipecat import frontend_helpers
 from tests.unit.pipecat.cascade_helpers import FakeSTT, chat_adapters, transcript_turns
 from tests.unit.pipecat.core_helpers import chunk, tool_fragment
+from tests.unit.realtime_provider_fixtures import ProviderTurn, provider_app, sse_chunk
+from tests.unit.realtime_sdk import loopback_server, realtime_sdk_connection, receive_until
 
 PROMPTS_FILE = yaml.safe_load(FBL_PROMPT_FILE.read_text(encoding="utf-8"))
 
@@ -140,7 +152,7 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
         for name, value in {
             "bot_root": lambda: root,
             "create_transport": AsyncMock(side_effect=lambda runner_args: case.transport),
-            "build_stt": lambda body, entry: case.stt,
+            "build_stt": lambda body, entry, **kwargs: case.stt,
             "build_tts": lambda body, entry, **kwargs: case.tts,
             "SmartTurn": TurnEnd,
             "build_core": lambda settings, *, endpoints, defaults, observe: SimpleNamespace(aclose=core_closed),
@@ -334,6 +346,318 @@ class RealtimeGreetingTests(BotCase):
 
         await self.run_bot(during_run)
         self.assertEqual(self.tts.spoken, [])
+
+
+class RealtimeBotTests(BotCase):
+    @asynccontextmanager
+    async def realtime_connection(self, *, session_fields=None):
+        self.welcome = False
+        registry = server.examples_registry
+        example = "frontend-backend-live"
+        tts = frontend_helpers.ToneTTS(word_ms=50, stop_frame_timeout_s=0.1)
+        with (
+            patch.dict(os.environ, {"SERVICE_RECIPE": "single-gpu", "NVIDIA_API_KEY": "test-key"}),
+            patch.object(registry, "_SELECTION", registry._parse_selection(example, registry.EXAMPLES)),
+            patch.object(pipeline, "create_transport", create_transport),
+            patch.object(pipeline, "build_tts", return_value=tts),
+            patch.object(server, "_ensure_services_ready_for_connection", AsyncMock()),
+            patch.object(server, "_probe_status", return_value="ready"),
+            patch(
+                "nemotron_voice_agent.pipecat.runtime.gateways.realtime.gateway.resolve_realtime_tts_voice",
+                return_value=None,
+            ),
+        ):
+            async with realtime_sdk_connection(server.create_app(realtime_only=True)) as connection:
+                await receive_until(connection, "session.created")
+                fields = session_fields or {}
+                await connection.session.update(session={"type": "realtime", **fields})
+                updated = (await receive_until(connection, "session.updated", raw=True))[-1]["session"]
+                for field in fields.keys() & {"temperature", "max_output_tokens"}:
+                    self.assertEqual(updated[field], fields[field])
+                yield connection
+
+    @staticmethod
+    async def start_response(connection, text):
+        await connection.conversation.item.create(
+            item={"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+        )
+        await connection.response.create()
+        return (await receive_until(connection, "response.created"))[-1]["response"]["id"]
+
+    async def test_realtime_generation_settings_reach_the_native_talker(self):
+        reply = "The cafe is open."
+        decision = sse_chunk({"content": json.dumps({"action": "speak", "speech": reply})})
+        extras = {
+            "temperature": 0.1,
+            "max_tokens": 200,
+            "max_completion_tokens": 300,
+            "extra_body": {
+                "temperature": 0.45,
+                "max_tokens": 400,
+                "max_completion_tokens": 500,
+                "provider_fixture": "kept",
+            },
+        }
+        create_client = TalkerChat.create_client
+        for fields, expected in (
+            ({}, (0.45, 400, 500)),
+            ({"max_output_tokens": "inf"}, (0.45, 400, 500)),
+            ({"temperature": 0.0, "max_output_tokens": 29}, (0.0, 29, None)),
+        ):
+            with self.subTest(fields=fields):
+                self.stt = FakeSTT()
+                provider, requests = provider_app(ProviderTurn((decision, sse_chunk({}, "stop"))))
+                async with loopback_server(provider) as port:
+
+                    def redirect(service, api_key=None, base_url=None, **kwargs):
+                        return create_client(service, api_key=api_key, base_url=f"http://127.0.0.1:{port}/v1", **kwargs)
+
+                    session_fields = {**fields, "nvidia": {"extra_params": json.dumps(extras)}}
+                    with (
+                        patch.dict(pipeline.LLM_SERVICES, {"json": TalkerChat}),
+                        patch.object(TalkerChat, "create_client", redirect),
+                    ):
+                        async with self.realtime_connection(session_fields=session_fields) as connection:
+                            if "temperature" in fields:
+                                await connection.send(
+                                    {
+                                        "type": "session.update",
+                                        "event_id": "change-generation",
+                                        "session": {"temperature": 0.9, "max_output_tokens": 99},
+                                    }
+                                )
+                                [event] = await receive_until(connection, "error", raw=True)
+                                self.assertEqual(event["error"]["code"], "unsupported_live_session_update")
+                                self.assertEqual(event["error"]["event_id"], "change-generation")
+
+                            response_id = await self.start_response(connection, "When is the cafe open?")
+                            response = (await receive_until(connection, "response.done"))[-1]["response"]
+                            self.assertEqual((response["id"], response["status"]), (response_id, "completed"))
+                            self.assertEqual(response["output"][0]["content"][0]["transcript"], reply)
+
+                [request] = requests
+                self.assertEqual(
+                    (request["temperature"], request["max_tokens"], request.get("max_completion_tokens")), expected
+                )
+                self.assertEqual(request["provider_fixture"], "kept")
+                if "temperature" in fields:
+                    self.assertNotIn("max_completion_tokens", request)
+
+    async def test_input_clear_discards_buffered_speech_and_releases_the_floor(self):
+        discarded = TranscriptionFrame(text="Strawberry cactus", user_id="caller", timestamp="0", finalized=True)
+        spoken = "Could you introduce yourself?"
+        answer = "I am Remy from Bluebird Cafe."
+        self.chat.script.append(frontend_helpers.decision("speak", answer))
+        heard_old, cleared = asyncio.Event(), asyncio.Event()
+
+        async with self.realtime_connection() as connection:
+            await asyncio.wait_for(self.running.wait(), 3)
+            (frontend,) = self.frontends
+
+            @frontend.user_aggregator.event_handler("on_after_process_frame")
+            async def processed_input(_aggregator, frame):
+                if frame is discarded:
+                    heard_old.set()
+                elif isinstance(frame, RealtimeInputClearFrame):
+                    cleared.set()
+
+            await self.stt.push_frame(ProposedUserStartedSpeakingFrame())
+            old = (await receive_until(connection, "input_audio_buffer.speech_started"))[-1]
+            await self.stt.push_frame(discarded)
+            await asyncio.wait_for(heard_old.wait(), 3)
+            self.assertEqual(self.chat.requests, [])
+            self.assertTrue(frontend.voice.floor.caller_speaking)
+
+            await connection.input_audio_buffer.clear()
+            events = await receive_until(connection, "input_audio_buffer.cleared")
+            self.assertNotIn("input_audio_buffer.committed", [event["type"] for event in events])
+            await asyncio.wait_for(cleared.wait(), 3)
+            await self.until(lambda: not frontend.voice.floor.caller_speaking, "the caller's floor to be released")
+            self.assertEqual(self.chat.requests, [])
+
+            await self.stt.push_frame(ProposedUserStartedSpeakingFrame())
+            new = (await receive_until(connection, "input_audio_buffer.speech_started"))[-1]
+            self.assertNotEqual(old["item_id"], new["item_id"])
+            await self.stt.push_frame(TranscriptionFrame(text=spoken, user_id="caller", timestamp="1", finalized=True))
+            await self.stt.push_frame(ProposedUserStoppedSpeakingFrame())
+            events = await receive_until(connection, "conversation.item.input_audio_transcription.completed")
+            transcript = events[-1]
+            self.assertEqual((transcript["item_id"], transcript["transcript"]), (new["item_id"], spoken))
+            response = (await receive_until(connection, "response.done"))[-1]["response"]
+            self.assertEqual(response["status"], "completed")
+            self.assertEqual(response["output"][0]["content"][0]["transcript"], answer)
+            self.assertEqual(len(self.chat.requests), 1)
+            self.assertEqual(self.chat.requests[0]["messages"][-1]["content"], spoken)
+
+    async def test_silent_delegation_completes_and_the_writer_speaks_its_result(self):
+        request = "What is on the menu?"
+        answer = "The menu has coffee and pastries."
+        self.chat.script.extend((frontend_helpers.decision("delegate"), frontend_helpers.writer_reply(answer)))
+        async with self.realtime_connection() as connection:
+            response_id = await self.start_response(connection, request)
+            response = (await receive_until(connection, "response.done"))[-1]["response"]
+            self.assertEqual((response["id"], response["status"], response["output"]), (response_id, "completed", []))
+            port = self.frontends[0].voice.delegation
+            await frontend_helpers.wait_until(lambda: bool(port.inputs), "the backend received the request")
+            self.assertEqual(len(port.inputs), 1)
+            self.assertIn(request, port.text())
+            port.answer("del_1", answer)
+            reply = (await receive_until(connection, "response.done"))[-1]["response"]
+            self.assertEqual(reply["status"], "completed")
+            self.assertNotEqual(reply["id"], response_id)
+            self.assertEqual(reply["output"][0]["content"][0]["transcript"], answer)
+
+    async def test_routing_cutoffs_keep_spoken_text_without_delegating(self):
+        partial = "Only the first part"
+        follow_up = "I am ready for the next question."
+        self.chat.script.extend(
+            (
+                [chunk(f'{{"action":"speak","speech":"{partial}'), chunk(finish="length")],
+                [chunk('{"action":"delegate","speech":""}', finish="content_filter")],
+                frontend_helpers.decision("speak", follow_up),
+            )
+        )
+        async with self.realtime_connection() as connection:
+            response_id = await self.start_response(connection, "Tell me about the menu.")
+            events = await receive_until(connection, "response.done")
+            response = events[-1]["response"]
+            self.assertEqual((response["id"], response["status"]), (response_id, "incomplete"))
+            self.assertEqual(response["status_details"]["reason"], "max_output_tokens")
+            self.assertEqual(response["output"][0]["content"][0]["transcript"], partial)
+            self.assertTrue(any(event["type"] == "response.output_audio.delta" for event in events))
+
+            response_id = await self.start_response(connection, "Can you check a second thing?")
+            events = await receive_until(connection, "response.done")
+            response = events[-1]["response"]
+            self.assertEqual((response["id"], response["status"]), (response_id, "incomplete"))
+            self.assertEqual(response["status_details"]["reason"], "content_filter")
+            self.assertEqual(response["output"], [])
+            self.assertFalse(any(event["type"] == "response.output_audio.delta" for event in events))
+
+            response_id = await self.start_response(connection, "Are you still there?")
+            response = (await receive_until(connection, "response.done"))[-1]["response"]
+            self.assertEqual((response["id"], response["status"]), (response_id, "completed"))
+            self.assertEqual(response["output"][0]["content"][0]["transcript"], follow_up)
+            self.assertEqual(len(self.chat.requests), 3)
+            self.assertEqual(self.frontends[0].voice.delegation.inputs, [])
+
+    async def test_automatic_filtered_routing_turn_has_an_owned_incomplete_response(self):
+        self.chat.script.extend(([chunk(finish="content_filter")], frontend_helpers.decision("speak", "I hear you.")))
+        async with self.realtime_connection() as connection:
+            await asyncio.wait_for(self.running.wait(), 3)
+            await self.stt.push_frame(ProposedUserStartedSpeakingFrame())
+            await receive_until(connection, "input_audio_buffer.speech_started")
+            await self.stt.push_frame(
+                TranscriptionFrame(text="Can you check the menu?", user_id="caller", timestamp="1", finalized=True)
+            )
+            await self.stt.push_frame(ProposedUserStoppedSpeakingFrame())
+            events = await receive_until(connection, "response.done")
+            created = [event["response"]["id"] for event in events if event["type"] == "response.created"]
+            response = events[-1]["response"]
+            self.assertEqual(created, [response["id"]])
+            self.assertEqual(response["status"], "incomplete")
+            self.assertEqual(response["status_details"]["reason"], "content_filter")
+            self.assertEqual(response["output"], [])
+
+            await self.start_response(connection, "Are you still there?")
+            response = (await receive_until(connection, "response.done"))[-1]["response"]
+            self.assertEqual(response["status"], "completed")
+            self.assertEqual(response["output"][0]["content"][0]["transcript"], "I hear you.")
+            self.assertEqual(self.frontends[0].voice.delegation.inputs, [])
+            self.assertEqual(len(self.chat.requests), 2)
+
+    async def test_writer_cutoff_keeps_the_verified_result_available_for_playback(self):
+        answer = "The menu has coffee and pastries."
+        self.chat.script.extend((frontend_helpers.decision("delegate"), [chunk(finish="length")]))
+        async with self.realtime_connection() as connection:
+            routing_id = await self.start_response(connection, "What is on the menu?")
+            response = (await receive_until(connection, "response.done"))[-1]["response"]
+            self.assertEqual((response["id"], response["status"]), (routing_id, "completed"))
+
+            port = self.frontends[0].voice.delegation
+            await frontend_helpers.wait_until(lambda: bool(port.inputs), "the backend received the request")
+            port.answer("del_1", answer)
+            events = await receive_until(connection, "response.done")
+            response = events[-1]["response"]
+            self.assertNotEqual(response["id"], routing_id)
+            self.assertEqual(response["status"], "incomplete")
+            self.assertEqual(response["status_details"]["reason"], "max_output_tokens")
+            self.assertEqual(response["output"][0]["content"][0]["transcript"], answer)
+            self.assertTrue(any(event["type"] == "response.output_audio.delta" for event in events))
+            self.assertEqual(len(port.inputs), 1)
+
+    async def test_retired_talker_text_cannot_announce_or_change_the_replacement(self):
+        old_stream_end = asyncio.Event()
+        old_text_entered, release_old_text = asyncio.Event(), asyncio.Event()
+        replacement_entered, release_replacement = asyncio.Event(), asyncio.Event()
+        held_observation = None
+        original_observe = RealtimeLifecycleObserver._handle_frame
+        original_create = self.chat.create
+        self.chat.script.extend(
+            (
+                [
+                    chunk('{"action":"speak","speech":"Disca'),
+                    old_stream_end,
+                    chunk('rded speech."}'),
+                    chunk(finish="stop"),
+                ],
+                frontend_helpers.decision("speak", "The new response."),
+            )
+        )
+
+        async def observe(observer, frame):
+            nonlocal held_observation
+            if not isinstance(frame, LLMTextFrame) or frame.text != "Disca" or held_observation is not None:
+                await original_observe(observer, frame)
+                return
+
+            # Model text can already be in the observer's queue when the provider is cancelled.
+            async def deliver_late():
+                await release_old_text.wait()
+                previously_announced = observer._conversation.output_item_announced
+                await original_observe(observer, frame)
+                return (
+                    frame.metadata.get(REALTIME_RESPONSE_OWNER),
+                    previously_announced,
+                    observer._conversation.output_item_announced,
+                )
+
+            held_observation = asyncio.create_task(deliver_late())
+            old_text_entered.set()
+
+        async def create(**kwargs):
+            if self.chat.requests:
+                replacement_entered.set()
+                await release_replacement.wait()
+            return await original_create(**kwargs)
+
+        with (
+            patch.object(self.chat, "create", create),
+            patch.object(RealtimeLifecycleObserver, "_handle_frame", observe),
+        ):
+            async with self.realtime_connection() as connection:
+                try:
+                    old_id = await self.start_response(connection, "What is on the menu?")
+                    await asyncio.wait_for(old_text_entered.wait(), 3)
+                    await connection.response.cancel(response_id=old_id)
+                    cancelled = (await receive_until(connection, "response.done"))[-1]["response"]
+                    self.assertEqual((cancelled["id"], cancelled["status"]), (old_id, "cancelled"))
+                    replacement_id = await self.start_response(connection, "What is your address?")
+                    self.assertNotEqual(replacement_id, old_id)
+                    await asyncio.wait_for(replacement_entered.wait(), 3)
+                    release_old_text.set()
+                    self.assertIsNotNone(held_observation)
+                    self.assertEqual(await asyncio.wait_for(held_observation, 3), (old_id, False, False))
+                    release_replacement.set()
+                    result = (await receive_until(connection, "response.done"))[-1]["response"]
+                    self.assertEqual((result["id"], result["status"]), (replacement_id, "completed"))
+                    self.assertEqual(result["output"][0]["content"][0]["transcript"], "The new response.")
+                finally:
+                    release_old_text.set()
+                    if held_observation is not None:
+                        await asyncio.gather(held_observation, return_exceptions=True)
+                    old_stream_end.set()
+                    release_replacement.set()
 
 
 class TypedTurnTests(BotCase):

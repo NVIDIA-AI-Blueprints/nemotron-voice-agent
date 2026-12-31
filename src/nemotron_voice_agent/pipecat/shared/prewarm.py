@@ -3,17 +3,17 @@
 
 """Service pre-warming to avoid blocking the event loop during first connection."""
 
-import asyncio
 import concurrent.futures
 import json
 import os
 import threading
 from collections.abc import Iterable
 
+import grpc
 from loguru import logger
 from pipecat.services.nvidia.stt import NvidiaSTTService
 from pipecat.services.nvidia.tts import NvidiaTTSService, NvidiaTTSSettings
-from riva.client.proto import riva_asr_pb2
+from riva.client.proto import riva_asr_pb2, riva_tts_pb2
 
 import nemotron_voice_agent.pipecat.runtime.config_store as config_store
 from nemotron_voice_agent.pipecat.runtime.utils import is_nvcf, normalize_lang_code, nvidia_api_key, parse_env_float
@@ -382,6 +382,8 @@ def get_tts_config(
 
 
 _TTS_PREWARM_RPC_TIMEOUT_SECS = parse_env_float("TTS_PREWARM_RPC_TIMEOUT_SECS", 20.0, min_value=1.0)
+_TTS_CATALOG_LOCK = threading.Lock()
+_TTS_CATALOG_FETCHES: dict[str, concurrent.futures.Future[dict]] = {}
 _TTS_SYNTHESIS_READY_KEYS: set[tuple[str, str, str, str]] = set()
 _TTS_SYNTHESIS_READY_LOCK = threading.Lock()
 
@@ -404,41 +406,59 @@ def prewarm_tts(
     The list RPC is bounded by ``TTS_PREWARM_RPC_TIMEOUT_SECS`` (default 20s).
     """
     cache_key = _tts_cache_key(server, function_id, model)
-    cached = config_store.get(cache_key)
-    if cached:
-        logger.debug(f"TTS config for {server} already cached")
-        result = dict(cached)
-        if voice_id:
-            result["defaultVoiceId"] = voice_id
-        config_store.set("tts", result)
-        return result
-
-    logger.info(f"Pre-warming TTS on {server} (this may take 10-20s on first run)...")
 
     def _fetch() -> dict:
+        logger.info(f"Pre-warming TTS on {server} (this may take 10-20s on first run)...")
         svc = _create_tts_service(server, voice_id, function_id, model)
         svc._initialize_client()
-        raw_config = asyncio.run(svc._create_synthesis_config())
+        try:
+            raw_config = svc._service.stub.GetRivaSynthesisConfig(
+                riva_tts_pb2.RivaSynthesisConfigRequest(),
+                timeout=_TTS_PREWARM_RPC_TIMEOUT_SECS,
+            )
+        except grpc.RpcError as exc:
+            status = exc.code()
+            if status == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError("TTS catalog list deadline exceeded") from exc
+            raise RuntimeError(f"TTS catalog list failed (gRPC {status.name})") from exc
 
         model_prefix = voice_id.split(".")[0] if "." in voice_id else ""
         tts_config = _parse_tts_config(raw_config, model_prefix)
         tts_config["defaultVoiceId"] = voice_id
         tts_config["server"] = server
-        return tts_config
-
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(_fetch)
-    try:
-        tts_config = future.result(timeout=_TTS_PREWARM_RPC_TIMEOUT_SECS)
-        config_store.set(cache_key, tts_config)
-        config_store.set("tts", tts_config)
-
+        with _TTS_CATALOG_LOCK:
+            config_store.set(cache_key, tts_config)
         n_langs = len(tts_config["languages"])
         n_voices = len(tts_config["voices"])
         logger.info(f"TTS pre-warmed ({server}) — {n_langs} languages, {n_voices} voices")
         return tts_config
+
+    def _forget(finished: concurrent.futures.Future[dict]) -> None:
+        with _TTS_CATALOG_LOCK:
+            if _TTS_CATALOG_FETCHES.get(cache_key) is finished:
+                _TTS_CATALOG_FETCHES.pop(cache_key)
+
+    pool = None
+    with _TTS_CATALOG_LOCK:
+        cached = config_store.get(cache_key)
+        future = _TTS_CATALOG_FETCHES.get(cache_key)
+        if not cached and (future is None or future.done()):
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(_fetch)
+            _TTS_CATALOG_FETCHES[cache_key] = future
+    if pool is not None and future is not None:
+        future.add_done_callback(_forget)
+    try:
+        if cached:
+            result = dict(cached)
+        else:
+            assert future is not None
+            result = dict(future.result(timeout=_TTS_PREWARM_RPC_TIMEOUT_SECS))
+        if voice_id:
+            result["defaultVoiceId"] = voice_id
+        config_store.set("tts", result)
+        return result
     except concurrent.futures.TimeoutError:
-        future.cancel()
         logger.warning(f"TTS pre-warm timed out for {server} after {_TTS_PREWARM_RPC_TIMEOUT_SECS}s")
         return {
             "languages": [],
@@ -457,7 +477,8 @@ def prewarm_tts(
             "error": str(e),
         }
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        if pool is not None:
+            pool.shutdown(wait=False)
 
 
 _ASR_PREWARM_RPC_TIMEOUT_SECS = float(os.getenv("ASR_PREWARM_RPC_TIMEOUT_SECS", "5"))

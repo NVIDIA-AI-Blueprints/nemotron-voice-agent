@@ -14,9 +14,10 @@ from typing import Any
 
 from pipecat.audio.utils import create_stream_resampler
 
+from nemotron_voice_agent.core.realtime.settings import DEFAULT_PCM_RATE as DEFAULT_CLIENT_PCM_RATE
+from nemotron_voice_agent.core.realtime.settings import PCM_RATES as SUPPORTED_PCM_RATES
+
 PIPELINE_PCM_RATE = 16000
-DEFAULT_CLIENT_PCM_RATE = 24000
-SUPPORTED_PCM_RATES = frozenset({8000, 16000, 24000, 48000})
 SUPPORTED_PCM_FORMAT_TYPES = frozenset({"audio/pcm", "pcm16"})
 # Per-append cap: 60s of 16-bit mono at pipeline rate.
 MAX_PENDING_INPUT_BYTES = PIPELINE_PCM_RATE * 2 * 60
@@ -148,6 +149,27 @@ def extract_client_output_pcm_rate(session_view: dict[str, Any] | None) -> int:
     return extract_client_pcm_rate(session_view)
 
 
+def canonicalize_session_pcm(session_view: dict[str, Any], previous_view: dict[str, Any]) -> None:
+    """Project supported PCM aliases while retaining rates omitted by the client."""
+    audio = session_view.get("audio")
+    if not isinstance(audio, dict):
+        return
+    for side, previous_rate in (("input", extract_client_pcm_rate), ("output", extract_client_output_pcm_rate)):
+        media = audio.get(side)
+        if not isinstance(media, dict):
+            continue
+        fmt = media.get("format")
+        if isinstance(fmt, str):
+            fmt = {"type": fmt}
+        if isinstance(fmt, dict) and fmt.get("type") in ("audio/pcm", "pcm16"):
+            rate = fmt.get("rate")
+            media["format"] = {
+                **fmt,
+                "type": "audio/pcm",
+                "rate": previous_rate(previous_view) if rate is None else rate,
+            }
+
+
 def extract_client_input_format_type(session_view: dict[str, Any] | None) -> str:
     """Client input format type (default ``audio/pcm``)."""
     if not isinstance(session_view, dict):
@@ -189,13 +211,9 @@ class AudioResampler:
         self._uplink = create_stream_resampler()
         self._downlink = create_stream_resampler()
 
-    async def flush_downlink(self) -> bytes:
-        """Flush buffered downlink filter tail at normal response end and reset stream."""
-        return await self._downlink.flush()
-
-    async def reset_downlink(self) -> None:
-        """Discard any buffered downlink filter tail (e.g. on interruption/cancel)."""
-        await self._downlink.reset()
+    def reset_uplink(self) -> None:
+        """Discard received audio held by the input filter."""
+        self._uplink = create_stream_resampler()
 
     async def to_pipeline(
         self,
@@ -212,6 +230,14 @@ class AudioResampler:
         if rate == target:
             return pcm
         return await self._uplink.resample(pcm, rate, target)
+
+    async def flush_downlink(self) -> bytes:
+        """Return the downlink filter tail and start a fresh stream."""
+        return await self._downlink.flush()
+
+    async def reset_downlink(self) -> None:
+        """Discard buffered downlink samples without resetting the input stream."""
+        await self._downlink.reset()
 
     async def from_pipeline(
         self,

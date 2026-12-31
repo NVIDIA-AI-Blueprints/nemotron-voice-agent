@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.nvidia.stt import NvidiaSTTService
 from pipecat.services.nvidia.tts import NvidiaTTSService, NvidiaTTSSettings
 from pipecat.tests.utils import SleepFrame, run_test
 
@@ -40,6 +41,7 @@ from nemotron_voice_agent.pipecat.examples.frontend_backend_live.media.services 
     build_stt,
     build_tts,
 )
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.stt import ResettableNvidiaSTTService
 from nemotron_voice_agent.pipecat.shared.nemotron_speech_text_filter import nemotron_speech_markdown_text_transform
 
 MAGPIE = {"server": "magpie-tts:50051", "synthesis_mode": "per_sentence"}
@@ -102,6 +104,11 @@ async def preroll(ms: int, frames, upstream=()) -> list:
 
 
 class SpeechTests(unittest.IsolatedAsyncioTestCase):
+    def test_the_realtime_speech_recognizer_can_reset_its_stream(self):
+        self.assertIs(type(build_stt({}, NEMOTRON_ASR)), NvidiaSTTService)
+        stt = build_stt({}, NEMOTRON_ASR, service=ResettableNvidiaSTTService)
+        self.assertIs(type(stt), ResettableNvidiaSTTService)
+
     def test_the_speech_to_text_punctuates_as_the_session_asks(self):
         def built(body: dict, entry: dict) -> dict:
             with patch(f"{SERVICES}.NvidiaSTTService") as service:

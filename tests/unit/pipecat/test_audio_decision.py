@@ -280,6 +280,54 @@ def test_emotion_tag_filter_strips_split_and_inline_tags():
     asyncio.run(run())
 
 
+def test_emotion_tag_filter_keeps_pending_text_with_its_response():
+    from pipecat.frames.frames import LLMFullResponseEndFrame, LLMTextFrame
+
+    from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
+    from nemotron_voice_agent.pipecat.shared.audio_decision import EmotionTagFilter
+
+    async def run():
+        filt = EmotionTagFilter()
+        pushed = []
+
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            pushed.append(frame)
+
+        filt.push_frame = capture
+        first = LLMTextFrame(text="Old line. [Voice")
+        first.metadata[REALTIME_RESPONSE_OWNER] = "retired"
+        first.skip_tts = True
+        first.append_to_context = False
+        first.includes_inter_frame_spaces = False
+        await filt.process_frame(first, FrameDirection.DOWNSTREAM)
+
+        second = LLMTextFrame(text="New line. [Voice")
+        second.metadata[REALTIME_RESPONSE_OWNER] = "current"
+        retired_end = LLMFullResponseEndFrame()
+        retired_end.metadata[REALTIME_RESPONSE_OWNER] = "retired"
+        current_end = LLMFullResponseEndFrame()
+        current_end.metadata[REALTIME_RESPONSE_OWNER] = "current"
+        for frame in (second, retired_end, current_end):
+            await filt.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        text_frames = [frame for frame in pushed if isinstance(frame, LLMTextFrame)]
+        assert [(frame.text, frame.metadata[REALTIME_RESPONSE_OWNER]) for frame in text_frames] == [
+            ("Old line. ", "retired"),
+            ("New line. ", "current"),
+            ("[Voice", "current"),
+        ]
+        rewritten = text_frames[0]
+        assert rewritten.id != first.id
+        assert (rewritten.skip_tts, rewritten.append_to_context, rewritten.includes_inter_frame_spaces) == (
+            True,
+            False,
+            False,
+        )
+        assert pushed.index(retired_end) < pushed.index(text_frames[-1]) < pushed.index(current_end)
+
+    asyncio.run(run())
+
+
 def test_dialog_dcn_dead_stream_falls_back_when_silence_fallback_off():
     """A dropped stream must not wedge turn detection even when silence_fallback_secs is None."""
 

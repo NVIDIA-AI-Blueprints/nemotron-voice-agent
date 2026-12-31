@@ -39,9 +39,10 @@ dropped with a warning, and reasoning text is not streamed. Session events::
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
@@ -54,6 +55,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InterimTranscriptionFrame,
+    LLMContextFrame,
     TranscriptionFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -63,6 +65,12 @@ from pipecat.services.nvidia.llm import NvidiaLLMService
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.types import NotGiven, assert_given
 from websockets.asyncio.client import ClientConnection, connect
+
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.native_terminal import NativeRealtimeTerminal
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.protocol import REALTIME_RESPONSE_OWNER
+
+if TYPE_CHECKING:
+    from nemotron_voice_agent.pipecat.runtime.gateways.realtime.llm import TurnAdmission
 
 REALTIME_PATH = "/realtime"
 # Errors a late ``response.cancel`` can draw after its response already ended.
@@ -174,6 +182,8 @@ def _message_text(message: dict) -> str:
 def _realtime_items(message: dict) -> list[dict]:
     """Map one chat completion message to the realtime conversation items that render it."""
     role = message.get("role")
+    if role == "developer":
+        role = "system"
     if role == "tool":
         return [
             {
@@ -235,16 +245,24 @@ def _realtime_tool_choice(tool_choice) -> str | dict:
 
 
 def _chunk(
-    response_id: str, model: str, *, delta: dict | None = None, usage: dict | None = None
+    response_id: str,
+    model: str,
+    *,
+    delta: dict | None = None,
+    usage: dict | None = None,
+    finish_reason: Literal["length", "content_filter"] | None = None,
 ) -> ChatCompletionChunk:
     """Build the chat completion chunk ``NvidiaLLMService`` consumes for one realtime event."""
+    choices = []
+    if delta is not None or finish_reason is not None:
+        choices.append({"index": 0, "delta": delta or {}, "finish_reason": finish_reason})
     return ChatCompletionChunk.model_validate(
         {
             "id": response_id,
             "object": "chat.completion.chunk",
             "created": 0,
             "model": model,
-            "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": None}],
+            "choices": choices,
             "usage": usage,
         }
     )
@@ -259,8 +277,9 @@ class _RealtimeSession:
     and creates the context's remaining messages as items.
     """
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, block_tool_dispatch: Callable[[], None] | None = None):
         self._url = url
+        self._block_tool_dispatch = block_tool_dispatch
         self._websocket: ClientConnection | None = None
         self._session: dict | None = None
         self._options: dict | None = None
@@ -427,7 +446,10 @@ class _RealtimeSession:
                     done = True
                     self._open_response = None
                     response = event["response"]
-                    if response.get("status") == "failed":
+                    status = response.get("status")
+                    if status in ("incomplete", "cancelled", "failed") and self._block_tool_dispatch is not None:
+                        self._block_tool_dispatch()
+                    if status == "failed":
                         raise RuntimeError(f"Realtime response failed: {response.get('status_details')}")
                     if usage := response.get("usage"):
                         yield _chunk(
@@ -439,6 +461,13 @@ class _RealtimeSession:
                                 "total_tokens": usage.get("total_tokens", 0),
                             },
                         )
+                    details = response.get("status_details")
+                    if status == "incomplete" and isinstance(details, dict):
+                        reason = details.get("reason")
+                        if reason == "max_output_tokens":
+                            yield _chunk(response_id, model, finish_reason="length")
+                        elif reason == "content_filter":
+                            yield _chunk(response_id, model, finish_reason="content_filter")
         except Exception:
             await self.close()
             raise
@@ -465,18 +494,34 @@ class NvidiaStreamingLLMService(NvidiaLLMService):
     serves out-of-band requests such as ``run_inference``.
     """
 
-    def __init__(self, *, base_url: str, **kwargs):
+    def __init__(self, *, base_url: str, admit_turn: "TurnAdmission | None" = None, **kwargs):
         """Initialize the service.
 
         Args:
             base_url: The ``ws://`` or ``wss://`` URL of the realtime endpoint.
+            admit_turn: Optional Realtime response admission check.
             **kwargs: Passed to ``NvidiaLLMService``.
         """
         super().__init__(base_url=_http_base_url(base_url), **kwargs)
-        self._session = _RealtimeSession(base_url)
+        self._admit_turn = admit_turn
+        self._terminal = NativeRealtimeTerminal()
+        if admit_turn is not None:
+            self.add_extension(self._terminal)
+        self._session = _RealtimeSession(
+            base_url, block_tool_dispatch=self._terminal.block_tool_dispatch if admit_turn is not None else None
+        )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Prefill the session from ``StreamingLLMInputFrame`` updates."""
+        """Validate client response ownership and prefill from streaming text."""
+        if self._admit_turn is not None and isinstance(frame, LLMContextFrame):
+            admitted, response_id = await self._admit_turn(
+                frame.speculation, frame.metadata.get(REALTIME_RESPONSE_OWNER)
+            )
+            if not admitted:
+                return
+            with self._terminal.track(response_id):
+                await super().process_frame(frame, direction)
+            return
         await super().process_frame(frame, direction)
         if not isinstance(frame, StreamingLLMInputFrame):
             return
@@ -499,7 +544,12 @@ class NvidiaStreamingLLMService(NvidiaLLMService):
         except Exception:
             await self._session.close()
             raise
-        return self._handle_reasoning_content(chunks)
+        return self._terminal.observe(self._handle_reasoning_content(chunks))
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+        """Associate native frames with the response and its terminal outcome."""
+        self._terminal.tag(frame)
+        await super().push_frame(frame, direction)
 
     async def stop(self, frame: EndFrame):
         """Close the session and stop the service."""

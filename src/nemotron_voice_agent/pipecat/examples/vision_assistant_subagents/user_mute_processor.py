@@ -3,7 +3,7 @@
 
 """Frame processor adapter for Pipecat user mute strategies."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from loguru import logger
 from pipecat.frames.frames import (
@@ -40,11 +40,18 @@ _MUTABLE_USER_FRAMES = (
 class UserMuteProcessor(FrameProcessor):
     """Suppress user input frames according to Pipecat user mute strategies."""
 
-    def __init__(self, *, strategies: Iterable[BaseUserMuteStrategy], **kwargs):
-        """Initialize the processor with one or more mute strategies."""
+    def __init__(
+        self,
+        *,
+        strategies: Iterable[BaseUserMuteStrategy] = (),
+        mute_while: Callable[[], bool] | None = None,
+        **kwargs,
+    ):
+        """Apply native mute strategies or use the transport's live mute state."""
         super().__init__(**kwargs)
         self._strategies = list(strategies)
         self._user_is_muted = False
+        self._mute_while = mute_while
 
     async def setup(self, setup: FrameProcessorSetup) -> None:
         """Set up mute strategies with the pipeline configuration."""
@@ -66,17 +73,20 @@ class UserMuteProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
             return
 
-        should_mute_frame = self._user_is_muted and isinstance(frame, _MUTABLE_USER_FRAMES)
-        should_mute_next = False
-        for strategy in self._strategies:
-            should_mute_next |= await strategy.process_frame(frame)
+        if self._mute_while is None:
+            muted = self._user_is_muted
+            should_mute_next = False
+            for strategy in self._strategies:
+                should_mute_next |= await strategy.process_frame(frame)
+        else:
+            muted = should_mute_next = self._mute_while()
 
         if should_mute_next != self._user_is_muted:
             self._user_is_muted = should_mute_next
             logger.debug(f"{self}: user is now {'muted' if self._user_is_muted else 'unmuted'}")
             await self.broadcast_frame(UserMuteStartedFrame if self._user_is_muted else UserMuteStoppedFrame)
 
-        if should_mute_frame:
+        if muted and isinstance(frame, _MUTABLE_USER_FRAMES):
             logger.trace(f"{frame.name} suppressed - user currently muted")
             return
 

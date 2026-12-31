@@ -87,6 +87,12 @@ Cloud does not start it.
 
 Allow extra VRAM for this service. Audio targets 13 GiB. This [memory target](../../../../../docs/how-to/configure-llm.md#generic-assistant-audio-decision-service) does not guarantee that the full recipe fits.
 
+## Realtime WebSocket
+
+With an HTTP chat completions LLM, you can register functions in `session.tools` on `WS /v1/realtime`. Your application runs those functions and sends the results back to continue the conversation. [Call Functions in Your Application](../../../../../docs/how-to/use-realtime-gateway.md#call-functions-in-your-application)
+
+If your application stops playback, report how much audio the caller heard. [Report a Playback Cut](../../../../../docs/how-to/use-realtime-gateway.md#report-a-playback-cut)
+
 ## Transcribe ASR
 
 For whole-turn transcription instead of streaming ASR, follow [Run Transcribe With a Server Recipe](../../../../../docs/how-to/configure-asr.md#run-transcribe-with-a-server-recipe) or [Run Transcribe With a Single-GPU Recipe](../../../../../docs/how-to/configure-asr.md#run-transcribe-with-a-single-gpu-recipe). Transcribe does not supply speaker labels.

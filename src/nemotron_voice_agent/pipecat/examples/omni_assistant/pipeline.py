@@ -40,6 +40,13 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 import nemotron_voice_agent.pipecat.runtime.examples_registry as examples_registry
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.omni import RealtimeNvidiaOmniLLMService
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.session import apply_realtime_generation_settings
+from nemotron_voice_agent.pipecat.runtime.gateways.realtime.transport import (
+    bind_realtime_synthesis,
+    bind_realtime_user_input,
+    realtime_tool_turn_gate,
+)
 from nemotron_voice_agent.pipecat.runtime.tracing import IS_TRACING_ENABLED
 from nemotron_voice_agent.pipecat.runtime.utils import (
     is_nvcf,
@@ -65,7 +72,7 @@ from nemotron_voice_agent.pipecat.shared.pipeline_utils import (
     with_realtime_observers,
 )
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 
 def _build_user_turn_strategies() -> UserTurnStrategies:
@@ -124,20 +131,26 @@ async def bot(runner_args: RunnerArguments) -> None:
         system_content = f"{base_system_content}\n\n{system_prompt_override}".strip()
     context = LLMContext()
 
-    omni = NvidiaOmniLLMService(
+    admit_turn = realtime_tool_turn_gate(transport)
+    omni_service = RealtimeNvidiaOmniLLMService if admit_turn is not None else NvidiaOmniLLMService
+    omni_kwargs = {"admit_turn": admit_turn} if admit_turn is not None else {}
+    omni_settings = NvidiaOmniLLMSettings(
+        model=model_id,
+        system_instruction=system_content,
+        max_tokens=parse_env_int("OMNI_MAX_TOKENS", 8192, min_value=64),
+        temperature=parse_env_float("OMNI_TEMPERATURE", 0.6, min_value=0.0),
+        top_p=parse_env_float("OMNI_TOP_P", 0.95, min_value=0.0),
+        extra=extra_params,
+        min_user_audio_secs=parse_env_float("OMNI_MIN_USER_AUDIO_SECS", 0.3, min_value=0.0),
+    )
+    apply_realtime_generation_settings(omni_settings, body.get("realtime_session_view"))
+    omni = omni_service(
         name="NemotronOmniLLM",
         api_key=nvidia_api_key(),
         base_url=base_url,
         context=context,
-        settings=NvidiaOmniLLMSettings(
-            model=model_id,
-            system_instruction=system_content,
-            max_tokens=parse_env_int("OMNI_MAX_TOKENS", 8192, min_value=64),
-            temperature=parse_env_float("OMNI_TEMPERATURE", 0.6, min_value=0.0),
-            top_p=parse_env_float("OMNI_TOP_P", 0.95, min_value=0.0),
-            extra=extra_params,
-            min_user_audio_secs=parse_env_float("OMNI_MIN_USER_AUDIO_SECS", 0.3, min_value=0.0),
-        ),
+        settings=omni_settings,
+        **omni_kwargs,
     )
 
     tts_server = body.get("tts_server", "") or default_tts.get("server", "grpc.nvcf.nvidia.com:443")
@@ -174,6 +187,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     if tts_zero_shot_audio_prompt_file:
         tts_kwargs["zero_shot_audio_prompt_file"] = tts_zero_shot_audio_prompt_file
     tts = NvidiaTTSService(**tts_kwargs)
+    bind_realtime_synthesis(transport, tts)
     logger.info(
         f"TTS: server={tts_server}, ssl={tts_ssl}, voice={tts_voice}, "
         f"model={tts_model or '(pipecat default)'}, function_id={tts_function_id or '(pipecat default)'}, "
@@ -189,6 +203,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             user_turn_strategies=_build_user_turn_strategies(),
         ),
     )
+    bind_realtime_user_input(transport, user_aggregator, streaming_asr=False, model_transcribes_committed_audio=True)
 
     audio_recorder = create_audio_recorder()
 
